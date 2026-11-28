@@ -659,17 +659,47 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
                     .filter(|p| p.is_file())
                     .cloned()
             });
+            // Resources, settings, keymaps, syntax and themes load on a worker while this
+            // thread starts AppKit: the accent query below is AppKit's first use (42 ms
+            // headless on an M1 Pro), and NSApplication's setup follows. Both used to
+            // run after the configuration, one after the other.
+            let configuration = workspace::Workspace::configure_startup(
+                workspace_data.clone(),
+                project.clone(),
+                interactive_setup,
+                report::StartupPhases::for_thread(
+                    entered,
+                    interactive_setup && reporter.is_enabled(),
+                    "configuration",
+                ),
+            );
             // The startup workspace compiles both theme appearances, keyed by the system
             // accent. Reading it first lets on_start reuse them instead of compiling again.
             field_chrome::refresh_system_accent();
             phases.mark("system_accent_read");
-            let initial_workspace = workspace::Workspace::new_for_startup(
-                if stdin.is_some() { Text::new() } else { text },
-                workspace_data.clone(),
-                project.clone(),
-                interactive_setup,
-                &mut phases,
-            );
+            #[cfg(target_os = "macos")]
+            if !headless_interactive {
+                Platform::prepare_application(!options.background)?;
+                phases.mark("nsapplication_prepared");
+            }
+            let text = if stdin.is_some() { Text::new() } else { text };
+            let initial_workspace = match configuration {
+                Ok(configuration) => workspace::Workspace::new_for_startup_with(
+                    text,
+                    workspace_data.clone(),
+                    project.clone(),
+                    interactive_setup,
+                    configuration,
+                    &mut phases,
+                ),
+                Err(_) => workspace::Workspace::new_for_startup(
+                    text,
+                    workspace_data.clone(),
+                    project.clone(),
+                    interactive_setup,
+                    &mut phases,
+                ),
+            };
             let mut workspace = match initial_workspace {
                 Ok(workspace) => workspace,
                 Err(e) if project.is_some() || first.is_some() => {

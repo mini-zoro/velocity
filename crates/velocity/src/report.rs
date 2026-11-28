@@ -89,13 +89,28 @@ pub fn ms(d: Duration) -> f64 {
 pub(crate) struct StartupPhases {
     entered: Option<Instant>,
     boundaries: Vec<(&'static str, Instant, Option<u64>)>,
+    /// Phases of a worker thread, emitted after these with its name.
+    thread: Option<&'static str>,
+    workers: Vec<StartupPhases>,
 }
 impl StartupPhases {
     pub(crate) fn new(entered: Instant, enabled: bool) -> Self {
         Self {
             entered: enabled.then_some(entered),
-            boundaries: Vec::new(),
+            ..Default::default()
         }
+    }
+    /// Phases measured on the worker thread `name`, emitted as `startup_thread_phase`.
+    /// Their elapsed times are the worker's own; instructions stay process-wide, so
+    /// they include whatever the caller's thread ran meanwhile.
+    pub(crate) fn for_thread(entered: Instant, enabled: bool, name: &'static str) -> Self {
+        Self {
+            thread: Some(name),
+            ..Self::new(entered, enabled)
+        }
+    }
+    pub(crate) fn adopt(&mut self, worker: StartupPhases) {
+        self.workers.push(worker);
     }
     pub(crate) fn mark(&mut self, phase: &'static str) {
         if self.entered.is_some() {
@@ -109,7 +124,7 @@ impl StartupPhases {
         };
         for (index, &(phase, at, instructions)) in self.boundaries.iter().enumerate() {
             let (_, previous, previous_instructions) = self.boundaries[index.saturating_sub(1)];
-            reporter.emit(json!({
+            let mut record = json!({
                 "kind": "startup_phase",
                 "phase": phase,
                 "main_ms": ms(at - entered),
@@ -117,7 +132,17 @@ impl StartupPhases {
                 "instructions": instructions,
                 "delta_instructions": instructions.zip(previous_instructions)
                     .and_then(|(now, previous)| now.checked_sub(previous)),
-            }))?;
+            });
+            if let Some(thread) = self.thread {
+                // Kept apart from the caller's sequence, whose first and last phases
+                // bound the measured interval.
+                record["kind"] = "startup_thread_phase".into();
+                record["thread"] = thread.into();
+            }
+            reporter.emit(record)?;
+        }
+        for worker in &self.workers {
+            worker.emit(reporter)?;
         }
         Ok(())
     }

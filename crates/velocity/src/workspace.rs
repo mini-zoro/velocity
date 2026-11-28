@@ -1146,6 +1146,19 @@ enum ConfigKind {
 
 type ConfigStamps = Vec<(PathBuf, Option<(u64, SystemTime)>)>;
 
+fn startup_config_kind(watch: bool) -> ConfigKind {
+    if watch {
+        ConfigKind::FirstFrame
+    } else {
+        ConfigKind::Eager
+    }
+}
+
+/// A first-window configuration loading on a worker (`Workspace::configure_startup`).
+pub(crate) struct StartupConfiguration(
+    std::thread::JoinHandle<(ConfigLoad, crate::report::StartupPhases)>,
+);
+
 #[derive(Debug)]
 struct ConfigLoad {
     result: Result<Configuration, String>,
@@ -2076,6 +2089,9 @@ impl Configuration {
         }
         phases.mark("color_schemes_ready");
         let appearance = appearance::Catalog::load(&resources, &schemes, &scheme_errors);
+        // A first-window configuration loaded beside AppKit start-up compiles its theme
+        // for the accent the main thread is reading meanwhile.
+        crate::field_chrome::wait_for_system_accent();
         let themes = crate::theme_ui::Themes::prepare(
             &resources,
             &schemes,
@@ -2162,14 +2178,7 @@ impl Workspace {
             (!text.is_empty()).then_some(text),
             data_dir,
             project,
-            (
-                watch,
-                if watch {
-                    ConfigKind::FirstFrame
-                } else {
-                    ConfigKind::Eager
-                },
-            ),
+            (watch, startup_config_kind(watch)),
             Some(Default::default()),
             Default::default(),
             phases,
@@ -2283,6 +2292,65 @@ impl Workspace {
         )
     }
 
+    /// Starts loading the first window's configuration on a worker, so that the main
+    /// thread can start AppKit meanwhile; `new_for_startup_with` builds the workspace.
+    /// The theme compile waits for the main thread's `refresh_system_accent`.
+    pub(crate) fn configure_startup(
+        data_dir: Option<PathBuf>,
+        project: Option<PathBuf>,
+        watch: bool,
+        mut phases: crate::report::StartupPhases,
+    ) -> Result<StartupConfiguration, String> {
+        crate::field_chrome::defer_system_accent();
+        let spawned = std::thread::Builder::new()
+            .name("velocity-startup-config".into())
+            .spawn(move || {
+                phases.mark("configuration_thread_begin");
+                let load = Configuration::load_with_window_overrides(
+                    data_dir,
+                    project,
+                    Some(Default::default()),
+                    Default::default(),
+                    startup_config_kind(watch),
+                    &mut phases,
+                );
+                (load, phases)
+            });
+        match spawned {
+            Ok(handle) => Ok(StartupConfiguration(handle)),
+            Err(error) => {
+                crate::field_chrome::release_system_accent();
+                Err(error.to_string())
+            }
+        }
+    }
+
+    /// `new_for_startup` with a configuration from `configure_startup`.
+    pub(crate) fn new_for_startup_with(
+        text: Text,
+        data_dir: Option<PathBuf>,
+        project: Option<PathBuf>,
+        watch: bool,
+        configuration: StartupConfiguration,
+        phases: &mut crate::report::StartupPhases,
+    ) -> Result<Self, String> {
+        let (load, worker) = configuration
+            .0
+            .join()
+            .map_err(|_| "the startup configuration worker panicked".to_owned())?;
+        phases.mark("configuration_joined");
+        phases.adopt(worker);
+        Self::with_loaded_configuration(
+            (!text.is_empty()).then_some(text),
+            data_dir,
+            project,
+            (watch, startup_config_kind(watch)),
+            load,
+            Default::default(),
+            phases,
+        )
+    }
+
     fn new_with_configuration(
         text: Option<Text>,
         data_dir: Option<PathBuf>,
@@ -2292,10 +2360,7 @@ impl Workspace {
         preferred_languages: crate::ui_language::PreferredLanguages,
         phases: &mut crate::report::StartupPhases,
     ) -> Result<Self, String> {
-        let ConfigLoad {
-            result,
-            stamps: config_stamp,
-        } = Configuration::load_with_window_overrides(
+        let load = Configuration::load_with_window_overrides(
             data_dir.clone(),
             project.clone(),
             window_overrides,
@@ -2303,6 +2368,30 @@ impl Workspace {
             kind,
             phases,
         );
+        Self::with_loaded_configuration(
+            text,
+            data_dir,
+            project,
+            (watch, kind),
+            load,
+            preferred_languages,
+            phases,
+        )
+    }
+
+    fn with_loaded_configuration(
+        text: Option<Text>,
+        data_dir: Option<PathBuf>,
+        project: Option<PathBuf>,
+        (watch, kind): (bool, ConfigKind),
+        load: ConfigLoad,
+        preferred_languages: crate::ui_language::PreferredLanguages,
+        phases: &mut crate::report::StartupPhases,
+    ) -> Result<Self, String> {
+        let ConfigLoad {
+            result,
+            stamps: config_stamp,
+        } = load;
         let Configuration {
             appearance,
             themes,

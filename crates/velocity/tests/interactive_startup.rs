@@ -90,7 +90,12 @@ fn first_frame_setup_is_bounded_with_an_empty_syntax_cache() {
             .collect();
         assert_eq!(phases[0]["phase"], "interactive_setup_begin");
         assert_eq!(phases.last().unwrap()["phase"], "interactive_setup_ready");
-        assert!(phases.iter().any(|r| r["phase"] == "menus_mousemap_ready"));
+        // The configuration loads on its own thread while the main thread starts AppKit
+        // (headless: reads the accent); the main sequence waits for it.
+        assert!(phases.iter().any(|r| r["phase"] == "configuration_joined"));
+        assert!(records.iter().any(|r| r["kind"] == "startup_thread_phase"
+            && r["thread"] == "configuration"
+            && r["phase"] == "menus_mousemap_ready"));
         assert!(!tmp.join("velocity-syntax-cache").exists());
         // Virtual machines (CI runners) expose no instruction counter; the phase order and
         // the other checks still run there.

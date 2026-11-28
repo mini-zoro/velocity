@@ -640,6 +640,12 @@ impl Platform {
     pub fn finder_new_text_file_extension() -> Option<std::path::PathBuf> {
         macos::finder::extension_bundle()
     }
+    /// Creates the shared NSApplication with the launch's activation policy ahead of
+    /// [`Platform::run_with_options`], which repeats both idempotently. Main thread only:
+    /// the caller overlaps this AppKit setup with work on other threads.
+    pub fn prepare_application(activate: bool) -> Result<(), String> {
+        macos::prepare_application(activate)
+    }
 }
 impl Platform {
     /// Current process footprint in bytes (physical footprint on macOS, private commit on Windows).

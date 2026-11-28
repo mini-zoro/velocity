@@ -3150,6 +3150,14 @@ fn menu_equivalents_use_unmodified_glyphs_and_require_command() {
     assert_eq!(menu_key_equivalent("ctrl+g"), None);
     assert_eq!(menu_key_equivalent("f5"), None);
 }
+pub(super) fn prepare_application(activate: bool) -> Result<(), String> {
+    let mtm =
+        MainThreadMarker::new().ok_or("prepare_application must be called on the main thread")?;
+    // Before sharedApplication, as in run(): finishLaunching reads the launch arguments.
+    ignore_launch_arguments_as_documents();
+    NSApplication::sharedApplication(mtm).setActivationPolicy(startup_activation_policy(activate));
+    Ok(())
+}
 pub(super) fn run(options: WindowOptions, app: Box<dyn AppHandler>) -> Result<(), String> {
     let mtm = MainThreadMarker::new().ok_or("Platform::run must be called on the main thread")?;
     if !objc2::available!(macos = 14.0) {
