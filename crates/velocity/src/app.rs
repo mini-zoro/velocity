@@ -5731,6 +5731,19 @@ impl App {
         }
         Ok(())
     }
+    /// Rebuilds the offscreen first frame that startup presents on each tick.
+    fn reprepare_startup_frame(&mut self, w: &WindowHandle) -> Result<(), String> {
+        let scene = self.render_scene();
+        self.publish_tab_strips(Some(w));
+        self.renderer
+            .as_mut()
+            .ok_or("renderer missing")?
+            .pre_render(
+                &scene,
+                self.fonts.as_mut().ok_or("fonts missing")?,
+                w.scale_factor() as f32,
+            )
+    }
     /// Records once whether presentation times arrive after startup (see
     /// `PresentationAudit`), with the startup drawables for comparison.
     fn audit_presentation(&mut self, p: &Presentation) -> Result<(), String> {
@@ -6783,38 +6796,18 @@ impl AppHandler for App {
             if self.options.mode.automatic() && waiting_since.elapsed() >= Duration::from_secs(1) {
                 w.display_status().check()?;
             }
-            // Forwarded files that arrive after the first frame was prepared, and
-            // highlighting that finishes after it, replace the prepared frame: content
-            // does not wait for a scanout record.
-            let content = self.options.mode == Mode::Interactive
-                && (self.accept_startup_requests() | self.workspace.poll_languages());
-            if content {
-                w.set_title(&self.workspace.window_title());
-            }
             // Ordering can constrain an oversized window or change its scale.
             // Rebuild on this tick if a resize invalidated the offscreen texture.
-            let resized = self.receive_tabs()
+            if self.receive_tabs()
                 || !self
                     .renderer
                     .as_ref()
                     .ok_or("renderer missing")?
-                    .has_prepared_frame();
-            if content || resized {
-                let scene = self.render_scene();
-                self.publish_tab_strips(Some(w));
-                self.renderer
-                    .as_mut()
-                    .ok_or("renderer missing")?
-                    .pre_render(
-                        &scene,
-                        self.fonts.as_mut().ok_or("fonts missing")?,
-                        w.scale_factor() as f32,
-                    )?;
-                self.clock.mark(if resized {
-                    "first_frame_reprepared_after_native_resize"
-                } else {
-                    "first_frame_reprepared_with_content"
-                });
+                    .has_prepared_frame()
+            {
+                self.reprepare_startup_frame(w)?;
+                self.clock
+                    .mark("first_frame_reprepared_after_native_resize");
             }
             if let Some(times) = self
                 .renderer
@@ -6835,6 +6828,18 @@ impl AppHandler for App {
             } else {
                 self.retries += 1;
                 w.request_frame_at(Instant::now() + Duration::from_millis(16));
+            }
+            // Forwarded files that arrive after the first frame was prepared, and
+            // highlighting or analysis that finishes after it, replace the prepared
+            // frame for the next tick: content does not wait for a scanout record.
+            // After the present, so that this tick's frame is not delayed by it.
+            if !self.startup_done
+                && self.options.mode == Mode::Interactive
+                && (self.accept_startup_requests() | self.workspace.poll_languages())
+            {
+                w.set_title(&self.workspace.window_title());
+                self.reprepare_startup_frame(w)?;
+                self.clock.mark("first_frame_reprepared_with_content");
             }
             return Ok(());
         }
