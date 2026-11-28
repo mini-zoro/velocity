@@ -159,6 +159,11 @@ impl Pool {
                 self.stats.idle_evictions += 1;
             }
         }
+        // Residents are stored inline (2.4 KiB each), so the table of a pool that
+        // once held a few hundred machines stays at 0.6 MiB after they all leave.
+        if self.machines.capacity() > 4 * self.machines.len().max(16) {
+            self.machines.shrink_to_fit();
+        }
         self.stats.resident_bytes = self.stats.resident_bytes.saturating_sub(freed);
         self.armed = pending;
         IdleTrim {
