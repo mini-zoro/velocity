@@ -908,7 +908,7 @@ impl Sessions {
         application.and(projects)
     }
     /// Open project workspace writers (one per project that a live window shows).
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn project_writers(&self) -> usize {
         self.workspaces.len()
     }
