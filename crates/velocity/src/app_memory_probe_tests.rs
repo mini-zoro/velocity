@@ -212,7 +212,16 @@ fn memory_probe_gate_session() {
         .and_then(|s| s.parse().ok())
     {
         eprintln!("PROBE_PAUSE {}", std::process::id());
-        std::thread::sleep(Duration::from_secs(seconds));
+        // macOS 26 returns freed pages through deferred reclamation, about a minute later.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(seconds) {
+            std::thread::sleep(Duration::from_secs(15));
+            eprintln!(
+                "probe after {:3.0} s idle: footprint {:.2} MiB",
+                start.elapsed().as_secs_f64(),
+                vel_platform::metrics::phys_footprint_bytes().unwrap_or(0) as f64 / MIB as f64
+            );
+        }
     }
 }
 
