@@ -907,6 +907,11 @@ impl Sessions {
         let projects = self.evict_unused_workspaces();
         application.and(projects)
     }
+    /// Open project workspace writers (one per project that a live window shows).
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn project_writers(&self) -> usize {
+        self.workspaces.len()
+    }
     pub fn has_closed_window_files(&self) -> bool {
         !self.closed_window_files.is_empty()
     }

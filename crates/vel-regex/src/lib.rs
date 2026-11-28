@@ -15,7 +15,9 @@ mod frontend;
 mod identifier_guard;
 mod multi;
 mod perl;
-pub use multi::{MultiDfa, MultiDfaConfig, MultiDfaStats};
+pub use multi::{
+    IdleTrim, MultiDfa, MultiDfaConfig, MultiDfaStats, enable_idle_trim, trim_idle_machines,
+};
 pub use perl::{PerlMatcher, PerlRegex};
 #[cfg(feature = "profile")]
 pub mod profile;
@@ -905,6 +907,10 @@ pub trait MatcherBackend: fmt::Debug + Send + Sync {
     /// Builds a context with an optional diagnostic label; default factories ignore it.
     fn build_named(&self, patterns: Vec<PatternSpec>, _name: &str) -> PatternSet {
         self.build(patterns)
+    }
+    /// Compiled-machine counters, for backends that keep resident machines.
+    fn stats(&self) -> Option<MultiDfaStats> {
+        None
     }
 }
 impl MatcherBackend for OnigBackend {

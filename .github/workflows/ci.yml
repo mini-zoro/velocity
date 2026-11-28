@@ -42,7 +42,8 @@ jobs:
       # a counting allocator, so they run alone and single-threaded.
       - name: Memory soak
         if: success() || failure()
-        run: cargo test -p velocity --bin velocity --locked --release -- --ignored --test-threads=1 memory_soak
+        # --nocapture prints every soak's growth, so the margin to its limit stays visible.
+        run: cargo test -p velocity --bin velocity --locked --release -- --ignored --test-threads=1 --nocapture memory_soak
       - run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings

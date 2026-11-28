@@ -5606,6 +5606,12 @@ impl AppHandler for App {
     fn on_start(&mut self, w: &WindowHandle) -> Result<(), String> {
         if self.options.mode == Mode::Interactive {
             vel_platform::memory_pressure::enable();
+            // Regex search caches unused for 5-10 s, and the machines themselves after
+            // 10-15 s, go back to the allocator (docs/performance.md).
+            vel_syntax::enable_regex_idle_trim(
+                Duration::from_secs(5),
+                vel_platform::memory_pressure::request,
+            );
         }
         if self.options.mode == Mode::Interactive
             && !self.options.safe_mode
@@ -7560,6 +7566,9 @@ mod app_chrome;
 #[path = "app_lane_b_round18_tests.rs"]
 mod lane_b_round18_tests;
 
+#[cfg(test)]
+#[path = "app_memory_probe_tests.rs"]
+mod memory_probe_tests;
 #[cfg(test)]
 #[path = "app_memory_soak_tests.rs"]
 mod memory_soak_tests;

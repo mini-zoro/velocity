@@ -1614,7 +1614,9 @@ isolated `--data-dir` and drives it only through the CLI: ten tabs, paging, typi
 find, Goto Anything, tab switching, saving, closing five tabs; then a second and a
 third window with a smaller session each. After every step it waits until
 `ri_phys_footprint` stays within 512 KiB for three seconds. It fails above 95 MiB for
-one window or 12 MiB for each further window (median of the sessions).
+one window or 12 MiB for each further window (median of the sessions). Since
+round 2 (below) the first reading comes 20 s after a step and the limits are 91 and
+10 MiB.
 
 Runner results (macOS 15.8, 1024×768 at 1x), median of three sessions per build, run
 `46142080800` against `main` at `956831a`:
@@ -1640,3 +1642,150 @@ against 79 MB on the user's Mac. Applying the measured mechanisms to the user's 
 heap (the metadata cache scales with the indexed project), so about 75–93 MB in front
 and 60–78 MB with Activity Monitor in front. A further window of that size adds about
 15 MB for its drawable plus 4–6 MB of heap and graphics.
+
+## Memory, round 2: steady state and long use (2026-11-29)
+
+Goals: the memory gate's one-window session at most 100 MB on the user's large
+Retina display in front; no growth over long use (many files opened and closed,
+project switches, repeated Find in Files, files added and deleted); and an
+explanation of the one-off `+1.02 MiB` failure of the 200-file soak on `main`.
+
+### Where the rest went
+
+A probe (`memory_probe_gate_session`, in-process, no window) replays the gate's
+one-window session with the counting allocator on the gate's twelve-file project.
+Live heap of the test process (`main` at `43738b8`, macOS 26):
+
+| Step | Live heap | Notes |
+| --- | ---: | --- |
+| Workspace and assets | 11.4 MiB | |
+| The index's parser caches (the twelve files analysed, results dropped) | +19.4 MiB | regex machines about 12.9 MiB real (the pool accounts 6.8: regex-automata reports no NFA memory for a hybrid DFA), decoded contexts, Oniguruma programs, metadata cache 0.6 MiB |
+| Project index data | +9.4 MiB | 6.25 MiB of it reserved and unused: every index table reserved 65,536 entries on its first push |
+| Ten tabs, edits, tab cycling | +14.3 MiB | per document about 2.5 MB for a 55 KB Rust file (parser checkpoints 0.6, interned scopes 0.4, line memo 0.3, minimap 0.25 MB) |
+| Five tabs closed | 45.2 MiB | |
+
+The GUI agrees: in the runner's MallocStackLogging tree (three windows, run
+`46142080800`) index analysis held 25.6 MB and the index coordinator 9.5 MB. With
+one window the runner's footprint was 88 MiB: malloc 64 (live heap about 52),
+graphics 8.6, two drawables 5.1, thread stacks 1.9, binary data and system
+frameworks about 8.
+
+### Changes
+
+| Change | Measured | Cost |
+| --- | --- | --- |
+| Index tables (`vel-index` `Slab`, name arena) grow geometrically up to their first 65,536-entry chunk; later chunks are still allocated whole | Probe: index data +9.4 → +4.8 MiB; MallocStackLogging, three windows: index coordinator 9.5 → 4.9 MB | At most 16 reallocations per table during its first 65,536 entries; 51,000-file cold index 2.33–2.36 s → 2.30–2.34 s, 400k-name fuzzy queries unchanged (−0.4% instructions) |
+| Idle regex trimmer (interactive processes): every 5 s while machines are in use, one unused for a whole period drops its search cache, one unused for two periods (≤ 8,192 NFA states) is evicted; then allocator relief | Probe: live heap after the session 40.2 → 26.7 MiB after three idle passes (caches −5.8, machines −7.0, the pool's machine table −0.6) | First 60 lines of a newly highlighted file after a full trim ≤ 6 ms on the highlight worker (warm 0.3–1.1 ms); whole-file highlight after a full trim +20 ms on `app.rs` (87 → 105–108 ms), ≤ +8 ms on smaller files; compile p99 2.9 ms, max 13–27 ms on a loaded machine (only after 10–15 s without using that context) |
+| Theme's shared paint cache (`ThemeUi::prepared`) ages out after 240 painted frames, like the per-widget state | Six files of six grammars opened and closed per cycle: +0.10–0.17 MiB per cycle → 13 KiB (test-only telemetry) | One store per style lookup, one retain per sweep |
+| wgpu instance without `VALIDATION_INDIRECT_CALL` (Velocity draws nothing indirectly) | Headless device + renderer footprint −0.2 MiB, malloc −0.1 MiB | None |
+
+All 115 offscreen render scenes at 1x and 2x, dark and light, are byte-identical
+to `main` except `find_results_tab` and `phantom_selections`, which also differ
+between two runs of `main` itself. A second differential test parses all 242
+official syntax tests (193,704 lines) with three idle passes, a full eviction,
+every 64 lines and between files: every line's scope operations, rewinds,
+corrections and warnings equal the Oniguruma reference.
+
+Retired instructions against `main` (`43738b8`, three runs, minimum): features
++0.04%, 1,000 carets −0.20%, smoke −0.39%. Headless replay, medians of 5–12
+alternating runs: `app.rs` typing thread CPU p50 +0.04%, p95 +0.46% (12 runs;
++1.4% in an 8-run set, noise); scroll p95 −5.7%; highlight first −0.2%, warm
++0.9% (instructions −0.18%); startup first scene −0.7%; Goto prepare −0.1%;
+Find in Files over `crates/` 14.9–16.0 → 14.5–14.9 ms with equal instructions.
+
+### Why the footprint fell less than the heap
+
+The trimmer cuts the session's live heap by 40%, but the footprint follows the
+heap's high-water mark. Freed blocks scattered between live ones keep their pages
+dirty; only wholly free pages go back.
+
+- Runner (macOS 15, magazine malloc): the regex trimmer's pass asks
+  `malloc_zone_pressure_relief` to release free pages. In the MallocStackLogging
+  session with one window, after the 20 s settle, the live heap was 48.1 MB with
+  72.3 MB of malloc regions in use (34% fragmentation).
+- macOS 26 (xzone malloc, the user's system): `malloc_zone_pressure_relief`
+  returns 0. A C test that freed 200 MB of 1 KiB blocks got 112 MB back at once
+  and the next 55 MB only 70–80 s later (deferred reclamation); with one live
+  block in sixteen, nothing came back. In the probe the test process kept its
+  footprint for 150 s after the idle passes freed 18 MiB.
+
+The freed memory is reused by later allocations, so it stops growth (see the
+soaks below), but it lowers the steady footprint only as far as the session's
+peak allows. The index change lowers that peak and is most of the runner's gain.
+
+### Long use (soaks)
+
+`cargo test --release -p velocity --bin velocity -- --ignored --test-threads=1
+memory_soak` (CI prints every soak's growth). Each workload runs once to warm
+bounded caches, then 4–20 times; the limit is 1 MiB.
+
+| Soak | Growth |
+| --- | ---: |
+| 200 files opened, closed together (5 cycles) | +0.03 MiB |
+| 400 painted tabs closed one by one and together | +0.00 MiB |
+| 1 MB document, many-caret edits, undo | +0.11 MiB |
+| 2.1 MB single-line paste | +0.05 MiB |
+| Floating tab drags | +0.00 MiB |
+| New: project switches across four indexed projects | +0.14 MiB |
+| New: Find in Files into the results buffer (closed each cycle) / into the panel | +0.10 / +0.01 MiB |
+| New: 40 files added to and deleted from an indexed project per cycle | +0.04 MiB, index storage < 256 KiB |
+| New: six files of six grammars, then idle trims that evict and recompile every machine | +0.11 MiB |
+
+The remaining items of the 2026-11-25 audit were checked on the way: after
+project switches one index and at most one project workspace writer remain
+(`Sessions.workspaces` is evicted when no live window shows a project; the
+departure journal keeps only counters in memory); the index compacts names of
+deleted files once a quarter of it is dead; the file watcher unregisters a
+directory with its last file; Find in Files results live in the results buffer
+or the panel and go with them.
+
+### The `+1.02 MiB` of the 200-file soak
+
+Not a leak. Allocation-site tracking (a call-stack table in the counting
+allocator, `memory_probe_many_open_tabs_per_cycle`) found nothing kept per opened
+file. The soak's reading drifted for two bounded reasons: analysis threads of
+just-closed tabs were still retiring their last job when two samples 50 ms apart
+already agreed within 64 KiB, and a closed tab's theme state ages out only after
+240 painted frames while a cycle paints a few. `settled()` now paints 361 frames
+(one full sweep) and needs four samples over 150 ms within 16 KiB: the soak is
+flat, +0.000 MiB per cycle over 20 cycles (it was +0.04 to +0.31 per cycle).
+The same tracking found the real growth in the theme's paint cache above.
+
+### Memory gate
+
+The gate now reads each step 20 s after the last command (it was 4 s): the
+trimmer releases what the session stopped using 10–15 s after its last use, and
+a shorter wait could land between two trims.
+
+Runner results (macOS 15, 1024×768 at 1x), medians of three sessions per build,
+interleaved with `main` in the same job:
+
+| Run | Commit | One window | Second window | Third window |
+| --- | --- | ---: | ---: | ---: |
+| `46179710655` (4 s settle) | `2c92a2f` | 88.1 → 84.8 MiB | +6.7 → +5.1 | +8.3 → +7.0 |
+| `46183700533` (20 s settle) | `a3b573b` | 87.9 → 84.9 MiB | +6.5 → +5.8 | +8.6 → +6.5 |
+| `46187455747` (20 s settle) | `eb369cc` | 87.1 → 83.9 MiB | +7.1 → +5.6 | +9.5 → +6.9 |
+
+One window: malloc 64.0 → 60.9 MiB (small 28.0 → 26.9, tiny 12.0 → 11.4,
+medium 12.3 → 11.8, nano 11.7 → 10.8), graphics 8.5–8.6 and two drawables 5.1
+unchanged. The branch's sessions ranged 82.8–87.5 MiB and +5.0–9.4 MiB per further
+window; the gate now fails above 91 MiB for one window or 10 MiB for each further
+window (it was 95 and 12).
+
+Mapping to a Retina Mac as before (two 14.8 MB drawables in front instead of the
+runner's 5.1 MiB, 1–2 MiB more atlas at 2x): about 84 − 5.1 + 29.6 + 1.5 ≈ 110 MiB
+in front and ≈ 95 MiB with another application in front (one drawable), against
+about 113 and 98 before. The user's own session measured about 96 MB in front
+after the first round; the same −3 MiB puts it near 93 MB. The 100 MB goal for
+the gate session in front is not reached.
+
+### Not changed
+
+| Candidate | Size | Why not |
+| --- | ---: | --- |
+| The key window's spare drawable while idle | 14.8 MB on a large Retina window (2.6 MiB on the runner) | The background release already exists; for the key window it would make the first keystroke after an idle period allocate a drawable, which only a native typing-latency measurement can clear, and it is in the presentation code under concurrent work. The largest remaining lever. |
+| Fragmentation left by the start-up peak (index scan while tabs open) | 14–24 MiB of free malloc pages at one window | Needs lower peak heap or segregated allocation of long-lived structures, not an idle trim |
+| Counting NFA memory in the 32 MiB machine budget | 5 MiB of NFAs in the gate session | Would halve the effective budget in heavy multi-grammar sessions; the idle trimmer bounds the steady state instead |
+| Oniguruma programs, decoded grammar contexts, HIR candidates | about 6 MiB | Live in `OnceLock`s shared by every parser; rebuilding them is the expensive part of the first highlight |
+| Per-document parser checkpoints and line memos | about 1.2 MB per 55 KB Rust file | Trade directly against re-highlighting after edits (typing) |
+| Per-window theme and configuration | 2–3 MB per further window | Both appearances are compiled on purpose; configuration loading is under concurrent start-up work; further windows already add 5–7 MiB |
