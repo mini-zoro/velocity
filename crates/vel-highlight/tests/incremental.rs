@@ -7,6 +7,11 @@ use vel_color_scheme::ColorScheme;
 use vel_highlight::{DocumentHighlighter, HighlightService, StyleSpan, detect_syntax};
 use vel_syntax::{SyntaxDefinition, SyntaxSet, SyntaxSetBuilder};
 use vel_text::{Edit, Text};
+
+/// Hang guard: stops a wait that would otherwise never end. It is not a latency
+/// bound; the test checks the condition it waits for.
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
 fn set() -> Arc<SyntaxSet> {
     let mut b = SyntaxSetBuilder::new();
     b.add_with_path(SyntaxDefinition::load_from_str("name: Fixture\nfile_extensions: [fix]\nhidden_file_extensions: [fhidden]\nfirst_line_match: '^#!fixture'\nscope: source.fixture\nversion: 2\ncontexts:\n  main:\n    - match: '/\\*'\n      push:\n        - meta_scope: comment.block.fixture\n        - match: '\\*/'\n          pop: true\n    - match: '\\b(fn|let)\\b'\n      scope: keyword.fixture\n    - match: '[0-9]+'\n      scope: constant.numeric.fixture\n",true,None).unwrap(),"Packages/Fixture/Fixture.sublime-syntax");
@@ -62,7 +67,7 @@ fn edit_and_palette_bursts_converge_to_the_latest_snapshot() {
     }
     let wanted = ChangeId(257);
     let expected = spans(&mut engine(set, text.clone(), wanted.0));
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + HANG_GUARD;
     loop {
         let batch = worker.request_lines(wanted, 0..text.len_lines()).unwrap();
         if batch.complete {
@@ -141,8 +146,11 @@ fn one_character_edit_only_parses_one_line_and_queued_edits_do_not_skip_dirty_re
     actual
         .apply_change(text.clone(), ChangeId(1), &changes)
         .unwrap();
+    // The engine checks its budget before each line, so a 2 ms budget that a loaded
+    // machine spends descheduled parses nothing. The behaviour is that one reparsed line
+    // converges the edit; give the request room for that line.
     let visible = actual
-        .request_lines(ChangeId(1), 4950..5050, Duration::from_millis(2))
+        .request_lines(ChangeId(1), 4950..5050, HANG_GUARD)
         .unwrap();
     assert!(visible.complete);
     assert_eq!(actual.stats().parsed_lines, 1);
@@ -414,7 +422,7 @@ fn worker_delivers_only_current_snapshot_without_blocking_edit_submission() {
         )
         .unwrap();
     let _ = service.request_lines(ChangeId(1), 0..2).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         if let Some(result) = service.try_recv() {
             let result = result.unwrap();
@@ -469,7 +477,7 @@ fn worker_discards_previous_scheme_results_and_keeps_initial_generation() {
         .set_color_scheme(Arc::new(ColorScheme::velocity_dark()))
         .unwrap();
     let _ = service.request_lines(ChangeId(0), 0..1).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         if let Some(batch) = service.try_recv() {
             let batch = batch.unwrap();
@@ -507,7 +515,7 @@ fn background_rewind_republishes_an_already_completed_viewport() {
     );
     let service = HighlightService::new(engine).unwrap();
     service.request_lines(ChangeId(1), 0..1).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + HANG_GUARD;
     loop {
         if let Some(batch) = service.try_recv() {
             let batch = batch.unwrap();
