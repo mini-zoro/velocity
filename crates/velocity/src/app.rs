@@ -6767,11 +6767,14 @@ impl AppHandler for App {
                 // colours first, as before.
                 if self.options.mode == Mode::Interactive && w.presents_with_window() {
                     let renderer = self.renderer.as_mut().ok_or("renderer missing")?;
-                    if !renderer.wait_for_gpu(LAUNCH_GPU_WAIT) {
+                    if !renderer.gpu_idle_by(Instant::now() + LAUNCH_GPU_WAIT) {
                         self.clock.mark("first_frame_gpu_busy_at_launch");
-                    } else if let Some(times) = renderer.present_prepared()? {
-                        self.clock
-                            .mark_at("first_frame_presented_with_window", times.presented);
+                    } else {
+                        self.clock.mark("first_frame_gpu_done_at_launch");
+                        if let Some(times) = renderer.present_prepared()? {
+                            self.clock
+                                .mark_at("first_frame_presented_with_window", times.presented);
+                        }
                     }
                 }
             }
@@ -7359,7 +7362,7 @@ const STARTUP_HIGHLIGHT_WAIT: Duration = Duration::from_millis(50);
 /// How long a starting window waits for its prepared frame's GPU work before it
 /// presents the frame with the window (`WindowHandle::presents_with_window`).
 #[cfg(target_os = "macos")]
-const LAUNCH_GPU_WAIT: Duration = Duration::from_millis(12);
+const LAUNCH_GPU_WAIT: Duration = Duration::from_millis(8);
 /// Rows asked for below the estimated viewport before the first scene: the window's
 /// content size includes the tab and status bars, so the estimate covers the scene.
 const STARTUP_HIGHLIGHT_MARGIN: usize = 8;
