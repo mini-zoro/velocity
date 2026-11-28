@@ -12,12 +12,21 @@ use regex_syntax::hir::{Class, Hir, HirKind};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, TryLockError, Weak,
+        Arc, LazyLock, Mutex, OnceLock, TryLockError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Instant,
+    thread::Thread,
+    time::{Duration, Instant},
 };
 static NEXT_SET: AtomicUsize = AtomicUsize::new(1);
+
+/// Machines that compiled within this many milliseconds are evicted once idle; slower
+/// ones keep their automata and only give back their search caches.
+const CHEAP_COMPILE_MS: f64 = 2.0;
+/// Every live backend, so one pass can trim them all.
+static BACKENDS: LazyLock<Mutex<Vec<Weak<Shared>>>> = LazyLock::new(Mutex::default);
+/// The background trimmer, when the process enabled one.
+static TRIMMER: OnceLock<Thread> = OnceLock::new();
 
 /// Limits shared by all contexts in one backend (normally one syntax set).
 #[derive(Debug, Clone)]
@@ -60,6 +69,10 @@ pub struct MultiDfaStats {
     pub peak_bytes: usize,
     /// Compiled machines removed in LRU order.
     pub evictions: usize,
+    /// Search caches handed back by idle trims (the machine stays compiled).
+    pub idle_cache_releases: usize,
+    /// Cheap machines removed by idle trims; they compile again on their next use.
+    pub idle_evictions: usize,
     /// ASCII line/context classifications performed.
     pub classifications: u64,
     /// Contexts where compilation or a DFA resource limit selected Onig.
@@ -82,6 +95,18 @@ struct Shared {
     config: MultiDfaConfig,
     pool: Mutex<Pool>,
 }
+impl Shared {
+    fn trim_idle(&self) -> IdleTrim {
+        match self.pool.try_lock() {
+            Ok(mut pool) => pool.trim_idle(),
+            Err(TryLockError::Poisoned(error)) => error.into_inner().trim_idle(),
+            Err(TryLockError::WouldBlock) => IdleTrim {
+                pending: true,
+                freed_bytes: 0,
+            },
+        }
+    }
+}
 type Key = Vec<(String, bool, usize)>;
 #[derive(Debug, Default)]
 struct Pool {
@@ -89,8 +114,55 @@ struct Pool {
     machines: HashMap<usize, Resident>,
     clock: u64,
     stats: MultiDfaStats,
+    /// `clock` at the last idle trim: a machine whose `last_used` is not later sat
+    /// unused for a whole trim period.
+    trimmed_at: u64,
+    /// Some machine may still give memory back; the trimmer keeps running.
+    armed: bool,
 }
 impl Pool {
+    /// One idle pass. A machine unused for one trim period hands back its search
+    /// cache; a cheap one unused for two is evicted.
+    fn trim_idle(&mut self) -> IdleTrim {
+        let since = self.trimmed_at;
+        self.trimmed_at = self.clock;
+        let mut pending = false;
+        let mut freed = 0;
+        let mut evict = Vec::new();
+        for (&id, resident) in &mut self.machines {
+            let Some(machine) = &mut resident.machine else {
+                continue;
+            };
+            if resident.last_used > since {
+                resident.idle_periods = 0;
+                pending = true;
+                continue;
+            }
+            resident.idle_periods = resident.idle_periods.saturating_add(1);
+            let cheap = resident.compile_ms <= CHEAP_COMPILE_MS;
+            if resident.idle_periods == 1 {
+                let before = machine.bytes();
+                machine.cache = machine.dfa.create_cache();
+                freed += before.saturating_sub(machine.bytes());
+                self.stats.idle_cache_releases += 1;
+                pending |= cheap;
+            } else if cheap {
+                evict.push(id);
+            }
+        }
+        for id in evict {
+            if let Some(resident) = self.machines.remove(&id) {
+                freed += resident.machine.as_ref().map_or(0, Machine::bytes);
+                self.stats.idle_evictions += 1;
+            }
+        }
+        self.stats.resident_bytes = self.stats.resident_bytes.saturating_sub(freed);
+        self.armed = pending;
+        IdleTrim {
+            pending,
+            freed_bytes: freed,
+        }
+    }
     fn evict_to(&mut self, target: usize) {
         while self.stats.resident_bytes > target {
             let Some((&victim, _)) = self
@@ -111,6 +183,10 @@ impl Pool {
 #[derive(Debug)]
 struct Resident {
     machine: Option<Machine>,
+    /// How long the machine took to build; only cheap ones are evicted when idle.
+    compile_ms: f64,
+    /// Consecutive idle trims that found this machine unused.
+    idle_periods: u8,
     last_used: u64,
     tuning: Tuning,
 }
@@ -313,13 +389,79 @@ impl Default for MultiDfa {
         Self::new(MultiDfaConfig::default())
     }
 }
+
+/// What one idle pass did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdleTrim {
+    /// A later pass may still free something (a machine was in use, or is idle but
+    /// not yet evicted, or its backend was busy).
+    pub pending: bool,
+    /// Resident machine bytes given back, as the machines account for them.
+    pub freed_bytes: usize,
+}
+
+/// Runs one idle pass over every live backend (see [`enable_idle_trim`]). A backend
+/// busy searching is skipped and counts as pending.
+pub fn trim_idle_machines() -> IdleTrim {
+    let backends: Vec<_> = BACKENDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    let mut total = IdleTrim::default();
+    for backend in backends {
+        let pass = backend.trim_idle();
+        total.pending |= pass.pending;
+        total.freed_bytes += pass.freed_bytes;
+    }
+    total
+}
+
+/// Starts a background thread that trims idle machines every `period` while any
+/// machine is in use, and calls `after` when a pass freed memory (for example to
+/// return free pages to the system). It sleeps without waking once everything idle is trimmed, until a search
+/// runs again. Machines in use stay warm; for an idle one the cost is a fresh search
+/// cache and, for one that compiled within 2 ms, a recompile on its next use.
+pub fn enable_idle_trim(period: Duration, after: fn()) {
+    TRIMMER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("regex-idle-trim".into())
+            .spawn(move || {
+                loop {
+                    std::thread::park();
+                    loop {
+                        std::thread::sleep(period);
+                        let pass = trim_idle_machines();
+                        if pass.freed_bytes != 0 {
+                            after();
+                        }
+                        if !pass.pending {
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("spawn the regex idle trimmer")
+            .thread()
+            .clone()
+    });
+}
 impl MultiDfa {
     /// Creates an independent bounded pool; clones share its machines and limits.
     pub fn new(config: MultiDfaConfig) -> Self {
-        Self(Arc::new(Shared {
+        let shared = Arc::new(Shared {
             config,
             pool: Mutex::new(Pool::default()),
-        }))
+        });
+        let mut backends = BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
+        backends.retain(|backend| backend.strong_count() > 0);
+        backends.push(Arc::downgrade(&shared));
+        Self(shared)
+    }
+    /// One idle pass over this backend alone; see [`trim_idle_machines`].
+    pub fn trim_idle(&self) -> IdleTrim {
+        self.0.trim_idle()
     }
     /// Returns a consistent snapshot of compilation and resident-memory counters.
     pub fn stats(&self) -> MultiDfaStats {
@@ -330,6 +472,9 @@ impl MultiDfa {
     }
 }
 impl MatcherBackend for MultiDfa {
+    fn stats(&self) -> Option<MultiDfaStats> {
+        Some(MultiDfa::stats(self))
+    }
     fn build(&self, patterns: Vec<PatternSpec>) -> PatternSet {
         if patterns.len() < self.0.config.minimum_patterns {
             return PatternSet::from_specs(patterns);
@@ -461,6 +606,12 @@ impl MultiSet {
         };
         pool.clock += 1;
         let clock = pool.clock;
+        if !pool.armed {
+            pool.armed = true;
+            if let Some(trimmer) = TRIMMER.get() {
+                trimmer.unpark();
+            }
+        }
         if !pool.machines.contains_key(&id) {
             let start = Instant::now();
             let limit = self.shared.config.memory_limit;
@@ -486,6 +637,8 @@ impl MultiSet {
                 id,
                 Resident {
                     machine,
+                    compile_ms: elapsed,
+                    idle_periods: 0,
                     last_used: clock,
                     tuning: Tuning::default(),
                 },
