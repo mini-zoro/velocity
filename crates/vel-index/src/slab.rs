@@ -1,4 +1,8 @@
 //! Stable allocation chunks avoid large Vec growth copies and retained allocator pages.
+//!
+//! Only the first chunk grows like a `Vec`: a small project index holds what it uses
+//! instead of 65,536 slots per table (about 6 MiB for an index of a dozen files).
+//! Once that chunk is full, every later chunk is allocated whole and never moves.
 use std::ops::{Index, IndexMut};
 const SHIFT: usize = 16;
 const BLOCK: usize = 1 << SHIFT;
@@ -20,11 +24,15 @@ impl<T> Slab<T> {
         self.len
     }
     pub(crate) fn capacity(&self) -> usize {
-        self.chunks.len() * BLOCK
+        self.chunks.iter().map(Vec::capacity).sum()
     }
     pub(crate) fn push(&mut self, value: T) {
         if self.len.is_multiple_of(BLOCK) {
-            self.chunks.push(Vec::with_capacity(BLOCK));
+            self.chunks.push(if self.chunks.is_empty() {
+                Vec::new()
+            } else {
+                Vec::with_capacity(BLOCK)
+            });
         }
         self.chunks.last_mut().unwrap().push(value);
         self.len += 1;
@@ -62,5 +70,16 @@ mod tests {
         }
         assert_eq!(slab.len(), model.len());
         assert!(slab.iter().copied().eq(model));
+        // Full chunks never grow past the block; only the first one ever reallocated.
+        assert_eq!(slab.capacity(), BLOCK * 4);
+    }
+    #[test]
+    fn a_small_slab_holds_only_what_it_uses() {
+        let mut slab = Slab::default();
+        for n in 0..100u64 {
+            slab.push(n);
+        }
+        assert!(slab.capacity() < 256, "{}", slab.capacity());
+        assert_eq!(slab[99], 99);
     }
 }

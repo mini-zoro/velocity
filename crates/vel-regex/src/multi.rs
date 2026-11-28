@@ -12,12 +12,24 @@ use regex_syntax::hir::{Class, Hir, HirKind};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, TryLockError, Weak,
+        Arc, LazyLock, Mutex, OnceLock, TryLockError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Instant,
+    thread::Thread,
+    time::{Duration, Instant},
 };
 static NEXT_SET: AtomicUsize = AtomicUsize::new(1);
+
+/// Idle machines whose forward and reverse NFAs together have at most this many states
+/// are evicted; larger ones keep their automata and give back only their search cache.
+/// Every machine the twelve-file memory gate project compiles from the bundled
+/// grammars is below it (the largest has 3,935); the bound keeps a pathological user
+/// grammar from being rebuilt after every pause.
+const EVICT_STATES: usize = 8192;
+/// Every live backend, so one pass can trim them all.
+static BACKENDS: LazyLock<Mutex<Vec<Weak<Shared>>>> = LazyLock::new(Mutex::default);
+/// The background trimmer, when the process enabled one.
+static TRIMMER: OnceLock<Thread> = OnceLock::new();
 
 /// Limits shared by all contexts in one backend (normally one syntax set).
 #[derive(Debug, Clone)]
@@ -60,6 +72,10 @@ pub struct MultiDfaStats {
     pub peak_bytes: usize,
     /// Compiled machines removed in LRU order.
     pub evictions: usize,
+    /// Search caches handed back by idle trims (the machine stays compiled).
+    pub idle_cache_releases: usize,
+    /// Cheap machines removed by idle trims; they compile again on their next use.
+    pub idle_evictions: usize,
     /// ASCII line/context classifications performed.
     pub classifications: u64,
     /// Contexts where compilation or a DFA resource limit selected Onig.
@@ -82,6 +98,18 @@ struct Shared {
     config: MultiDfaConfig,
     pool: Mutex<Pool>,
 }
+impl Shared {
+    fn trim_idle(&self) -> IdleTrim {
+        match self.pool.try_lock() {
+            Ok(mut pool) => pool.trim_idle(),
+            Err(TryLockError::Poisoned(error)) => error.into_inner().trim_idle(),
+            Err(TryLockError::WouldBlock) => IdleTrim {
+                pending: true,
+                freed_bytes: 0,
+            },
+        }
+    }
+}
 type Key = Vec<(String, bool, usize)>;
 #[derive(Debug, Default)]
 struct Pool {
@@ -89,8 +117,60 @@ struct Pool {
     machines: HashMap<usize, Resident>,
     clock: u64,
     stats: MultiDfaStats,
+    /// `clock` at the last idle trim: a machine whose `last_used` is not later sat
+    /// unused for a whole trim period.
+    trimmed_at: u64,
+    /// Some machine may still give memory back; the trimmer keeps running.
+    armed: bool,
 }
 impl Pool {
+    /// One idle pass. A machine unused for one trim period hands back its search
+    /// cache; a small one unused for two is evicted.
+    fn trim_idle(&mut self) -> IdleTrim {
+        let since = self.trimmed_at;
+        self.trimmed_at = self.clock;
+        let mut pending = false;
+        let mut freed = 0;
+        let mut evict = Vec::new();
+        for (&id, resident) in &mut self.machines {
+            let Some(machine) = &mut resident.machine else {
+                continue;
+            };
+            if resident.last_used > since {
+                resident.idle_periods = 0;
+                pending = true;
+                continue;
+            }
+            resident.idle_periods = resident.idle_periods.saturating_add(1);
+            let small = machine.nfa_states() <= EVICT_STATES;
+            if resident.idle_periods == 1 {
+                let before = machine.bytes();
+                machine.cache = None;
+                freed += before.saturating_sub(machine.bytes());
+                self.stats.idle_cache_releases += 1;
+                pending |= small;
+            } else if small {
+                evict.push(id);
+            }
+        }
+        for id in evict {
+            if let Some(resident) = self.machines.remove(&id) {
+                freed += resident.machine.as_ref().map_or(0, Machine::bytes);
+                self.stats.idle_evictions += 1;
+            }
+        }
+        // Residents are stored inline (2.4 KiB each), so the table of a pool that
+        // once held a few hundred machines stays at 0.6 MiB after they all leave.
+        if self.machines.capacity() > 4 * self.machines.len().max(16) {
+            self.machines.shrink_to_fit();
+        }
+        self.stats.resident_bytes = self.stats.resident_bytes.saturating_sub(freed);
+        self.armed = pending;
+        IdleTrim {
+            pending,
+            freed_bytes: freed,
+        }
+    }
     fn evict_to(&mut self, target: usize) {
         while self.stats.resident_bytes > target {
             let Some((&victim, _)) = self
@@ -111,6 +191,8 @@ impl Pool {
 #[derive(Debug)]
 struct Resident {
     machine: Option<Machine>,
+    /// Consecutive idle trims that found this machine unused.
+    idle_periods: u8,
     last_used: u64,
     tuning: Tuning,
 }
@@ -125,7 +207,9 @@ struct Tuning {
 #[derive(Debug)]
 struct Machine {
     dfa: DfaRegex,
-    cache: Cache,
+    /// Created on first use; an idle trim drops it (its sparse sets alone are sized
+    /// by the NFA).
+    cache: Option<Cache>,
 
     // DFA-local pattern IDs map back to the original context order.
     map: Vec<usize>,
@@ -178,10 +262,13 @@ fn first_ascii_bytes(hir: &Hir) -> u128 {
     }
 }
 impl Machine {
+    fn nfa_states(&self) -> usize {
+        self.dfa.forward().get_nfa().states().len() + self.dfa.reverse().get_nfa().states().len()
+    }
     fn bytes(&self) -> usize {
         self.dfa.forward().memory_usage()
             + self.dfa.reverse().memory_usage()
-            + self.cache.memory_usage()
+            + self.cache.as_ref().map_or(0, Cache::memory_usage)
             + (self.map.capacity() + self.fallback.capacity()) * size_of::<usize>()
             + self.exact.capacity()
             + self.first_bytes.capacity() * size_of::<u128>()
@@ -283,7 +370,7 @@ impl Machine {
             .build_from_nfa(reverse_nfa)
             .ok()?;
         let dfa = DfaRegex::builder().build_from_dfas(forward, reverse);
-        let cache = dfa.create_cache();
+        let cache = Some(dfa.create_cache());
         Some(Self {
             dfa,
             cache,
@@ -302,8 +389,9 @@ impl Machine {
                 .find(aho_corasick::Input::new(line).span(start..line.len()))
                 .map(|hit| (map[hit.pattern().as_usize()], hit.start(), hit.end())))
         } else {
+            let cache = self.cache.get_or_insert_with(|| self.dfa.create_cache());
             self.dfa
-                .try_search(&mut self.cache, &Input::new(line).span(start..line.len()))
+                .try_search(cache, &Input::new(line).span(start..line.len()))
                 .map(|hit| hit.map(|hit| (hit.pattern().as_usize(), hit.start(), hit.end())))
         }
     }
@@ -313,13 +401,81 @@ impl Default for MultiDfa {
         Self::new(MultiDfaConfig::default())
     }
 }
+
+/// What one idle pass did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IdleTrim {
+    /// A later pass may still free something (a machine was in use, or is idle but
+    /// not yet evicted, or its backend was busy).
+    pub pending: bool,
+    /// Resident machine bytes given back, as the machines account for them.
+    pub freed_bytes: usize,
+}
+
+/// Runs one idle pass over every live backend (see [`enable_idle_trim`]). A backend
+/// busy searching is skipped and counts as pending.
+pub fn trim_idle_machines() -> IdleTrim {
+    let backends: Vec<_> = BACKENDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    let mut total = IdleTrim::default();
+    for backend in backends {
+        let pass = backend.trim_idle();
+        total.pending |= pass.pending;
+        total.freed_bytes += pass.freed_bytes;
+    }
+    total
+}
+
+/// Starts a background thread that trims idle machines every `period` while any
+/// machine is in use, and calls `after` when a pass freed memory (for example to
+/// return free pages to the system). It sleeps without waking once everything idle is
+/// trimmed, until a search runs again. Machines in use stay warm. A machine unused for
+/// a whole period gives back its search cache, which refills as it searches again; one
+/// unused for two periods is evicted (unless its NFAs exceed 8,192 states) and compiles
+/// again on its next use.
+pub fn enable_idle_trim(period: Duration, after: fn()) {
+    TRIMMER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("regex-idle-trim".into())
+            .spawn(move || {
+                loop {
+                    std::thread::park();
+                    loop {
+                        std::thread::sleep(period);
+                        let pass = trim_idle_machines();
+                        if pass.freed_bytes != 0 {
+                            after();
+                        }
+                        if !pass.pending {
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("spawn the regex idle trimmer")
+            .thread()
+            .clone()
+    });
+}
 impl MultiDfa {
     /// Creates an independent bounded pool; clones share its machines and limits.
     pub fn new(config: MultiDfaConfig) -> Self {
-        Self(Arc::new(Shared {
+        let shared = Arc::new(Shared {
             config,
             pool: Mutex::new(Pool::default()),
-        }))
+        });
+        let mut backends = BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
+        backends.retain(|backend| backend.strong_count() > 0);
+        backends.push(Arc::downgrade(&shared));
+        Self(shared)
+    }
+    /// One idle pass over this backend alone; see [`trim_idle_machines`].
+    pub fn trim_idle(&self) -> IdleTrim {
+        self.0.trim_idle()
     }
     /// Returns a consistent snapshot of compilation and resident-memory counters.
     pub fn stats(&self) -> MultiDfaStats {
@@ -330,6 +486,9 @@ impl MultiDfa {
     }
 }
 impl MatcherBackend for MultiDfa {
+    fn stats(&self) -> Option<MultiDfaStats> {
+        Some(MultiDfa::stats(self))
+    }
     fn build(&self, patterns: Vec<PatternSpec>) -> PatternSet {
         if patterns.len() < self.0.config.minimum_patterns {
             return PatternSet::from_specs(patterns);
@@ -461,6 +620,12 @@ impl MultiSet {
         };
         pool.clock += 1;
         let clock = pool.clock;
+        if !pool.armed {
+            pool.armed = true;
+            if let Some(trimmer) = TRIMMER.get() {
+                trimmer.unpark();
+            }
+        }
         if !pool.machines.contains_key(&id) {
             let start = Instant::now();
             let limit = self.shared.config.memory_limit;
@@ -486,6 +651,7 @@ impl MultiSet {
                 id,
                 Resident {
                     machine,
+                    idle_periods: 0,
                     last_used: clock,
                     tuning: Tuning::default(),
                 },
@@ -865,7 +1031,9 @@ mod tests {
                 ))
                 .unwrap();
         });
-        let result = receiver.recv_timeout(std::time::Duration::from_secs(1));
+        // A search that waits for the pool would never answer while the lock is held, so
+        // the bound only has to outlast a busy machine scheduling the searching thread.
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(120));
         drop(lock);
         thread.join().unwrap();
         let (existing, registered) =

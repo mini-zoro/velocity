@@ -25,6 +25,10 @@ pub use tm_language::TmLanguageError;
 #[cfg(feature = "matcher-profile")]
 pub use vel_regex::profile as matcher_profile;
 pub use vel_regex::trim_runtime_caches as trim_regex_caches;
+pub use vel_regex::{
+    IdleTrim, enable_idle_trim as enable_regex_idle_trim,
+    trim_idle_machines as trim_idle_regex_machines,
+};
 pub use vel_scope::{Scope, ScopeOp, ScopeStack, ScopeStackOp};
 pub use yaml_load::ParseSyntaxError;
 

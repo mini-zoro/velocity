@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use vel_regex::{
-    MatcherBackend, MultiDfa, MultiDfaConfig, OnigBackend, PatternSpec, Regex, SearchCache,
+    MatcherBackend, MultiDfa, MultiDfaConfig, OnigBackend, PatternSet, PatternSpec, Regex,
+    SearchCache,
 };
 
 fn check(patterns: &[&str], lines: &[&str]) {
@@ -339,4 +340,65 @@ fn prefix_filter_preserves_onig_search_to_semantics() {
             }
         }
     }
+}
+
+#[test]
+fn idle_trims_release_unused_caches_then_machines_and_keep_every_match() {
+    let backend = MultiDfa::new(MultiDfaConfig {
+        minimum_patterns: 1,
+        ..MultiDfaConfig::default()
+    });
+    let specs = |patterns: &[&str]| {
+        patterns
+            .iter()
+            .map(|p| PatternSpec {
+                regex: Regex::new((*p).into()),
+                allow_empty: false,
+            })
+            .collect::<Vec<_>>()
+    };
+    let hot = backend.build(specs(&[r"\bfn\b", r"\blet\b", "[a-z_]+", "[0-9]+"]));
+    let cold = backend.build(specs(&[r"\bdef\b", r"\bclass\b", r"[A-Z]\w*", ":"]));
+    let lines = [
+        "fn main() { let value_1 = 42; }\n",
+        "class Foo: def bar(self): return Baz\n",
+    ];
+    let run = |set: &PatternSet| {
+        let mut cache = SearchCache::default();
+        lines
+            .iter()
+            .flat_map(|line| {
+                cache.reset_line();
+                (0..line.len())
+                    .map(|start| set.find_earliest(line, start, &mut cache))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let (hot_matches, cold_matches) = (run(&hot), run(&cold));
+    let compiled = backend.stats().compilations;
+    assert_eq!(compiled, 2);
+    // Both machines ran since the backend started: nothing is idle yet.
+    assert_eq!(backend.trim_idle().freed_bytes, 0);
+    assert_eq!(run(&hot), hot_matches);
+    // The cold machine sat out a whole period: it hands back its search cache only.
+    let pass = backend.trim_idle();
+    assert!(pass.pending && pass.freed_bytes > 0);
+    assert_eq!(backend.stats().idle_cache_releases, 1);
+    assert_eq!(backend.stats().idle_evictions, 0);
+    assert_eq!(run(&hot), hot_matches);
+    // A second idle period evicts it ...
+    backend.trim_idle();
+    assert_eq!(backend.stats().idle_evictions, 1);
+    assert_eq!(backend.stats().compilations, compiled);
+    // ... and its next use compiles it again, with the same matches.
+    assert_eq!(run(&cold), cold_matches);
+    assert_eq!(backend.stats().compilations, compiled + 1);
+    // Once nothing runs, two more periods leave nothing for a later pass.
+    backend.trim_idle();
+    backend.trim_idle();
+    assert!(!backend.trim_idle().pending);
+    assert_eq!(backend.stats().idle_evictions, 3);
+    assert_eq!(run(&hot), hot_matches);
+    assert_eq!(run(&cold), cold_matches);
 }

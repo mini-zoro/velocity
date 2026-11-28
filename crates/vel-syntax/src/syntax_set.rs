@@ -1759,6 +1759,10 @@ impl SyntaxSet {
         )
         .map(|context| Some(context.matcher.clone()))
     }
+    /// Resident regex machine counters of this set's matching backend, if it keeps any.
+    pub fn matcher_stats(&self) -> Option<vel_regex::MultiDfaStats> {
+        self.matcher_backend.stats()
+    }
     /// Chooses the ordered-context matching backend. Configure before creating parser states.
     pub fn with_matcher_backend(mut self, backend: Arc<dyn MatcherBackend>) -> Self {
         self.matcher_backend = backend;

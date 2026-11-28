@@ -100,3 +100,65 @@ fn official_line_ops_rewinds_and_memoized_transitions_agree() {
         println!("syntax-differential-digest {}", digest.finalize());
     }
 }
+
+/// The regex idle trimmer may evict any machine between two searches; a machine
+/// compiled again must match exactly what Onig does. Every official syntax test is
+/// parsed with three idle passes (one full eviction) every 64 lines and between files.
+#[test]
+fn official_line_ops_agree_when_idle_trims_evict_machines_mid_parse() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/sublime-packages");
+    let onig = Arc::new(
+        SyntaxSet::load_directories(&[&root])
+            .unwrap()
+            .with_matcher_backend(Arc::new(OnigBackend::default())),
+    );
+    let backend = Arc::new(MultiDfa::default());
+    let multi = Arc::new((*onig).clone().with_matcher_backend(backend.clone()));
+    let evict = || {
+        for _ in 0..3 {
+            backend.trim_idle();
+        }
+    };
+    let mut files: Vec<_> = walkdir::WalkDir::new(&root)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry.file_type().is_file()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("syntax_test_")
+        })
+        .map(|entry| entry.into_path())
+        .collect();
+    files.sort();
+    let mut lines = 0;
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap().replace('\r', "");
+        let syntax = text.lines().next().unwrap().split('"').nth(1).unwrap();
+        let mut reference =
+            ParseState::new(onig.clone(), onig.find_syntax_by_path(syntax).unwrap())
+                .with_line_cache_capacity(0);
+        let mut candidate =
+            ParseState::new(multi.clone(), multi.find_syntax_by_path(syntax).unwrap())
+                .with_line_cache_capacity(0);
+        for (row, line) in text.split_inclusive('\n').enumerate() {
+            if row % 64 == 63 {
+                evict();
+            }
+            assert_eq!(
+                candidate.parse_line(line).unwrap(),
+                reference.parse_line(line).unwrap(),
+                "{}:{}",
+                path.display(),
+                row + 1
+            );
+            lines += 1;
+        }
+        evict();
+    }
+    assert_eq!(lines, 193_704);
+    let stats = backend.stats();
+    assert!(stats.idle_evictions > stats.pattern_sets, "{stats:?}");
+    assert!(stats.compilations > stats.pattern_sets, "{stats:?}");
+}

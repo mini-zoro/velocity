@@ -9,7 +9,7 @@ fn bounded(body: impl FnOnce() + Send + 'static) {
         let _ = tx.send(result);
     });
     match rx
-        .recv_timeout(Duration::from_secs(15))
+        .recv_timeout(crate::test_timing::HANG_GUARD)
         .expect("document operation hung")
     {
         Ok(()) => {}
@@ -130,7 +130,10 @@ fn r19_special_restore_watchdog_backs_up_and_keeps_dirty_text() {
         crate::restore_io::block_next();
         let at = Instant::now();
         let mut a = restore(data.path());
-        assert!(at.elapsed() < Duration::from_secs(8));
+        // The blocked reader never returns, so getting here at all (within `bounded`'s
+        // hang guard) shows the watchdog fired; the message below says so. The 8 s bound
+        // is a timing-run contract.
+        crate::test_timing::within(at.elapsed(), Duration::from_secs(8), "restore watchdog");
         assert!(a.panels.message.contains("timed out"));
         assert!(a.panels.message.contains(".bak"));
         assert!(
@@ -404,7 +407,7 @@ fn r19_special_open_and_external_reload_reject_nonregular_files_nonmodally() {
                 }
                 let text = a.workspace.editor().text.to_string();
                 let _socket = special(&path, kind);
-                let until = Instant::now() + Duration::from_secs(5);
+                let until = Instant::now() + crate::test_timing::HANG_GUARD;
                 loop {
                     a.workspace.poll();
                     a.publish_resource_reports();

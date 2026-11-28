@@ -18,12 +18,12 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-// Runner baseline (2026-11-28, macOS 15, 1024x768 at 1x): 87-91 MiB for one window
-// (main was 122-127 MiB) and 6-11 MiB for each further window; the limits leave about
-// 7% and 2 MiB of room. See "Memory gate" in docs/performance.md for how they map
-// to a Retina Mac.
-let defaultSingleLimitMiB = 95.0
-let defaultWindowLimitMiB = 12.0
+// Runner baseline (2026-11-29, macOS 15, 1024x768 at 1x, read after the 20 s settle):
+// 82.8-85.8 MiB for one window (the round before was 87-89 MiB) and 5.0-7.3 MiB for
+// each further window; the limits leave about 7% and 2.5 MiB of room. See "Memory
+// gate" in docs/performance.md for how they map to a Retina Mac.
+let defaultSingleLimitMiB = 91.0
+let defaultWindowLimitMiB = 10.0
 
 struct MemoryBuild {
     let label: String
@@ -96,6 +96,8 @@ final class MemorySession {
     let files: [String]
     let report: Report
     let extraEnvironment: [String: String]
+    /// Also dump heap and allocation call trees with one window (the gated state).
+    var dumpOneWindow = false
     var pid: pid_t = 0
 
     /// Every session edits and saves a fresh copy of the project, so all sessions
@@ -187,9 +189,12 @@ final class MemorySession {
     func footprint() -> UInt64 { footprintBytes(pid) ?? 0 }
 
     /// Samples until six consecutive readings 0.5 s apart stay within 512 KiB, after at
-    /// least `minimum` seconds: the drawable pool trims 350 ms after the last frame, and
-    /// index, highlight and allocator work settle within a few seconds.
-    func settle(minimum: Double = 4, timeout: Double = 45) -> UInt64 {
+    /// least `minimum` seconds: the drawable pool trims 350 ms after the last frame,
+    /// index, highlight and allocator work settle within a few seconds, and the regex
+    /// idle trimmer hands back what the session stopped using after 10-15 s (then asks
+    /// for allocator relief, which waits for 0.75 s of quiet and at most 5 s of cooldown).
+    /// A shorter wait could land between two trims and read a state that is still falling.
+    func settle(minimum: Double = 20, timeout: Double = 60) -> UInt64 {
         sleep(seconds: minimum)
         var readings: [UInt64] = [footprint()]
         let deadline = Date().addingTimeInterval(timeout)
@@ -249,6 +254,7 @@ final class MemorySession {
         sample.single = settle()
         let one = footprintCategories(pid, save: diagnostics ? logs.appendingPathComponent("footprint-1w.txt").path : nil)
         sample.categories.append("1w \(describeCategories(one))")
+        if dumpOneWindow { dump("stacks-1w", extra: true) }
 
         cli(["-n", path(10)])
         _ = waitUntil(15) { windows() >= 2 }
@@ -487,6 +493,7 @@ func scenarioMemory(_ options: ArraySlice<String>) -> Never {
         _ = shell("pkill -x velocity 2>/dev/null; true")
         let session = MemorySession(build: build, name: "memory-\(build.label)-stacks", root: work, repository: root,
                                     report: report, environment: ["MallocStackLogging": "lite"])
+        session.dumpOneWindow = true
         if let sample = session.run(diagnostics: false) {
             report.note("\(build.label) with MallocStackLogging", detail: "1w \(mib(sample.single)) 3w \(mib(sample.three))")
             session.dump("stacks", extra: true)

@@ -145,6 +145,8 @@ struct WidgetStyle {
 struct Prepared {
     path: Vec<(String, Vec<String>)>,
     style: Style,
+    /// Frame of the latest paint that looked this entry up (shared paint cache only).
+    seen: u64,
 }
 /// Conservative selector for a rule that depends on settings. A match keeps the full resolver.
 /// Parent order and negations may produce extra matches, never an unsafe settings-free choice.
@@ -263,6 +265,7 @@ impl Prepared {
                 })
                 .collect(),
             style,
+            seen: 0,
         }
     }
 }
@@ -542,11 +545,16 @@ impl ThemeUi {
     /// transition state are never read again. Only the 4096-entry cap reclaimed them,
     /// so closed tabs stayed resident and the cap cleared every live transition at once.
     /// An evicted widget that paints again resolves through the shared paint cache.
+    ///
+    /// The shared paint cache ages out the same way. Its keys carry the identity of a
+    /// view's projected settings, and every opened tab projects new ones, so entries of
+    /// closed tabs were never looked up again either and it, too, grew to its cap.
     fn sweep(&mut self) {
         let frame = self.frame;
         let fresh = |seen: u64| frame.saturating_sub(seen) <= SWEEP_AGE;
         self.widgets.retain(|_, widget| fresh(widget.seen));
         self.states.retain(|_, state| fresh(state.seen));
+        self.prepared.retain(|_, prepared| fresh(prepared.seen));
     }
     /// Reclaims cold widget state and decoded pixels not used in the latest scene.
     /// Keeps live widget transitions and the latest scene's images intact.
@@ -554,6 +562,7 @@ impl ThemeUi {
         self.sweep();
         self.widgets.shrink_to_fit();
         self.states.shrink_to_fit();
+        self.prepared.shrink_to_fit();
         self.metrics.trim_caches()
     }
     /// Resolver calls, paint conversion misses and settings-free calls, for diagnostics.
@@ -704,10 +713,12 @@ impl ThemeUi {
             }
             Prepared::new(&path, style)
         };
+        let frame = self.frame;
         let cached = self.prepared.entry(key).or_insert_with(|| {
             self.misses += 1;
             prepare()
         });
+        cached.seen = frame;
         // The borrowed engine address can be reused after eviction. Check complete input paths;
         // settings have a unique immutable value identity and theme replacement clears this cache.
         if !cached.matches(&path) {
@@ -1675,6 +1686,10 @@ fn highlight_ranges(
 mod tests {
     use super::*;
     use vel_theme::Element;
+    /// Hang guard: stops a wait that would otherwise never end. It is not a latency
+    /// bound; the test checks the condition it waits for.
+    #[cfg(target_os = "macos")]
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(120);
 
     /// A command caption too long for its row keeps its last segment and shortens the part
     /// before it, with the match colour on the right characters of both parts; one that fits
@@ -1813,7 +1828,7 @@ mod tests {
         {
             use vel_render::font::Fonts;
             let mut fonts = Fonts::load().unwrap();
-            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = Instant::now() + HANG_GUARD;
             for scale in [1., 2.] {
                 let shape = |fonts: &mut Fonts, run: &TextRun| {
                     fonts.shape_ui(
@@ -2182,6 +2197,40 @@ mod tests {
             ui.states.len()
         );
         assert!(ui.widgets.contains_key(&1) && ui.states.contains_key(&1));
+    }
+    #[test]
+    fn paint_entries_of_closed_views_settings_age_out_and_live_ones_stay_cached() {
+        let source = r##"{"rules":[{"class":"tab","fg":"#112233"}]}"##;
+        let palette = Palette::default();
+        let mut ui = ThemeUi::new(Arc::new(Theme::parse(source, &palette).unwrap()), palette);
+        let live = Settings::default();
+        let path = ElementPath(&[Element::new("window", &[]), Element::new("tab", &[])]);
+        let now = Instant::now();
+        // Every opened view projects settings of its own identity; each is painted for a
+        // few frames, then the view closes.
+        for view in 0..1_000u64 {
+            let settings = live.project(["ui_scale"]);
+            for _ in 0..2 {
+                ui.begin_frame(now);
+                ui.style(1, &path, &live);
+                ui.style(1_000 + view, &path, &settings);
+            }
+        }
+        let bound = (SWEEP_EVERY + SWEEP_AGE) as usize;
+        assert!(
+            ui.prepared.len() <= bound,
+            "paint entries of closed views stay until the cap: {}",
+            ui.prepared.len()
+        );
+        let misses = ui.cache_stats()[1];
+        ui.begin_frame(now);
+        let first = ui.style(1, &path, &live);
+        assert_eq!(
+            ui.cache_stats()[1],
+            misses,
+            "the live view's entry is still cached"
+        );
+        assert_eq!(first.foreground, ui.style(1, &path, &live).foreground);
     }
     #[test]
     fn retained_widgets_invalidate_on_ancestor_settings_and_theme_changes() {

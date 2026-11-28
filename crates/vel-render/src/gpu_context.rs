@@ -131,6 +131,11 @@ impl GpuContext {
     fn make_instance() -> wgpu::Instance {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: BACKEND,
+            // Nothing here draws or dispatches indirectly, so wgpu's validation of
+            // indirect arguments never runs; it still built a compute pipeline and its
+            // buffers with every device (about 0.2 MiB of footprint, headless).
+            flags: wgpu::InstanceFlags::from_build_config()
+                .difference(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         })
     }
