@@ -6759,22 +6759,19 @@ impl AppHandler for App {
                 w.set_content_background(Some(self.content_background()));
                 // Committed with the window: its first composite shows this frame,
                 // not its background colour until the first visible display tick
-                // (about 150 ms after ordering in on the 2026-11-28 native trace).
-                // A drawable committed with a transaction is composited once its GPU
-                // work completes, so only a finished frame goes with the window: on
-                // CI's virtual GPU, two of three dark launches kept the ordered window
-                // invisible until the first tick. Otherwise the window shows its theme
-                // colours first, as before.
+                // (about 150 ms after ordering in on the 2026-11-28 native trace). The
+                // compositor shows a transaction's drawable once its GPU work is done;
+                // whether that was already so here is recorded for native traces.
                 if self.options.mode == Mode::Interactive && w.presents_with_window() {
                     let renderer = self.renderer.as_mut().ok_or("renderer missing")?;
-                    if !renderer.gpu_idle_by(Instant::now() + LAUNCH_GPU_WAIT) {
-                        self.clock.mark("first_frame_gpu_busy_at_launch");
+                    self.clock.mark(if renderer.gpu_idle() {
+                        "first_frame_gpu_done_at_launch"
                     } else {
-                        self.clock.mark("first_frame_gpu_done_at_launch");
-                        if let Some(times) = renderer.present_prepared()? {
-                            self.clock
-                                .mark_at("first_frame_presented_with_window", times.presented);
-                        }
+                        "first_frame_gpu_busy_at_launch"
+                    });
+                    if let Some(times) = renderer.present_prepared()? {
+                        self.clock
+                            .mark_at("first_frame_presented_with_window", times.presented);
                     }
                 }
             }
@@ -7359,10 +7356,6 @@ const INTERACTIVE_PRESENTED_WAIT: Duration = Duration::from_millis(250);
 /// its rows; a slower grammar shows plain text and the startup wait swaps in the
 /// styled frame as soon as it arrives.
 const STARTUP_HIGHLIGHT_WAIT: Duration = Duration::from_millis(50);
-/// How long a starting window waits for its prepared frame's GPU work before it
-/// presents the frame with the window (`WindowHandle::presents_with_window`).
-#[cfg(target_os = "macos")]
-const LAUNCH_GPU_WAIT: Duration = Duration::from_millis(8);
 /// Rows asked for below the estimated viewport before the first scene: the window's
 /// content size includes the tab and status bars, so the estimate covers the scene.
 const STARTUP_HIGHLIGHT_MARGIN: usize = 8;

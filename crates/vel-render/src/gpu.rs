@@ -1276,21 +1276,13 @@ impl Renderer {
             .transpose()
     }
     /// Waits for GPU completion outside any measured frame.
-    /// Whether all submitted GPU work, such as the prepared first frame, has finished,
-    /// checking without blocking until `deadline`. A blocking `PollType::Wait` with a
-    /// 12 ms timeout returned after about 70 ms on CI's virtual GPU (run 46170955520).
-    pub fn gpu_idle_by(&self, deadline: Instant) -> bool {
-        loop {
-            match self.gpu.device.poll(wgpu::PollType::Poll) {
-                Ok(status) if status.is_queue_empty() => return true,
-                Ok(_) => {}
-                Err(_) => return false,
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_micros(250));
-        }
+    /// Whether all submitted GPU work, such as the prepared first frame, has finished.
+    /// Does not block.
+    pub fn gpu_idle(&self) -> bool {
+        self.gpu
+            .device
+            .poll(wgpu::PollType::Poll)
+            .is_ok_and(|status| status.is_queue_empty())
     }
     pub fn wait_idle(&self) -> Result<(), String> {
         self.gpu.check_device()?;
