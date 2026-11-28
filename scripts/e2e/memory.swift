@@ -18,12 +18,12 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-// Runner baseline (2026-11-28, macOS 15, 1024x768 at 1x): 87-91 MiB for one window
-// (main was 122-127 MiB) and 6-11 MiB for each further window; the limits leave about
-// 7% and 2 MiB of room. See "Memory gate" in docs/performance.md for how they map
-// to a Retina Mac.
-let defaultSingleLimitMiB = 95.0
-let defaultWindowLimitMiB = 12.0
+// Runner baseline (2026-11-29, macOS 15, 1024x768 at 1x, read after the 20 s settle):
+// 82.8-85.8 MiB for one window (the round before was 87-89 MiB) and 5.0-7.3 MiB for
+// each further window; the limits leave about 7% and 2.5 MiB of room. See "Memory
+// gate" in docs/performance.md for how they map to a Retina Mac.
+let defaultSingleLimitMiB = 91.0
+let defaultWindowLimitMiB = 10.0
 
 struct MemoryBuild {
     let label: String
