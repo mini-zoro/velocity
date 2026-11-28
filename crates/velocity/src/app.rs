@@ -7567,6 +7567,9 @@ mod app_chrome;
 mod lane_b_round18_tests;
 
 #[cfg(test)]
+#[path = "app_memory_probe_tests.rs"]
+mod memory_probe_tests;
+#[cfg(test)]
 #[path = "app_memory_soak_tests.rs"]
 mod memory_soak_tests;
 #[cfg(test)]

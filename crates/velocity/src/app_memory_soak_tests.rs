@@ -9,9 +9,9 @@ use super::*;
 use crate::alloc_count::{allocation_calls, live_bytes};
 use vel_text::Text;
 
-const MIB: isize = 1024 * 1024;
+pub(super) const MIB: isize = 1024 * 1024;
 
-fn app() -> App {
+pub(super) fn app() -> App {
     app_with_text(Text::new())
 }
 
@@ -53,29 +53,47 @@ fn two_apps_keep_text_pixels_when_fonts_are_shared() {
     assert_eq!(pixels(&mut second, Fonts::load_shared().unwrap()), before);
 }
 
-fn named(a: &mut App, name: &str, args: Value) {
+pub(super) fn named(a: &mut App, name: &str, args: Value) {
     a.run_named(None, name, &args);
 }
 
-/// Lets workers publish and retire what they hold, then reads the live heap. It returns
-/// as soon as two readings agree; the 30 s limit only bounds a heap that never settles
-/// (a loaded machine can keep a worker from retiring its memory for seconds).
-fn settled(a: &mut App) -> isize {
-    let mut last = live_bytes();
+/// Painted frames after which the theme has swept every widget that is no longer
+/// drawn (`SWEEP_AGE` + `SWEEP_EVERY` in vel-ui's theme).
+const THEME_SWEEP_FRAMES: usize = 361;
+
+/// Lets workers publish and retire what they hold, then reads the live heap.
+///
+/// Two things made the old reading (two samples 50 ms apart within 64 KiB) drift up
+/// across cycles: analysis threads of just-closed tabs were still retiring their
+/// last job, slowly enough to pass that test, and the theme sweeps a closed tab's
+/// widget state only after 240 painted frames, which a cycle of a few frames never
+/// reaches. This paints frames until the theme's sweep has run, then requires four
+/// samples over 150 ms within 16 KiB. The 30 s limit only bounds a heap that never
+/// settles (a loaded machine can keep a worker from retiring its memory for seconds).
+pub(super) fn settled(a: &mut App) -> isize {
     let limit = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < limit {
+    let step = |a: &mut App| {
         a.poll_workspace_model();
         a.panels.poll(&mut a.workspace, 0..0);
         a.sync_active_view();
         let _ = a.scene();
-        std::thread::sleep(Duration::from_millis(50));
-        let now = live_bytes();
-        if (now - last).abs() < 64 * 1024 {
-            return now;
-        }
-        last = now;
+    };
+    for _ in 0..THEME_SWEEP_FRAMES {
+        step(a);
     }
-    last
+    let mut samples = vec![live_bytes()];
+    while Instant::now() < limit {
+        step(a);
+        std::thread::sleep(Duration::from_millis(50));
+        samples.push(live_bytes());
+        let recent = &samples[samples.len().saturating_sub(4)..];
+        if recent.len() == 4
+            && recent.iter().max().unwrap() - recent.iter().min().unwrap() < 16 * 1024
+        {
+            return *recent.last().unwrap();
+        }
+    }
+    *samples.last().unwrap()
 }
 
 /// Closes the active sheet without a save prompt.
@@ -493,4 +511,257 @@ fn memory_soak_floating_tab_moves_allocate_nothing_and_drags_return_to_baseline(
     }
     let after = settled(&mut a);
     assert_flat("floating tab drags", base, after, MIB / 4);
+}
+
+/// Polls the window until `ready`; a 120 s hang guard, not a latency bound.
+#[track_caller]
+fn wait_until(a: &mut App, what: &str, ready: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        a.poll_workspace_model();
+        a.panels.poll(&mut a.workspace, 0..0);
+        a.sync_active_view();
+        if ready(a) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: {} / {:?}",
+            a.panels.message,
+            a.workspace.messages
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Every project folder has an index that is neither loading nor scanning.
+fn index_idle(a: &App) -> bool {
+    a.panels.intel.projects.len() == a.workspace.folders.len() && !a.panels.intel.busy()
+}
+
+/// A project directory with a `.sublime-project` and `files` Rust and Markdown files,
+/// each with identifiers of its own.
+fn write_project(root: &Path, name: &str, files: usize) -> PathBuf {
+    let dir = root.join(name);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    for i in 0..files {
+        std::fs::write(
+            dir.join(format!("src/{name}_{i}.rs")),
+            format!(
+                "/// {name} item {i}\npub fn {name}_item_{i}(value: u32) -> u32 {{\n    let {name}_local_{i} = value * {i};\n    {name}_local_{i} + 1\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.join("README.md"),
+        format!("# {name}\n\nSee `{name}_item_0` and `{name}_item_1`.\n"),
+    )
+    .unwrap();
+    let project = dir.join(format!("{name}.sublime-project"));
+    std::fs::write(&project, r#"{"folders": [{"path": "."}]}"#).unwrap();
+    project
+}
+
+#[test]
+#[ignore = "memory soak: run alone with --ignored --test-threads=1"]
+fn memory_soak_project_switches_return_to_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let projects: Vec<_> = ["alpha", "bravo", "charlie", "delta"]
+        .iter()
+        .map(|name| write_project(&root, name, 12))
+        .collect();
+    let mut a = app();
+    let cycle = |a: &mut App| {
+        for project in &projects {
+            named(a, "open_project", json!({"file": project}));
+            wait_until(a, "project index", index_idle);
+            let folder = project.parent().unwrap();
+            let name = folder.file_name().unwrap().to_str().unwrap();
+            for i in 0..3 {
+                named(
+                    a,
+                    "open_file",
+                    json!({"file": folder.join(format!("src/{name}_{i}.rs"))}),
+                );
+            }
+            let _ = a.scene();
+            named(
+                a,
+                "show_overlay",
+                json!({"overlay": "goto", "text": "@item"}),
+            );
+            let _ = a.scene();
+            named(a, "hide_overlay", json!({}));
+            let _ = settled(a);
+        }
+    };
+    cycle(&mut a);
+    let base = settled(&mut a);
+    for _ in 0..4 {
+        cycle(&mut a);
+    }
+    let after = settled(&mut a);
+    // One project at a time: one index, one project workspace writer.
+    assert_eq!(a.panels.intel.projects.len(), 1);
+    assert!(a.sessions.borrow().project_writers() <= 1);
+    assert_flat("project switches", base, after, MIB);
+}
+
+#[test]
+#[ignore = "memory soak: run alone with --ignored --test-threads=1"]
+fn memory_soak_find_in_files_repeated_returns_to_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let project = write_project(&root, "search", 60);
+    let mut a = app();
+    named(&mut a, "open_project", json!({"file": project}));
+    wait_until(&mut a, "project index", index_idle);
+    let search = |a: &mut App, pattern: &str, use_buffer: bool| {
+        named(
+            a,
+            "show_panel",
+            json!({"panel": "find_in_files", "pattern": pattern, "use_buffer": use_buffer}),
+        );
+        named(a, "find_in_files_start", json!({}));
+        wait_until(a, "find in files", |a| a.panels.file_complete);
+        let _ = a.scene();
+    };
+    // Results in the Find Results buffer accumulate by design until it closes, so each
+    // cycle searches twice, then closes the buffer.
+    let buffer_cycle = |a: &mut App| {
+        search(a, "search_local_", true);
+        search(a, "value", true);
+        named(a, "hide_panel", json!({}));
+        assert!(a.workspace.tabs[a.workspace.active].find_results);
+        discard(a);
+    };
+    buffer_cycle(&mut a);
+    let base = settled(&mut a);
+    for _ in 0..8 {
+        buffer_cycle(&mut a);
+    }
+    let after = settled(&mut a);
+    assert_flat("find in files, buffer closed", base, after, MIB);
+
+    // Results shown in the panel replace the previous search.
+    search(&mut a, "search_local_", false);
+    named(&mut a, "hide_panel", json!({}));
+    let base = settled(&mut a);
+    for _ in 0..8 {
+        search(&mut a, "search_local_", false);
+        search(&mut a, "value", false);
+        named(&mut a, "hide_panel", json!({}));
+    }
+    search(&mut a, "search_local_", false);
+    named(&mut a, "hide_panel", json!({}));
+    let after = settled(&mut a);
+    assert_flat("find in files, panel", base, after, MIB);
+}
+
+#[test]
+#[ignore = "memory soak: run alone with --ignored --test-threads=1"]
+fn memory_soak_project_files_added_and_deleted_return_to_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let project = write_project(&root, "churn", 8);
+    let folder = project.parent().unwrap().to_path_buf();
+    let mut a = app();
+    named(&mut a, "open_project", json!({"file": project}));
+    wait_until(&mut a, "project index", index_idle);
+    let defined = |a: &App, name: &str| {
+        a.panels.intel.projects[0]
+            .index
+            .lookup_definition(name)
+            .len()
+    };
+    let mut round = 0;
+    let mut cycle = |a: &mut App| {
+        round += 1;
+        let names: Vec<_> = (0..40).map(|i| format!("added_{round}_{i}")).collect();
+        for name in &names {
+            std::fs::write(
+                folder.join(format!("src/{name}.rs")),
+                format!("pub fn {name}_item() -> u32 {{ let {name}_local = 1; {name}_local }}\n"),
+            )
+            .unwrap();
+        }
+        let last = format!("{}_item", names[names.len() - 1]);
+        wait_until(a, "added files indexed", |a| defined(a, &last) == 1);
+        for name in &names {
+            std::fs::remove_file(folder.join(format!("src/{name}.rs"))).unwrap();
+        }
+        wait_until(a, "deleted files dropped", |a| {
+            names
+                .iter()
+                .all(|name| defined(a, &format!("{name}_item")) == 0)
+        });
+        wait_until(a, "project index", index_idle);
+    };
+    cycle(&mut a);
+    let base = settled(&mut a);
+    let storage = |a: &App| {
+        a.panels.intel.projects[0]
+            .index
+            .shared_index()
+            .read()
+            .unwrap()
+            .storage_bytes() as isize
+    };
+    let base_storage = storage(&a);
+    for _ in 0..6 {
+        cycle(&mut a);
+    }
+    let after = settled(&mut a);
+    // Spellings of deleted files are compacted away once a quarter of the index is dead.
+    let grown_storage = storage(&a) - base_storage;
+    assert!(
+        grown_storage < 256 * 1024,
+        "index storage grew {grown_storage} bytes over the churn"
+    );
+    assert_flat("files added and deleted", base, after, MIB);
+}
+
+#[test]
+#[ignore = "memory soak: run alone with --ignored --test-threads=1"]
+fn memory_soak_idle_regex_trims_and_recompiles_return_to_baseline() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let files = [
+        "crates/velocity/src/cli.rs",
+        "docs/behavior.md",
+        "Cargo.toml",
+        ".github/workflows/ci.yml",
+        "scripts/e2e/run.sh",
+        "scripts/bench-headless.py",
+    ]
+    .map(|name| repo.join(name));
+    let mut a = app();
+    let idle = |a: &mut App| {
+        let _ = settled(a);
+        // Two idle periods: caches first, then cheap machines.
+        for _ in 0..3 {
+            vel_syntax::trim_idle_regex_machines();
+        }
+    };
+    let cycle = |a: &mut App| {
+        for path in &files {
+            named(a, "open_file", json!({"file": path}));
+            let _ = settled(a);
+        }
+        named(a, "close_all", json!({}));
+        idle(a);
+    };
+    cycle(&mut a);
+    let base = settled(&mut a);
+    let stats = a.workspace.assets.syntaxes.matcher_stats().unwrap();
+    for _ in 0..5 {
+        cycle(&mut a);
+    }
+    let after = settled(&mut a);
+    let later = a.workspace.assets.syntaxes.matcher_stats().unwrap();
+    // Every cycle really evicted and recompiled machines.
+    assert!(later.idle_evictions > stats.idle_evictions);
+    assert!(later.compilations > stats.compilations);
+    assert_flat("idle regex trims", base, after, MIB);
 }
