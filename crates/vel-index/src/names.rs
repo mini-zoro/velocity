@@ -100,8 +100,13 @@ impl Names {
                 self.arena.len() < 4096,
                 "index spelling arena exceeds 4 GiB of chunks"
             );
-            self.arena
-                .push(String::with_capacity(CHUNK.max(text.len())));
+            // Labels are (chunk, offset) pairs, so the first chunk may grow in place
+            // like a String; later chunks start whole and never reallocate.
+            self.arena.push(if self.arena.is_empty() {
+                String::with_capacity(text.len())
+            } else {
+                String::with_capacity(CHUNK.max(text.len()))
+            });
         }
         let chunk = self.arena.len() - 1;
         let offset = self.arena[chunk].len();
