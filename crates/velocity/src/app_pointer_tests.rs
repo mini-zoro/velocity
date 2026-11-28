@@ -51,12 +51,11 @@ fn edit_click_and_cursor_move_reset_the_visible_caret_without_reveal() {
     let mut a = app();
     a.scene();
     let half = vel_platform::DEFAULT_CARET_BLINK_INTERVAL;
+    // One instant for both calls: a pause between them must not move the blink phase.
     let expire = |a: &mut App| {
-        a.view.reset_caret_after_input(Instant::now() - half);
-        assert_eq!(
-            a.view.caret_opacity(a.workspace.editor(), Instant::now()),
-            0.
-        );
+        let now = Instant::now();
+        a.view.reset_caret_after_input(now - half);
+        assert_eq!(a.view.caret_opacity(a.workspace.editor(), now), 0.);
     };
     let visible = |a: &App| {
         assert_eq!(

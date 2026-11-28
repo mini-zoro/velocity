@@ -291,14 +291,22 @@ fn r19_hover_unpublished_scopes_use_slow_bounded_wakes() {
     // Do not poll the workspace: the worker may finish, but no scopes have been published.
     let point = 19;
     p.hover_at(&w, Point { x: 20., y: 20. }, point);
-    p.hover_since = Instant::now() - Duration::from_millis(300);
+    // Measured from before the poll, so a busy machine pausing this thread after the
+    // poll cannot eat into the 100 ms wake the poll scheduled.
+    let before = Instant::now();
+    p.hover_since = before - Duration::from_millis(300);
     p.poll(&mut w, 0..100);
     assert!(!p.hover_requested);
     assert!(!p.busy(), "unpublished scopes must not request 8 ms frames");
     let deadline = p.message_deadline().expect("slow scope retry");
-    assert!(deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(90));
+    assert!(deadline.saturating_duration_since(before) >= Duration::from_millis(90));
     for _ in 0..20 {
         p.poll(&mut w, 0..100);
+        // Polls before the wake keep it; one that a slow machine runs after the wake
+        // is due may schedule the next one.
+        if Instant::now() >= deadline {
+            break;
+        }
         assert_eq!(p.message_deadline(), Some(deadline));
         assert!(!p.busy());
     }
