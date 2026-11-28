@@ -1677,6 +1677,7 @@ mod tests {
     use vel_theme::Element;
     /// Hang guard: stops a wait that would otherwise never end. It is not a latency
     /// bound; the test checks the condition it waits for.
+    #[cfg(target_os = "macos")]
     const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(120);
 
     /// A command caption too long for its row keeps its last segment and shortens the part
