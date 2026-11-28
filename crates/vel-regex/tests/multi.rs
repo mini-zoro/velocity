@@ -343,7 +343,7 @@ fn prefix_filter_preserves_onig_search_to_semantics() {
 }
 
 #[test]
-fn idle_trims_release_unused_caches_then_cheap_machines_and_keep_every_match() {
+fn idle_trims_release_unused_caches_then_machines_and_keep_every_match() {
     let backend = MultiDfa::new(MultiDfaConfig {
         minimum_patterns: 1,
         ..MultiDfaConfig::default()
@@ -387,7 +387,7 @@ fn idle_trims_release_unused_caches_then_cheap_machines_and_keep_every_match() {
     assert_eq!(backend.stats().idle_cache_releases, 1);
     assert_eq!(backend.stats().idle_evictions, 0);
     assert_eq!(run(&hot), hot_matches);
-    // A second idle period evicts it (it compiled in far less than 2 ms) ...
+    // A second idle period evicts it ...
     backend.trim_idle();
     assert_eq!(backend.stats().idle_evictions, 1);
     assert_eq!(backend.stats().compilations, compiled);

@@ -20,9 +20,12 @@ use std::{
 };
 static NEXT_SET: AtomicUsize = AtomicUsize::new(1);
 
-/// Machines that compiled within this many milliseconds are evicted once idle; slower
-/// ones keep their automata and only give back their search caches.
-const CHEAP_COMPILE_MS: f64 = 2.0;
+/// Idle machines whose forward and reverse NFAs together have at most this many states
+/// are evicted; larger ones keep their automata and give back only their search cache.
+/// Every machine the twelve-file memory gate project compiles from the bundled
+/// grammars is below it (the largest has 3,935); the bound keeps a pathological user
+/// grammar from being rebuilt after every pause.
+const EVICT_STATES: usize = 8192;
 /// Every live backend, so one pass can trim them all.
 static BACKENDS: LazyLock<Mutex<Vec<Weak<Shared>>>> = LazyLock::new(Mutex::default);
 /// The background trimmer, when the process enabled one.
@@ -122,7 +125,7 @@ struct Pool {
 }
 impl Pool {
     /// One idle pass. A machine unused for one trim period hands back its search
-    /// cache; a cheap one unused for two is evicted.
+    /// cache; a small one unused for two is evicted.
     fn trim_idle(&mut self) -> IdleTrim {
         let since = self.trimmed_at;
         self.trimmed_at = self.clock;
@@ -139,14 +142,14 @@ impl Pool {
                 continue;
             }
             resident.idle_periods = resident.idle_periods.saturating_add(1);
-            let cheap = resident.compile_ms <= CHEAP_COMPILE_MS;
+            let small = machine.nfa_states() <= EVICT_STATES;
             if resident.idle_periods == 1 {
                 let before = machine.bytes();
-                machine.cache = machine.dfa.create_cache();
+                machine.cache = None;
                 freed += before.saturating_sub(machine.bytes());
                 self.stats.idle_cache_releases += 1;
-                pending |= cheap;
-            } else if cheap {
+                pending |= small;
+            } else if small {
                 evict.push(id);
             }
         }
@@ -183,8 +186,6 @@ impl Pool {
 #[derive(Debug)]
 struct Resident {
     machine: Option<Machine>,
-    /// How long the machine took to build; only cheap ones are evicted when idle.
-    compile_ms: f64,
     /// Consecutive idle trims that found this machine unused.
     idle_periods: u8,
     last_used: u64,
@@ -201,7 +202,9 @@ struct Tuning {
 #[derive(Debug)]
 struct Machine {
     dfa: DfaRegex,
-    cache: Cache,
+    /// Created on first use; an idle trim drops it (its sparse sets alone are sized
+    /// by the NFA).
+    cache: Option<Cache>,
 
     // DFA-local pattern IDs map back to the original context order.
     map: Vec<usize>,
@@ -254,10 +257,13 @@ fn first_ascii_bytes(hir: &Hir) -> u128 {
     }
 }
 impl Machine {
+    fn nfa_states(&self) -> usize {
+        self.dfa.forward().get_nfa().states().len() + self.dfa.reverse().get_nfa().states().len()
+    }
     fn bytes(&self) -> usize {
         self.dfa.forward().memory_usage()
             + self.dfa.reverse().memory_usage()
-            + self.cache.memory_usage()
+            + self.cache.as_ref().map_or(0, Cache::memory_usage)
             + (self.map.capacity() + self.fallback.capacity()) * size_of::<usize>()
             + self.exact.capacity()
             + self.first_bytes.capacity() * size_of::<u128>()
@@ -359,7 +365,7 @@ impl Machine {
             .build_from_nfa(reverse_nfa)
             .ok()?;
         let dfa = DfaRegex::builder().build_from_dfas(forward, reverse);
-        let cache = dfa.create_cache();
+        let cache = Some(dfa.create_cache());
         Some(Self {
             dfa,
             cache,
@@ -378,8 +384,9 @@ impl Machine {
                 .find(aho_corasick::Input::new(line).span(start..line.len()))
                 .map(|hit| (map[hit.pattern().as_usize()], hit.start(), hit.end())))
         } else {
+            let cache = self.cache.get_or_insert_with(|| self.dfa.create_cache());
             self.dfa
-                .try_search(&mut self.cache, &Input::new(line).span(start..line.len()))
+                .try_search(cache, &Input::new(line).span(start..line.len()))
                 .map(|hit| hit.map(|hit| (hit.pattern().as_usize(), hit.start(), hit.end())))
         }
     }
@@ -420,9 +427,11 @@ pub fn trim_idle_machines() -> IdleTrim {
 
 /// Starts a background thread that trims idle machines every `period` while any
 /// machine is in use, and calls `after` when a pass freed memory (for example to
-/// return free pages to the system). It sleeps without waking once everything idle is trimmed, until a search
-/// runs again. Machines in use stay warm; for an idle one the cost is a fresh search
-/// cache and, for one that compiled within 2 ms, a recompile on its next use.
+/// return free pages to the system). It sleeps without waking once everything idle is
+/// trimmed, until a search runs again. Machines in use stay warm. A machine unused for
+/// a whole period gives back its search cache, which refills as it searches again; one
+/// unused for two periods is evicted (unless its NFAs exceed 8,192 states) and compiles
+/// again on its next use.
 pub fn enable_idle_trim(period: Duration, after: fn()) {
     TRIMMER.get_or_init(|| {
         std::thread::Builder::new()
@@ -637,7 +646,6 @@ impl MultiSet {
                 id,
                 Resident {
                     machine,
-                    compile_ms: elapsed,
                     idle_periods: 0,
                     last_used: clock,
                     tuning: Tuning::default(),
