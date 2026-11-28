@@ -311,6 +311,16 @@ fn startup_cli_requests_open_before_the_first_frame_and_leave_services_deferred(
     // After startup the queue is no longer used.
     app.startup_done = true;
     assert!(!app.accept_startup_requests());
+
+    // A project waits for the running window, which has its session writer.
+    let other = tempfile::tempdir().unwrap();
+    let project = other.path().join("p.sublime-project");
+    fs::write(&project, "{}").unwrap();
+    let mut app = first_action_app(other.path(), None, false);
+    assert!(!app.accept_startup_request(Incoming::local(request(&project, false))));
+    assert_eq!(app.startup_requests.len(), 1);
+    assert!(app.startup_requests[0].1.request.project.is_some());
+    assert!(app.workspace.project_path().is_none());
 }
 
 #[test]

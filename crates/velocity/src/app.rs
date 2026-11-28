@@ -716,8 +716,12 @@ impl App {
         // Requests are only routed to ready windows; this one is about to be shown.
         self.sessions.borrow_mut().ready(self.session_id);
         match self.route_or_queue_open(incoming) {
+            // A project switch stages this window's session departure for the session
+            // writer, a deferred service: such requests wait for the running window.
             Ok(Some((Route::Window(id), incoming)))
-                if id == self.session_id && self.startup_requests.is_empty() =>
+                if id == self.session_id
+                    && self.startup_requests.is_empty()
+                    && incoming.request.project.is_none() =>
             {
                 if let Err(error) = self.accept_request_with(incoming, false) {
                     self.workspace
@@ -728,8 +732,8 @@ impl App {
                 self.sync_workspace_after_panels();
                 true
             }
-            // A new window (`-n`) opens once this one is running; later requests
-            // queue behind it to keep their order.
+            // A new window (`-n`) or a project opens once this one is running;
+            // later requests queue behind it to keep their order.
             Ok(Some(pair)) => {
                 self.startup_requests.push_back(pair);
                 false
@@ -6743,16 +6747,19 @@ impl AppHandler for App {
                 // Committed with the window: its first composite shows this frame,
                 // not its background colour until the first visible display tick
                 // (about 150 ms after ordering in on the 2026-11-28 native trace).
-                if self.options.mode == Mode::Interactive
-                    && w.presents_with_window()
-                    && let Some(times) = self
-                        .renderer
-                        .as_mut()
-                        .ok_or("renderer missing")?
-                        .present_prepared()?
-                {
-                    self.clock
-                        .mark_at("first_frame_presented_with_window", times.presented);
+                // A drawable committed with a transaction is composited once its GPU
+                // work completes, so only a finished frame goes with the window: on
+                // CI's virtual GPU, two of three dark launches kept the ordered window
+                // invisible until the first tick. Otherwise the window shows its theme
+                // colours first, as before.
+                if self.options.mode == Mode::Interactive && w.presents_with_window() {
+                    let renderer = self.renderer.as_mut().ok_or("renderer missing")?;
+                    if !renderer.wait_for_gpu(LAUNCH_GPU_WAIT) {
+                        self.clock.mark("first_frame_gpu_busy_at_launch");
+                    } else if let Some(times) = renderer.present_prepared()? {
+                        self.clock
+                            .mark_at("first_frame_presented_with_window", times.presented);
+                    }
                 }
             }
             return Ok(());
@@ -7344,6 +7351,10 @@ const INTERACTIVE_PRESENTED_WAIT: Duration = Duration::from_millis(250);
 /// its rows; a slower grammar shows plain text and the startup wait swaps in the
 /// styled frame as soon as it arrives.
 const STARTUP_HIGHLIGHT_WAIT: Duration = Duration::from_millis(50);
+/// How long a starting window waits for its prepared frame's GPU work before it
+/// presents the frame with the window (`WindowHandle::presents_with_window`).
+#[cfg(target_os = "macos")]
+const LAUNCH_GPU_WAIT: Duration = Duration::from_millis(12);
 /// Rows asked for below the estimated viewport before the first scene: the window's
 /// content size includes the tab and status bars, so the estimate covers the scene.
 const STARTUP_HIGHLIGHT_MARGIN: usize = 8;

@@ -1276,6 +1276,17 @@ impl Renderer {
             .transpose()
     }
     /// Waits for GPU completion outside any measured frame.
+    /// Waits at most `timeout` for all submitted GPU work, such as the prepared first
+    /// frame, to finish. False on timeout or a lost device.
+    pub fn wait_for_gpu(&self, timeout: Duration) -> bool {
+        self.gpu
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(timeout),
+            })
+            .is_ok()
+    }
     pub fn wait_idle(&self) -> Result<(), String> {
         self.gpu.check_device()?;
         self.gpu
