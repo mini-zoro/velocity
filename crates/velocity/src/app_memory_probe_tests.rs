@@ -90,6 +90,9 @@ fn memory_probe_gate_session() {
         .status();
     let mut a = app();
     probe_line("app", &mut a);
+    if std::env::var_os("PROBE_TRACK").is_some() {
+        crate::alloc_count::sites::TRACK.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if std::env::var_os("PROBE_ANALYZE_FIRST").is_some() {
         // Parser caches alone: the same analysis the index runs, results dropped.
         let assets = a.workspace.assets.clone();
@@ -201,6 +204,9 @@ fn memory_probe_gate_session() {
         released as f64 / MIB as f64
     );
     probe_line("after allocator relief", &mut a);
+    if std::env::var_os("PROBE_TRACK").is_some() {
+        crate::alloc_count::sites::report(12, 30);
+    }
     if let Some(seconds) = std::env::var("PROBE_PAUSE")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -416,4 +422,29 @@ fn memory_probe_idle_trim_cycles() {
     if track != usize::MAX {
         crate::alloc_count::sites::report(14, 20);
     }
+}
+
+/// Heap held by the shared GPU device and one offscreen renderer.
+#[test]
+#[ignore = "memory probe: run alone with --ignored --nocapture"]
+fn memory_probe_gpu_device() {
+    let before = crate::alloc_count::live_bytes();
+    let (in_use, _) = malloc_zone_bytes();
+    let footprint = vel_platform::metrics::phys_footprint_bytes().unwrap_or(0);
+    let renderer = Renderer::offscreen(64, 64);
+    std::thread::sleep(Duration::from_millis(200));
+    let after = crate::alloc_count::live_bytes();
+    let (in_use_after, _) = malloc_zone_bytes();
+    let footprint_after = vel_platform::metrics::phys_footprint_bytes().unwrap_or(0);
+    eprintln!(
+        "probe gpu device + offscreen renderer: Rust heap {:+.2} MiB, all malloc zones {:+.2} MiB, footprint {:+.2} MiB ({})",
+        (after - before) as f64 / MIB as f64,
+        (in_use_after as f64 - in_use as f64) / MIB as f64,
+        (footprint_after as f64 - footprint as f64) / MIB as f64,
+        if renderer.is_ok() {
+            "created"
+        } else {
+            "no adapter"
+        }
+    );
 }

@@ -165,7 +165,11 @@ pub(crate) mod sites {
         TRACK.store(false, Ordering::Relaxed);
         let table = TABLE.lock().unwrap().take().unwrap_or_default();
         let mut groups: HashMap<Vec<usize>, (usize, usize)> = HashMap::new();
-        for (size, pcs) in table.values() {
+        let minimum: usize = std::env::var("PROBE_SITE_MIN_BYTES")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        for (size, pcs) in table.values().filter(|(size, _)| *size >= minimum) {
             // Skip the tracker, the allocator and alloc's own frames.
             let key: Vec<usize> = pcs
                 .iter()
