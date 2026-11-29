@@ -192,9 +192,10 @@ fn public_mit_grammars_fetched_at_test_time_skip_offline() {
         if !output.status.success() {
             // Only a 404 means the pinned file is gone. Rate limits (429) and server
             // errors (5xx) from raw.githubusercontent.com are as transient as being offline.
+            // curl's exit code for an HTTP error differs between versions (22, 56).
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
-                !(output.status.code() == Some(22) && stderr.contains("error: 404")),
+                !stderr.contains("returned error: 404"),
                 "public fixture missing: {path}"
             );
             eprintln!(
