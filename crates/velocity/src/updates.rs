@@ -13,7 +13,7 @@ pub(crate) const ACTION: &str = "update_action";
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const PROMPT_IDLE: Duration = Duration::from_millis(1500);
-const TYPING_IDLE: Duration = Duration::from_secs(3);
+const INPUT_IDLE: Duration = Duration::from_secs(3);
 const REPROMPT_AFTER: Duration = Duration::from_secs(20 * 60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,7 +47,7 @@ pub(crate) struct PromptContext {
     pub overlay: bool,
     pub modal: bool,
     pub quiet_for: Duration,
-    pub since_key: Option<Duration>,
+    pub since_input: Option<Duration>,
 }
 
 impl PromptContext {
@@ -70,7 +70,7 @@ fn prompt_allowed(source: PromptSource, context: PromptContext) -> bool {
     context.automatic_enabled
         && context.unobstructed()
         && context.quiet_for >= PROMPT_IDLE
-        && context.since_key.is_none_or(|age| age >= TYPING_IDLE)
+        && context.since_input.is_none_or(|age| age >= INPUT_IDLE)
         && prompt_due(source)
 }
 
@@ -648,7 +648,7 @@ mod tests {
             visible: true,
             explicit_target: true,
             quiet_for: PROMPT_IDLE,
-            since_key: Some(TYPING_IDLE),
+            since_input: Some(INPUT_IDLE),
             ..PromptContext::default()
         }
     }
@@ -703,7 +703,7 @@ mod tests {
                 ..idle
             },
             PromptContext {
-                since_key: Some(Duration::from_millis(2999)),
+                since_input: Some(Duration::from_millis(2999)),
                 ..idle
             },
         ] {
@@ -721,7 +721,7 @@ mod tests {
             dragging_tab: true,
             overlay: true,
             quiet_for: Duration::ZERO,
-            since_key: Some(Duration::ZERO),
+            since_input: Some(Duration::ZERO),
             ..idle
         };
         assert!(prompt_allowed(PromptSource::Manual, busy));

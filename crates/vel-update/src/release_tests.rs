@@ -174,6 +174,7 @@ const RELEASE_BODY: &str = "\
 
 ## What's Changed
 * Make launch faster by @alice in https://github.com/mini-zoro/velocity/pull/1
+* Version 0.2.0 by @alice in https://github.com/mini-zoro/velocity/pull/8
 * Keep workspace state by @bob in https://github.com/mini-zoro/velocity/pull/2
 * Render line numbers by @carol in https://github.com/mini-zoro/velocity/pull/3
 * Restore tab order by @dave in https://github.com/mini-zoro/velocity/pull/4

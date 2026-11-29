@@ -103,7 +103,7 @@ impl fmt::Debug for WindowHandle {
     }
 }
 thread_local! {
-    static LAST_PROMPT_KEY: Cell<Option<Instant>> = const { Cell::new(None) };
+    static LAST_PROMPT_INPUT: Cell<Option<Instant>> = const { Cell::new(None) };
     static PROMPT_FOREGROUND_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
     static SIMPLE_PRESENTATION: RefCell<Option<NSApplicationPresentationOptions>> = const { RefCell::new(None) };
     static WINDOWS: RefCell<lifetime::Windows<Retained<Delegate>, Rc<Host>>> =
@@ -445,7 +445,7 @@ impl WindowHandle {
                 || window.attachedSheet().is_some()
                 || self.0.context_tracking.get(),
             foreground_since: PROMPT_FOREGROUND_SINCE.get(),
-            last_key: LAST_PROMPT_KEY.get(),
+            last_input: LAST_PROMPT_INPUT.get(),
         }
     }
     /// True only while the first frame is prepared, before the window is ordered in.
@@ -1780,7 +1780,7 @@ define_class!(
         }
         #[unsafe(method(keyDown:))] fn key_down(&self, event: &NSEvent) {
             if let Some(h) = self.ivars().host.upgrade() {
-                LAST_PROMPT_KEY.set(Some(Instant::now()));
+                LAST_PROMPT_INPUT.set(Some(Instant::now()));
                 let key = key_event(event, KeyState::Down);
                 let marked = h.input.borrow().marked.is_some();
                 if marked && key.modifiers.command() { return; }
@@ -1802,7 +1802,7 @@ define_class!(
         fn key_equivalent(&self,event:&NSEvent)->bool {
             if event.modifierFlags().intersects(NSEventModifierFlags::Command|NSEventModifierFlags::Control) {
             self.ivars().host.upgrade().is_some_and(|h| {
-                    LAST_PROMPT_KEY.set(Some(Instant::now()));
+                    LAST_PROMPT_INPUT.set(Some(Instant::now()));
                 if h.input.borrow().marked.is_some() {
                     return event.modifierFlags().contains(NSEventModifierFlags::Command);
                 }
@@ -1813,7 +1813,7 @@ define_class!(
             } else { false }
         }
         #[unsafe(method(keyUp:))] fn key_up(&self, e: &NSEvent) { if let Some(h) = self.ivars().host.upgrade() { h.dispatch(Event::Key(key_event(e, KeyState::Up))); } }
-        #[unsafe(method(flagsChanged:))] fn flags_changed(&self, e: &NSEvent) { if let Some(h) = self.ivars().host.upgrade() { LAST_PROMPT_KEY.set(Some(Instant::now())); h.dispatch(Event::Key(key_event(e, KeyState::FlagsChanged))); } }
+        #[unsafe(method(flagsChanged:))] fn flags_changed(&self, e: &NSEvent) { if let Some(h) = self.ivars().host.upgrade() { LAST_PROMPT_INPUT.set(Some(Instant::now())); h.dispatch(Event::Key(key_event(e, KeyState::FlagsChanged))); } }
         #[unsafe(method(mouseDown:))] fn mouse_down(&self, e: &NSEvent) { self.mouse(e, MouseKind::Down); }
         #[unsafe(method(mouseMoved:))] fn mouse_moved(&self, e: &NSEvent) { self.mouse(e, MouseKind::Move); }
         #[unsafe(method(mouseDragged:))] fn mouse_dragged(&self, e: &NSEvent) { self.mouse(e, MouseKind::Drag); }
@@ -1834,6 +1834,7 @@ define_class!(
         }
         #[unsafe(method(scrollWheel:))] fn scroll(&self, e: &NSEvent) {
             if let Some(h) = self.ivars().host.upgrade() {
+                LAST_PROMPT_INPUT.set(Some(Instant::now()));
                 let p = self.convertPoint_fromView(e.locationInWindow(), None);
                 h.dispatch(Event::Scroll(ScrollEvent { position: Point { x: p.x, y: p.y }, delta_x: e.scrollingDeltaX(), delta_y: e.scrollingDeltaY(), precise: e.hasPreciseScrollingDeltas(), phase: e.phase().0 as u64, momentum_phase: e.momentumPhase().0 as u64, modifiers: Modifiers(e.modifierFlags().0 as u64), timestamp: e.timestamp() }));
                 // Coalesced: the app requests a frame and the display link draws it at vsync.
@@ -2007,6 +2008,9 @@ impl EditorView {
     }
     fn mouse(&self, e: &NSEvent, kind: MouseKind) {
         if let Some(h) = self.ivars().host.upgrade() {
+            if kind == MouseKind::Down {
+                LAST_PROMPT_INPUT.set(Some(Instant::now()));
+            }
             if kind == MouseKind::Down
                 && let Some(w) = self.window()
             {
@@ -2310,7 +2314,7 @@ define_class!(
             if !command.installed_equivalent.is_empty()
                 && NSApplication::sharedApplication(self.mtm()).currentEvent().is_some_and(|event| {
                     if event.r#type() == NSEventType::KeyDown {
-                        LAST_PROMPT_KEY.set(Some(Instant::now()));
+                        LAST_PROMPT_INPUT.set(Some(Instant::now()));
                     }
                     event.r#type() == NSEventType::KeyDown
                         && event.modifierFlags().contains(NSEventModifierFlags::Command)

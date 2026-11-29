@@ -400,7 +400,8 @@ pub struct PromptActivity {
     pub mouse: bool,
     pub modal: bool,
     pub foreground_since: Option<Instant>,
-    pub last_key: Option<Instant>,
+    /// Last key press, click or scroll in this process.
+    pub last_input: Option<Instant>,
 }
 /// Presented-handler observation, including skipped drawables with a zero time.
 #[derive(Clone, Copy, Debug)]

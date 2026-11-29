@@ -41,6 +41,7 @@ struct Environment {
         try? FileManager.default.removeItem(at: dataDir)
         try? FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+        writeScenarioPreferences(dataDir)
     }
 
     var executable: String {
@@ -53,6 +54,16 @@ struct Environment {
         }
         return launcher.path
     }
+}
+
+/// Scenario profiles turn the automatic update check off: 30 s after launch it can
+/// find a newer release and open its native prompt in the middle of a scenario
+/// (a branch older than the latest release). The update scenario writes its own.
+func writeScenarioPreferences(_ dataDir: URL, _ settings: String = #"{"update_check": false}"#) {
+    let user = dataDir.appendingPathComponent("Packages/User")
+    try? FileManager.default.createDirectory(at: user, withIntermediateDirectories: true)
+    try? settings.write(to: user.appendingPathComponent("Preferences.sublime-settings"),
+                        atomically: true, encoding: .utf8)
 }
 
 // MARK: - Process and window helpers

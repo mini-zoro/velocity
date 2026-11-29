@@ -70,7 +70,12 @@ fn summarize(body: &str) -> Summary {
             })
             .map_or(bullet, |(title, _)| title)
             .trim();
-        if title.is_empty() {
+        // The release's own version bump says nothing about what changed.
+        if title.is_empty()
+            || title
+                .strip_prefix("Version ")
+                .is_some_and(|version| Version::parse(version).is_ok())
+        {
             continue;
         }
         if summary.bullets.len() == 5 {

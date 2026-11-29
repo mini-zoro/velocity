@@ -53,7 +53,7 @@ const IDLE_PERIOD: Duration = Duration::from_millis(100);
 const SIZING_TIMER: usize = 1;
 
 thread_local! {
-    static LAST_PROMPT_KEY: Cell<Option<Instant>> = const { Cell::new(None) };
+    static LAST_PROMPT_INPUT: Cell<Option<Instant>> = const { Cell::new(None) };
     static PROMPT_FOREGROUND_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -261,7 +261,7 @@ impl WindowHandle {
             mouse: mouse || self.0.pressed.get() != 0,
             modal: !enabled || self.0.menu_tracking.get() || self.0.sizing.get(),
             foreground_since: PROMPT_FOREGROUND_SINCE.get(),
-            last_key: LAST_PROMPT_KEY.get(),
+            last_input: LAST_PROMPT_INPUT.get(),
         }
     }
 
@@ -946,8 +946,18 @@ impl Runtime {
                     self.stop.set(true);
                     break;
                 }
-                if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
-                    LAST_PROMPT_KEY.set(Some(Instant::now()));
+                if matches!(
+                    msg.message,
+                    WM_KEYDOWN
+                        | WM_SYSKEYDOWN
+                        | WM_LBUTTONDOWN
+                        | WM_RBUTTONDOWN
+                        | WM_MBUTTONDOWN
+                        | WM_XBUTTONDOWN
+                        | WM_MOUSEWHEEL
+                        | WM_MOUSEHWHEEL
+                ) {
+                    LAST_PROMPT_INPUT.set(Some(Instant::now()));
                 }
                 let host = self.lookup(msg.hwnd);
                 if let Some(host) = &host {

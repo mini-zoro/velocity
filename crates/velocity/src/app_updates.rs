@@ -83,7 +83,9 @@ impl App {
             dragging_tab,
             overlay,
             modal: native.modal,
-            since_key: native.last_key.map(|at| now.saturating_duration_since(at)),
+            since_input: native
+                .last_input
+                .map(|at| now.saturating_duration_since(at)),
             ..PromptContext::default()
         };
         if !source.explicit() && context.unobstructed() {
