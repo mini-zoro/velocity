@@ -238,11 +238,11 @@ def hex_mix(color, other, amount):
     return "#" + "".join(f"{round(x + (y - x) * amount):02x}" for x, y in zip(a, b))
 
 
-# Chrome is derived from the bundled scheme backgrounds: darker than the editor in dark mode,
-# slightly darker in light mode; floating panels are lighter. They are plain variables so user
+# Dark chrome is derived from the bundled dark scheme background: darker than the editor,
+# with lighter floating panels. Light chrome is fixed (below). They are plain variables so user
 # themes can still override `layer0.tint` or the variables themselves. Only the selected tab
 # uses the live scheme background (tint_index 0) so it always matches the sheet below it.
-SCHEME = {"dark": "#14232e", "light": "#f7f5ed"}
+SCHEME = {"dark": "#14232e", "light": "#ffffff"}
 dark = dict(surface=hex_mix(SCHEME["dark"], "#000000", .25),
             overlay=hex_mix(SCHEME["dark"], "#ffffff", .05),
             inset=hex_mix(SCHEME["dark"], "#000000", .42), fg="#e3ebee", muted="#94a6ae",
@@ -255,12 +255,15 @@ dark["selected_focus"] = hex_mix(dark["surface"], dark["accent"], .36)
 # load time (theme_ui.rs). Accent-coloured text keeps the contrast-checked `accent`.
 dark.update(focus="#0a84ff", on_focus="#ffffff", ring="color(var(focus) a(0.5))",
             card_line="#ffffff1f", card_shadow="#00000070", popup_shadow="#0000008c", wash="#ffffff")
-light = dict(surface=hex_mix(SCHEME["light"], "#000000", .06),
-             overlay=hex_mix(SCHEME["light"], "#ffffff", .6),
-             inset="#ffffff", fg="#243843", muted="#51626b", accent="#1d6290",
-             line=hex_mix(SCHEME["light"], "#000000", .17), border="#b9bdb4", shadow="#0000002e",
-             green="#3a6b22", amber="#7d540d", red="#a8332f", violet="#6a4597", teal="#1f6b60",
-             rose="#8d3d61")
+# Light chrome is the Settings window's neutral palette (settings_ui_view.rs `Ink`, locked by
+# its `palette_matches_theme` test): its sidebar grey for the chrome, its content grey for
+# floating panels and its white control face for inputs, around a white sheet. `accent` is
+# darker than the Settings link blue so matched characters keep 4.5:1 on a palette row
+# selected in system blue.
+light = dict(surface="#ececef", overlay="#f7f7f9", inset="#ffffff", fg="#14161a",
+             muted="#5c6069", accent="#0d56a6", line="#d3d4d9", border="#c3c5cb",
+             shadow="#0000002e", green="#36691f", amber="#7a520b", red="#a8332f",
+             violet="#6a4597", teal="#1d6a5f", rose="#8d3d61")
 light["selected"] = hex_mix(light["surface"], light["accent"], .18)
 light["selected_focus"] = hex_mix(light["surface"], light["accent"], .3)
 light.update(focus="#007aff", on_focus="#ffffff", ring="color(var(focus) a(0.45))",
@@ -269,7 +272,7 @@ light.update(focus="#007aff", on_focus="#ffffff", ring="color(var(focus) a(0.45)
 # `surface` in both themes (dark needs less of it), quieter than any label but clearly a
 # boundary. `line` is too faint for that (1.3:1 light, 1.1:1 dark).
 dark["divider"] = hex_mix(dark["surface"], dark["fg"], .19)
-light["divider"] = hex_mix(light["surface"], light["fg"], .30)
+light["divider"] = hex_mix(light["surface"], light["fg"], .25)
 # Angled and square tabs keep `line` in the light theme, where it is visible (1.3:1); in the
 # dark theme `line` is darker than the strip and all but disappears (1.1:1), so they use the
 # rounded tabs' divider there (2026-11-28 decision).
@@ -471,6 +474,9 @@ rule("tab_close_button", attributes=["hover"], **{"layer1.texture": "Theme - Vel
 # Search toggles: the icon follows the toggle's state.
 for icon in ("icon_regex", "icon_case", "icon_whole_word", "icon_wrap", "icon_in_selection", "icon_preserve_case"):
     rule(icon, parents=[{"class": "button_control", "attributes": ["hover"]}], **{"layer1.tint": "var(fg)"})
+    rule(icon, parents=[{"class": "button_control", "attributes": ["selected"]}], **{"layer1.tint": "var(on_focus)"})
+# Find in Files' toggles fill with `focus` when on too; their icons need the same white.
+for icon in ("icon_highlight", "icon_context", "icon_use_buffer", "icon_use_gitignore"):
     rule(icon, parents=[{"class": "button_control", "attributes": ["selected"]}], **{"layer1.tint": "var(on_focus)"})
 rule("disclosure_button_control", parents=[{"class": "tree_row", "attributes": ["expanded"]}], **{"layer1.texture": "Theme - Velocity/chevron-down.png"})
 rule("fold_button_control", attributes=["expanded"], **{"layer1.texture": "Theme - Velocity/chevron-down.png"})
