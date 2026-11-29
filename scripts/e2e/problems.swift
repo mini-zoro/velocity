@@ -25,20 +25,24 @@ private struct ProblemDialog {
     let window: AXUIElement
     let texts: [String]
 
-    func buttons() -> (titles: [String], ordered: Bool) {
+    /// Titles in the order the alert added them, and the title AX reports as the
+    /// default (Return) button. NSAlert names its buttons action-button-1…n; their
+    /// on-screen order depends on the alert layout, so positions decide nothing.
+    func buttons() -> (titles: [String], ordered: Bool, defaultTitle: String?) {
         let buttons = axFindAll(window, role: "AXButton")
-        let frames = AXReadErrors.shared.quietly { buttons.compactMap(axRect) }
-        let ordered = frames.count == buttons.count && frames.allSatisfy { !$0.isEmpty }
-        var order = Array(buttons.indices)
-        if ordered {
-            // AppKit lays out English horizontal alerts from the trailing edge.
-            let ys = frames.map(\.midY)
-            let stacked = (ys.max() ?? 0) - (ys.min() ?? 0) > 8
-            order.sort { a, b in
-                stacked ? frames[a].midY < frames[b].midY : frames[a].midX > frames[b].midX
-            }
+        let numbered = buttons.compactMap { button -> (Int, String)? in
+            guard let id = axString(button, kAXIdentifierAttribute),
+                  id.hasPrefix("action-button-"), let n = Int(id.dropFirst("action-button-".count))
+            else { return nil }
+            return (n, axString(button, kAXTitleAttribute) ?? "")
         }
-        return (order.map { axString(buttons[$0], kAXTitleAttribute) ?? "" }, ordered)
+        let ordered = numbered.count == buttons.count
+        let titles = ordered ? numbered.sorted { $0.0 < $1.0 }.map(\.1)
+            : buttons.map { axString($0, kAXTitleAttribute) ?? "" }
+        let defaultTitle = AXReadErrors.shared.quietly {
+            axElement(window, kAXDefaultButtonAttribute).flatMap { axString($0, kAXTitleAttribute) }
+        }
+        return (titles, ordered, defaultTitle)
     }
 }
 
@@ -130,11 +134,17 @@ func scenarioProblems(_ options: ArraySlice<String>) -> Never {
             report.info("native conflict dialog", detail: "\(dialog.texts)")
             let isSave = dialog.texts.contains(saveTitle)
             if isSave && key == "escape" {
-                let (titles, ordered) = dialog.buttons()
+                let (titles, ordered, defaultTitle) = dialog.buttons()
                 let expected = ["Cancel", "Overwrite"]
                 report.check(ordered ? titles == expected : titles.count == expected.count && Set(titles) == Set(expected),
                              "the save-conflict buttons are Cancel and Overwrite",
-                             detail: "\(titles)\(ordered ? "" : " (AX frames unavailable)")")
+                             detail: "\(titles)\(ordered ? "" : " (no AppKit button identifiers)")")
+                if let defaultTitle {
+                    report.check(defaultTitle == "Cancel", "Cancel is the save-conflict default button",
+                                 detail: defaultTitle)
+                } else {
+                    report.note("AX reports no default button; Return keeping the disk version covers it")
+                }
                 if report.failures > 0 { finish(pid) }
             }
             let dismissal = isSave ? key : "return"
