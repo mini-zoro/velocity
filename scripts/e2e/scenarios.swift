@@ -76,7 +76,12 @@ extension String {
 /// `background` adds -b; `files` are paths.
 @discardableResult
 func launchVelocity(_ environment: Environment, files: [String], background: Bool = false,
-                    extra: [String] = []) -> pid_t {
+                    extra: [String] = [], variables: [String: String]? = nil,
+                    onFailure: ((String, pid_t) -> Never)? = nil) -> pid_t {
+    func abort(_ message: String, pid: pid_t = 0) -> Never {
+        if let onFailure { onFailure(message, pid) }
+        fail(message)
+    }
     // The runner's display is 1024x768; a window wider than the screen would put
     // drop targets off-screen.
     var arguments = ["--data-dir", environment.dataDir.path, "--width", "900", "--height", "620"]
@@ -86,10 +91,11 @@ func launchVelocity(_ environment: Environment, files: [String], background: Boo
     let process = Process()
     process.executableURL = environment.launcher
     process.arguments = arguments
+    if let variables { process.environment = variables }
     process.standardOutput = FileHandle.nullDevice
     process.standardError = FileHandle.nullDevice
     process.standardInput = FileHandle.nullDevice
-    do { try process.run() } catch { fail("cannot launch velocity: \(error)") }
+    do { try process.run() } catch { abort("cannot launch velocity: \(error)") }
     var pid: pid_t = 0
     // waitUntil, not a bare loop: AX reads refused while the app starts up are
     // retried, not left pending for the scenario's first check.
@@ -99,7 +105,10 @@ func launchVelocity(_ environment: Environment, files: [String], background: Boo
         pid = found
         return true
     }
-    if pid == 0 { fail("velocity did not present a window within 45 s") }
+    if pid == 0 {
+        abort("velocity did not present a window within 45 s",
+              pid: onFailure == nil ? 0 : velocityPid(executable: environment.executable) ?? process.processIdentifier)
+    }
     // A window can exist before its first frame; wait for a second sampling.
     sleep(seconds: 0.4)
     return pid
