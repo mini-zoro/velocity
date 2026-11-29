@@ -167,6 +167,7 @@ impl WindowHandle {
         _detail: &str,
         _buttons: &[&str],
         _cancel: Option<usize>,
+        _destructive: Option<usize>,
     ) -> usize {
         0
     }

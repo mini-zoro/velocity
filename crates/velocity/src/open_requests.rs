@@ -4,6 +4,7 @@ use crate::{
     cli::{FileLocation, Options},
     instance::{Instance, Request, Start},
     panels::Panels,
+    problems::{FileFailure, OpenBatch},
     workspace::Workspace,
 };
 #[cfg(test)]
@@ -679,10 +680,12 @@ impl Forwarder {
 }
 
 /// Ordered native open requests retained until the target window is ready.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct Router {
     pending: VecDeque<PathBuf>,
 }
+#[cfg(test)]
 impl Router {
     /// Queue paths without opening or inspecting them before a window exists.
     pub fn enqueue(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
@@ -691,17 +694,27 @@ impl Router {
     /// Apply all queued requests to the chosen window, collecting failures without
     /// discarding later valid requests. Repeated paths focus the existing tab/root.
     pub fn apply(&mut self, workspace: &mut Workspace, panels: &mut Panels) -> Result<(), String> {
-        let mut errors = Vec::new();
-        for path in self.pending.drain(..) {
-            if let Err(error) = open_path(workspace, panels, &path) {
-                errors.push(vel_fileio::regular::error(&path, error));
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("\n"))
-        }
+        let result = open_paths(workspace, panels, self.pending.make_contiguous());
+        self.pending.clear();
+        result
+    }
+}
+
+#[cfg(test)]
+pub fn open_paths(
+    workspace: &mut Workspace,
+    panels: &mut Panels,
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    let errors = open_paths_batch(workspace, panels, paths).failed;
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors
+            .iter()
+            .map(FileFailure::diagnostic)
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 }
 
@@ -903,26 +916,33 @@ pub(crate) fn route_ready(
 }
 
 /// Apply every CLI location, collecting all failures in order without aborting the batch.
+#[cfg(test)]
 pub fn open_locations(
     workspace: &mut Workspace,
     panels: &mut Panels,
     locations: impl IntoIterator<Item = FileLocation>,
 ) -> Vec<String> {
-    let mut errors = Vec::new();
-    for location in locations {
-        let path = location.path.clone();
-        let result = if path.is_dir() {
-            panels.add_folder(workspace, path.clone())
-        } else {
-            workspace
-                .open(location)
-                .map(|()| panels.note_sidebar_spelling(workspace, &path))
-        };
-        if let Err(error) = result {
-            errors.push(vel_fileio::regular::error(&path, error));
-        }
-    }
-    errors
+    locations
+        .into_iter()
+        .filter_map(|location| open_location(workspace, panels, location).err())
+        .map(|failure| failure.diagnostic())
+        .collect()
+}
+
+pub(crate) fn open_location(
+    workspace: &mut Workspace,
+    panels: &mut Panels,
+    location: FileLocation,
+) -> Result<(), FileFailure> {
+    let path = location.path.clone();
+    let result = if path.is_dir() {
+        panels.add_folder(workspace, path.clone())
+    } else {
+        workspace
+            .open(location)
+            .map(|()| panels.note_sidebar_spelling(workspace, &path))
+    };
+    result.map_err(|reason| FileFailure::new(path, reason))
 }
 /// Apply successful trash paths, detaching any affected project roots through the same
 /// persistence/refresh path as Detach. Failed trash entries must not be supplied here.
@@ -958,14 +978,20 @@ pub fn apply_trashed(
 }
 /// Open literal native paths in an existing window; the caller presents any errors.
 /// Numeric colon suffixes are part of the filename here, never CLI line/column syntax.
-pub fn open_paths(
+pub(crate) fn open_paths_batch(
     workspace: &mut Workspace,
     panels: &mut Panels,
     paths: &[PathBuf],
-) -> Result<(), String> {
-    let mut router = Router::default();
-    router.enqueue(paths.iter().cloned());
-    router.apply(workspace, panels)
+) -> OpenBatch {
+    let mut batch = OpenBatch::default();
+    for path in paths {
+        match open_path(workspace, panels, path) {
+            Ok(()) if !path.is_dir() => batch.note_load(workspace),
+            Ok(()) => (),
+            Err(reason) => batch.failed.push(FileFailure::new(path.clone(), reason)),
+        }
+    }
+    batch
 }
 
 fn open_path(workspace: &mut Workspace, panels: &mut Panels, path: &Path) -> Result<(), String> {

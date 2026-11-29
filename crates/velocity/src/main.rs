@@ -57,6 +57,7 @@ mod mouse_select;
 mod open_requests;
 mod panels;
 mod parse_bench;
+mod problems;
 mod release;
 mod remote_image;
 mod report;
@@ -767,16 +768,22 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
             }
             if interactive_setup || matches!(options.mode, Mode::Open | Mode::LargeFiles) {
                 let mut panels = panels::Panels::new(&workspace, false);
-                let errors = open_requests::open_locations(
-                    &mut workspace,
-                    &mut panels,
-                    options
-                        .files
-                        .iter()
-                        .filter(|location| location.path != Path::new("-"))
-                        .cloned(),
-                );
-                workspace.messages.extend(errors);
+                let locations = options
+                    .files
+                    .iter()
+                    .filter(|location| location.path != Path::new("-"))
+                    .cloned();
+                for location in locations {
+                    if let Err(failure) =
+                        open_requests::open_location(&mut workspace, &mut panels, location)
+                    {
+                        if interactive_setup {
+                            workspace.startup_open_failures.push(failure);
+                        } else {
+                            workspace.messages.push(failure.diagnostic());
+                        }
+                    }
+                }
             } else if !options.restore_session {
                 let path = options
                     .file

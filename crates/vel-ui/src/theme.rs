@@ -398,6 +398,15 @@ impl ThemeUi {
     pub fn accent(&self) -> scene::Color {
         rgba(self.accent_color)
     }
+    /// Theme red for errors or amber for warnings, with a fallback for custom themes.
+    pub fn diagnostic_accent(&self, error: bool) -> scene::Color {
+        let fallback = if error {
+            Color::rgb(185, 59, 56)
+        } else {
+            Color::rgb(202, 141, 53)
+        };
+        rgba(self.resolver.diagnostic_accent(error).unwrap_or(fallback))
+    }
     /// Creates a painter without initializing native fonts or a GPU.
     pub fn new(theme: Arc<Theme>, palette: Palette) -> Self {
         let now = Instant::now();

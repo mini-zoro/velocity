@@ -413,7 +413,11 @@ fn r32_open_dialog_and_recent_menu_focus_without_repositioning() {
         a.session_due.is_some(),
         "valid paths still update the window"
     );
-    assert!(a.panels.message.contains("only regular files and folders"));
+    a.publish_problem_sources();
+    assert!(
+        matches!(a.sessions.borrow().problems.actions.front(), Some((_, Operation::Open(failures)))
+        if failures.len() == 1 && failures[0].reason.contains("regular files"))
+    );
     until(&mut a, |a| {
         a.workspace.tabs.len() == 2 && a.workspace.tabs.iter().all(|t| t.loading.is_none())
     });

@@ -41,13 +41,20 @@ fn r20_merge_save_uses_raw_revision_for_touches_and_same_stamp_rewrites() {
         a.workspace.save_conflict(index, None).unwrap(),
         "same-stamp raw changes must conflict"
     );
-    a.overwrite_decisions.push_back(false);
+    let dialog = save_conflict_dialog("fixture.txt".into());
+    assert_eq!(dialog.buttons[0].as_str(), "Cancel");
+    assert_eq!(dialog.cancel, Some(0));
+    assert_eq!(
+        dialog.buttons[SAVE_CONFLICT_OVERWRITE].as_str(),
+        "Overwrite"
+    );
+    a.overwrite_decisions.push_back(0);
     named(&mut a, "save", json!({}));
     assert!(a.overwrite_decisions.is_empty());
     assert_eq!(std::fs::read(&path).unwrap(), b"new!\n");
     assert!(a.workspace.tabs[index].dirty());
     let expected = a.workspace.editor().text.to_string();
-    a.overwrite_decisions.push_back(true);
+    a.overwrite_decisions.push_back(SAVE_CONFLICT_OVERWRITE);
     named(&mut a, "save", json!({}));
     assert!(a.overwrite_decisions.is_empty());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);

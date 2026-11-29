@@ -101,6 +101,7 @@ impl WindowHandle {
         detail: &str,
         buttons: &[&str],
         cancel: Option<usize>,
+        _destructive: Option<usize>,
     ) -> usize {
         let buttons = if buttons.is_empty() {
             &["OK"][..]

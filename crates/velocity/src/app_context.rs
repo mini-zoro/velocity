@@ -326,8 +326,17 @@ impl App {
                 .collect::<Vec<_>>();
             if name == "side_bar_rename" {
                 menus::prepare_rename(&self.workspace, &paths)?;
-            } else {
-                menus::prepare_file_operation(&mut self.workspace, &paths)?;
+            } else if let Err(reason) = menus::prepare_file_operation(&mut self.workspace, &paths) {
+                if paths.is_empty() {
+                    return Err(reason);
+                }
+                self.queue_file_problem(Operation::Delete(
+                    paths
+                        .into_iter()
+                        .map(|path| FileFailure::new(path, &reason))
+                        .collect(),
+                ));
+                return Ok(true);
             }
         }
         let roots = self.context_roots();
@@ -372,35 +381,49 @@ impl App {
             SidebarEffect::Created { path, directory } => {
                 self.panels.refresh_sidebar(&mut self.workspace);
                 if !directory {
-                    crate::open_requests::open_paths(
+                    let batch = crate::open_requests::open_paths_batch(
                         &mut self.workspace,
                         &mut self.panels,
                         &[path],
-                    )?;
+                    );
+                    self.user_open_batch(batch)?;
                 }
             }
             SidebarEffect::Renamed { from, to } => {
                 self.apply_file_rename(&from, &to)?;
             }
             SidebarEffect::Deleted { paths, failures } => {
-                crate::open_requests::apply_trashed(&mut self.workspace, &mut self.panels, &paths)?;
+                let applied = crate::open_requests::apply_trashed(
+                    &mut self.workspace,
+                    &mut self.panels,
+                    &paths,
+                );
                 if !failures.is_empty() {
-                    return Err(failures.join("\n"));
+                    self.queue_file_problem(Operation::Delete(failures));
                 }
+                applied?;
             }
             SidebarEffect::Open(paths) => {
+                let mut batch = OpenBatch::default();
                 for path in paths {
                     if path.is_dir() {
-                        self.panels
-                            .open_sidebar_directory(&mut self.workspace, path)?;
+                        if let Err(reason) = self
+                            .panels
+                            .open_sidebar_directory(&mut self.workspace, path.clone())
+                        {
+                            batch.failed.push(FileFailure::new(path, reason));
+                        }
                     } else {
-                        crate::open_requests::open_paths(
+                        let one = crate::open_requests::open_paths_batch(
                             &mut self.workspace,
                             &mut self.panels,
                             &[path],
-                        )?;
+                        );
+                        batch.failed.extend(one.failed);
+                        batch.waiting.extend(one.waiting);
                     }
                 }
+                self.user_open_batch(batch)?;
             }
             SidebarEffect::FindInFolder(path) => {
                 let viewport = self.viewport();
@@ -513,7 +536,11 @@ mod tests {
         assert_eq!(app.workspace.tabs.len(), 1);
         assert_eq!(app.workspace.editor().caret, 5);
         assert!(!app.workspace.take_pending_center());
-        assert!(app.panels.message.contains("failed.socket"));
+        let sessions = app.sessions.borrow();
+        assert!(
+            matches!(sessions.problems.actions.front(), Some((_, Operation::Open(failures)))
+            if failures.len() == 1 && failures[0].path.ends_with("failed.socket"))
+        );
     }
     #[test]
     fn context_state_uses_clicked_sheet_and_disables_stale_or_read_only_actions() {

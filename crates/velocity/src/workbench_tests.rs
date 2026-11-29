@@ -176,11 +176,14 @@ fn launch_with_nonexistent_readonly_and_corrupt_data_roots() {
     let w = Workspace::new(Text::new(), Some(missing), None, false).unwrap();
     assert!(w.messages.is_empty());
     assert!(
-        w.resource_reports
+        w.settings_diagnostics
             .iter()
-            .any(|message| message.contains("Preferences.sublime-settings:1:")),
+            .flatten()
+            .any(|diagnostic| diagnostic
+                .display()
+                .contains("Preferences.sublime-settings:1:")),
         "{:?}",
-        w.resource_reports
+        w.settings_diagnostics
     );
     #[cfg(unix)]
     {

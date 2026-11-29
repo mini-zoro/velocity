@@ -72,7 +72,7 @@ fn r19_special_startup_and_lazy_click_reject_fifo_socket_and_device_in_every_lay
                 }
                 a.publish_resource_reports();
                 assert!(
-                    a.panels.message.contains("regular files"),
+                    a.panels.message.contains("the tab is read-only"),
                     "{}",
                     a.panels.message
                 );
@@ -109,11 +109,8 @@ fn r19_special_saves_save_all_and_save_on_close_never_open_a_fifo() {
             }
             assert_eq!(ids(&a), sheets);
             assert!(a.workspace.editor().text.to_string().contains("dirty"));
-            assert!(
-                a.panels.message.contains("regular files"),
-                "{}",
-                a.panels.message
-            );
+            assert!(matches!(a.sessions.borrow().problems.actions.back(),
+                Some((_, Operation::Save(failure))) if failure.reason.contains("regular files")));
             assert!(a.workspace.messages.is_empty());
             assert!(!std::fs::metadata(path).unwrap().is_file());
         });
@@ -290,7 +287,7 @@ fn r19_special_changed_disk_requires_overwrite_and_cancel_preserves_both_version
         let replacement = data.path().join("new.bin");
         std::fs::write(&replacement, &bytes).unwrap();
         std::fs::rename(replacement, &path).unwrap();
-        a.overwrite_decisions.push_back(false);
+        a.overwrite_decisions.push_back(0);
         if command == "close_file" {
             a.close_decisions
                 .push_back(tab_adapter::CloseDecision::Save(None));
@@ -299,7 +296,7 @@ fn r19_special_changed_disk_requires_overwrite_and_cancel_preserves_both_version
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         assert_eq!(a.workspace.editor().text, text.as_str());
         assert!(a.overwrite_decisions.is_empty());
-        a.overwrite_decisions.push_back(true);
+        a.overwrite_decisions.push_back(SAVE_CONFLICT_OVERWRITE);
         if command == "close_file" {
             a.close_decisions
                 .push_back(tab_adapter::CloseDecision::Save(None));
@@ -392,7 +389,7 @@ fn r19_special_panes_keep_tab_bars_inside_their_group_when_split_dragged_and_res
 }
 
 #[test]
-fn r19_special_open_and_external_reload_reject_nonregular_files_nonmodally() {
+fn r19_special_open_and_external_reload_reject_nonregular_files() {
     for kind in ["fifo", "socket", "device"] {
         for dirty in [false, true] {
             bounded(move || {
@@ -411,7 +408,11 @@ fn r19_special_open_and_external_reload_reject_nonregular_files_nonmodally() {
                 loop {
                     a.workspace.poll();
                     a.publish_resource_reports();
-                    if a.panels.message.contains("regular files") {
+                    if a.panels.message.contains(if dirty {
+                        "regular files"
+                    } else {
+                        "tab is read-only"
+                    }) {
                         break;
                     }
                     assert!(Instant::now() < until, "reload did not report {kind}");
@@ -419,12 +420,15 @@ fn r19_special_open_and_external_reload_reject_nonregular_files_nonmodally() {
                 }
                 assert!(a.workspace.messages.is_empty());
                 let path_text = path.to_string_lossy();
-                assert_eq!(a.panels.message.matches(path_text.as_ref()).count(), 1);
                 if dirty {
+                    assert_eq!(a.panels.message.matches(path_text.as_ref()).count(), 1);
                     assert_eq!(a.workspace.editor().text, text.as_str());
                     assert!(a.workspace.tabs[a.workspace.active].dirty());
                     key(&mut a, "super+s");
-                    assert!(a.panels.message.contains("regular files"));
+                    assert!(
+                        matches!(a.sessions.borrow().problems.actions.back(), Some((_, Operation::Save(failure)))
+                        if failure.reason.contains("regular files"))
+                    );
                 } else {
                     assert!(a.workspace.tabs[a.workspace.active].load_failed);
                     assert!(a.workspace.editor().read_only);
@@ -435,8 +439,10 @@ fn r19_special_open_and_external_reload_reject_nonregular_files_nonmodally() {
                 let before = ids(&b);
                 named(&mut b, "open_file", json!({"file":path}));
                 assert_eq!(ids(&b), before);
-                assert!(b.panels.message.contains("regular files"));
-                assert_eq!(b.panels.message.matches(path_text.as_ref()).count(), 1);
+                assert!(
+                    matches!(b.sessions.borrow().problems.actions.back(), Some((_, Operation::Open(failures)))
+                    if failures.len() == 1 && failures[0].path == path && failures[0].reason.contains("regular files"))
+                );
                 assert!(b.workspace.messages.is_empty());
                 validate_all(&mut a);
                 validate_all(&mut b);
@@ -452,6 +458,8 @@ fn r19_special_open_and_external_reload_reject_nonregular_files_nonmodally() {
     let mut a = app(None);
     named(&mut a, "open_file", json!({"file":alias}));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(a.panels.message.matches(path.to_str().unwrap()).count(), 1);
-    assert!(!a.panels.message.contains(alias.to_str().unwrap()));
+    assert!(
+        matches!(a.sessions.borrow().problems.actions.back(), Some((_, Operation::Open(failures)))
+        if failures.len() == 1 && failures[0].path == alias && failures[0].reason.contains("Permission denied"))
+    );
 }

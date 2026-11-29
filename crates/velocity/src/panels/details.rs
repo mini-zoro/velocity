@@ -555,14 +555,34 @@ impl Panels {
         })
     }
     pub(crate) fn set_message(&mut self, message: impl Into<UiText>) {
-        self.message = message.into();
+        self.set_status(message.into(), crate::problems::Level::Info, Instant::now());
+    }
+
+    pub(crate) fn set_status(
+        &mut self,
+        message: UiText,
+        level: crate::problems::Level,
+        now: Instant,
+    ) {
+        use crate::problems::Level;
+        if level == Level::Info
+            && self.message_level > Level::Info
+            && self.message_until.is_some_and(|until| now < until)
+        {
+            return;
+        }
+        self.message = message;
+        self.message_level = level;
         self.message_seen.clone_from(&self.message);
-        self.message_until = Some(Instant::now() + Duration::from_secs(5));
+        self.message_until = Some(now + Duration::from_secs(5));
     }
     pub(crate) fn refresh_locale(&mut self, workspace: &Workspace) {
         let tr = &workspace.translations;
         self.message.refresh(tr);
         self.message_seen.refresh(tr);
+        if let Some((label, _)) = &mut self.problem_notice {
+            label.refresh(tr);
+        }
         self.find_status.refresh(tr);
         if let Some(error) = &mut self.find_error {
             error.refresh(tr);
@@ -572,7 +592,8 @@ impl Panels {
         self.refresh_output_locale(tr);
     }
     pub(super) fn panel_status_message(&self, workspace: &Workspace) -> &str {
-        if self.document_find_visible()
+        if self.message_level == crate::problems::Level::Info
+            && self.document_find_visible()
             && !self.find_status.is_empty()
             && self
                 .search_identity
@@ -602,11 +623,13 @@ impl Panels {
     }
     pub(super) fn expire_message(&mut self, now: Instant) -> bool {
         if self.message != self.message_seen {
+            self.message_level = crate::problems::Level::Info;
             self.message_seen.clone_from(&self.message);
             self.message_until = (!self.message.is_empty()).then_some(now + Duration::from_secs(5));
         }
         if self.message_until.is_some_and(|until| now >= until) {
             self.message.clear();
+            self.message_level = crate::problems::Level::Info;
             self.message_seen.clear();
             self.message_until = None;
             return true;

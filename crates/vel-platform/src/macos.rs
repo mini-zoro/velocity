@@ -790,18 +790,64 @@ impl WindowHandle {
         detail: &str,
         buttons: &[&str],
         cancel: Option<usize>,
+        destructive: Option<usize>,
     ) -> usize {
         let alert = NSAlert::new(self.0.mtm);
         alert.setMessageText(&NSString::from_str(message));
         alert.setInformativeText(&NSString::from_str(detail));
         for (index, button) in buttons.iter().enumerate() {
             let button = alert.addButtonWithTitle(&NSString::from_str(button));
-            if Some(index) == cancel && index != 0 {
+            if Some(index) == destructive {
+                // The selector is available starting on macOS 11.
+                // SAFETY: NSObject respondsToSelector: accepts any valid selector.
+                let supported: bool = unsafe {
+                    msg_send![&*button, respondsToSelector: sel!(setHasDestructiveAction:)]
+                };
+                if supported {
+                    button.setHasDestructiveAction(true);
+                }
+                button.setKeyEquivalent(&NSString::from_str(""));
+            } else if Some(index) == cancel && index != 0 {
                 button.setKeyEquivalent(&NSString::from_str("\u{1b}"));
                 button.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
             }
         }
+        // A button has only one key equivalent. When the first button is also
+        // Cancel, leave Return alone and handle Escape only in this alert.
+        let escape = (cancel == Some(0) && buttons.len() > 1)
+            .then(|| {
+                if let Some(cancel) = alert.buttons().firstObject() {
+                    cancel.setKeyEquivalent(&NSString::from_str("\r"));
+                    cancel.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+                }
+                let window = alert.window();
+                let app = NSApplication::sharedApplication(self.0.mtm);
+                let handler = RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| {
+                    // SAFETY: AppKit supplies the live event for the duration of this block.
+                    let key = unsafe { event.as_ref() };
+                    if key.keyCode() == 53 && app.modalWindow().as_deref() == Some(&*window) {
+                        app.stopModalWithCode(1000);
+                        std::ptr::null_mut()
+                    } else {
+                        event.as_ptr()
+                    }
+                });
+                // SAFETY: the block returns the original event or null, and is copied by AppKit.
+                unsafe {
+                    let monitor: Option<Retained<AnyObject>> = msg_send![
+                        NSEvent::class(),
+                        addLocalMonitorForEventsMatchingMask: NSEventMask::KeyDown,
+                        handler: &*handler,
+                    ];
+                    monitor
+                }
+            })
+            .flatten();
         let response = alert.runModal() - 1000;
+        if let Some(escape) = escape {
+            // SAFETY: this is the monitor returned above.
+            unsafe { NSEvent::removeMonitor(&escape) };
+        }
         match cancel {
             Some(cancel) if !(0..buttons.len() as isize).contains(&response) => cancel,
             _ => response.max(0) as usize,

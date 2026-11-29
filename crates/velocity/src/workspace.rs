@@ -883,6 +883,12 @@ pub struct Workspace {
     pub(crate) load_notices: Vec<String>,
     /// Consolidated authoring diagnostics; consumed by the status bar, never alerts.
     pub(crate) resource_reports: Vec<String>,
+    pub(crate) settings_diagnostics: Option<Vec<vel_config::resources::SettingsDiagnostic>>,
+    pub(crate) restore_failures: Vec<crate::problems::RestoreFailure>,
+    pub(crate) load_failures: Vec<(u64, crate::problems::FileFailure)>,
+    pub(crate) startup_open_failures: Vec<crate::problems::FileFailure>,
+    pub(crate) sidebar_open_result: Option<crate::problems::OpenBatch>,
+    pub(crate) external_pending: bool,
     ignored_user_keymaps: IgnoredKeymaps,
     pub(crate) settings_reports: crate::settings_reports::Scope,
     pub(crate) restore_in_progress: bool,
@@ -1056,6 +1062,7 @@ struct Configuration {
     project_model: vel_session::project::Project,
     messages: Vec<String>,
     resource_reports: Vec<String>,
+    settings_diagnostics: Vec<vel_config::resources::SettingsDiagnostic>,
     ignored_user_keymaps: IgnoredKeymaps,
 }
 
@@ -1461,6 +1468,7 @@ impl Configuration {
         }
         let mut resource_messages = Vec::new();
         let mut resource_reports = Vec::new();
+        let mut settings_diagnostics = Vec::new();
         let mut mouse_warnings = Vec::new();
         let mut scheme_warnings = Vec::new();
         let mut resource_log = Vec::new();
@@ -1488,11 +1496,17 @@ impl Configuration {
                 let path = data.join("Packages/User").join(name);
                 stamps.push((path.clone(), stamp(&path)));
             }
-            let (mut settings_reports, warnings): (Vec<_>, Vec<_>) = resources
-                .load_with_warnings_observing(data, |path| {
-                    stamps.push((path.to_owned(), stamp(path)));
-                })
+            let (warnings, diagnostics) = resources.load_reporting_settings(data, |path| {
+                stamps.push((path.to_owned(), stamp(path)));
+            });
+            let (diagnostics, others): (Vec<_>, Vec<_>) = diagnostics
                 .into_iter()
+                .partition(|diagnostic| diagnostic.user);
+            resource_log.extend(diagnostics.iter().map(|d| d.display()));
+            settings_diagnostics = diagnostics;
+            let (mut settings_reports, warnings): (Vec<_>, Vec<_>) = warnings
+                .into_iter()
+                .chain(others.into_iter().map(|d| d.display()))
                 .partition(|w| crate::settings_reports::source(w).is_some());
             #[cfg(test)]
             if let Some(after_read) = AFTER_USER_RESOURCE_READ.with(|hook| hook.borrow_mut().take())
@@ -2125,6 +2139,7 @@ impl Configuration {
         Ok(Self {
             appearance,
             resource_reports,
+            settings_diagnostics,
             ignored_user_keymaps,
             themes,
             macro_paths,
@@ -2417,6 +2432,7 @@ impl Workspace {
             project_model,
             messages: resource_messages,
             mut resource_reports,
+            settings_diagnostics,
             ignored_user_keymaps,
         } = result?;
         report_ignored_keymaps(
@@ -2503,6 +2519,12 @@ impl Workspace {
             resources,
             load_notices: Vec::new(),
             resource_reports,
+            settings_diagnostics: Some(settings_diagnostics),
+            restore_failures: Vec::new(),
+            load_failures: Vec::new(),
+            startup_open_failures: Vec::new(),
+            sidebar_open_result: None,
+            external_pending: false,
             ignored_user_keymaps,
             settings_reports: Default::default(),
             io_workers: Default::default(),
@@ -3904,9 +3926,14 @@ impl Workspace {
             let metadata = match fileio::regular::metadata(path, false) {
                 Ok(metadata) => metadata,
                 Err(error) => {
-                    self.resource_reports.push(error);
                     if !tab.dirty() {
+                        self.load_failures.push((
+                            tab.sheet,
+                            crate::problems::FileFailure::new(path.clone(), error),
+                        ));
                         failed.push(tab.sheet);
+                    } else {
+                        self.resource_reports.push(error);
                     }
                     changed = true;
                     continue;
@@ -3947,10 +3974,13 @@ impl Workspace {
                     tab.reload_deferred = true;
                     continue;
                 }
-                self.resource_reports
-                    .push(fileio::regular::error(&path, error));
                 if !tab.dirty() {
+                    self.load_failures
+                        .push((tab.sheet, crate::problems::FileFailure::new(path, error)));
                     failed.push(tab.sheet);
+                } else {
+                    self.resource_reports
+                        .push(fileio::regular::error(&path, error));
                 }
             }
             changed = true;
@@ -4088,13 +4118,20 @@ impl Workspace {
                         tab.disk_stamp = tab.path.as_deref().and_then(stamp);
                     }
                     Err(e) => {
-                        self.resource_reports.push(
-                            tab.path
-                                .as_deref()
-                                .map_or_else(|| e.clone(), |p| fileio::regular::error(p, &e)),
-                        );
                         if !tab.dirty() {
+                            if let Some(path) = &tab.path {
+                                self.load_failures.push((
+                                    tab.sheet,
+                                    crate::problems::FileFailure::new(path.clone(), e),
+                                ));
+                            }
                             failed_documents.push(tab.sheet);
+                        } else {
+                            self.resource_reports.push(
+                                tab.path
+                                    .as_deref()
+                                    .map_or_else(|| e.clone(), |p| fileio::regular::error(p, &e)),
+                            );
                         }
                     }
                 }
@@ -4136,13 +4173,20 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
-                        self.resource_reports.push(tab.path.as_deref().map_or_else(
-                            || error.clone(),
-                            |path| fileio::regular::error(path, &error),
-                        ));
                         if !tab.dirty() {
+                            if let Some(path) = &tab.path {
+                                self.load_failures.push((
+                                    tab.sheet,
+                                    crate::problems::FileFailure::new(path.clone(), &error),
+                                ));
+                            }
                             tab.failed_load(error);
                             failed_documents.push(tab.sheet);
+                        } else {
+                            self.resource_reports.push(tab.path.as_deref().map_or_else(
+                                || error.clone(),
+                                |path| fileio::regular::error(path, &error),
+                            ));
                         }
                     }
                 }
@@ -4299,6 +4343,7 @@ impl Workspace {
                     );
                     self.ignored_user_keymaps = config.ignored_user_keymaps;
                     self.resource_reports.append(&mut config.resource_reports);
+                    self.settings_diagnostics = Some(config.settings_diagnostics);
                     self.themes = crate::theme_ui::Themes::publish(config.themes);
                     if let Err(e) = self.themes.select(&config.settings, self.dark) {
                         self.messages.push(e);
@@ -4386,7 +4431,9 @@ impl Workspace {
                 Err(e) => self.messages.push(e),
             }
         }
+        self.external_pending = false;
         for index in 0..self.tabs.len() {
+            self.external_pending |= self.tabs[index].external.is_some();
             if self.tabs[index].lazy.is_some() {
                 continue;
             }
@@ -5995,9 +6042,9 @@ mod round15_tests {
         assert!(visible.messages.is_empty());
         assert_eq!(
             visible
-                .resource_reports
+                .load_failures
                 .iter()
-                .filter(|m| m.contains("failed.txt"))
+                .filter(|(_, failure)| failure.path.ends_with("failed.txt"))
                 .count(),
             1
         );
@@ -6007,9 +6054,9 @@ mod round15_tests {
         assert!(visible.messages.is_empty());
         assert_eq!(
             visible
-                .resource_reports
+                .load_failures
                 .iter()
-                .filter(|m| m.contains("failed.txt"))
+                .filter(|(_, failure)| failure.path.ends_with("failed.txt"))
                 .count(),
             1
         );

@@ -15,10 +15,10 @@ impl App {
     ) -> Result<(), String> {
         let index = self.workspace.active;
         let path = args["file"].as_str().map(std::path::PathBuf::from);
-        let saved = match self.save_tab_with_path(window, index, false, path) {
+        let saved = match self.save_tab_with_path(window, index, false, path.clone()) {
             Ok(saved) => saved,
             Err(error) => {
-                self.save_failure(window, error);
+                self.save_failure_for(window, error, index, path);
                 false
             }
         };
@@ -187,7 +187,7 @@ impl App {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(error) => {
-                    self.panels.message = error.into();
+                    self.panels.set_message(error);
                     break;
                 }
             }

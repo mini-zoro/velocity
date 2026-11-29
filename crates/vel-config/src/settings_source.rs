@@ -1,5 +1,8 @@
 //! Last valid settings per physical source, shared by independent window loaders.
-use crate::{json::Document, resources::Resource};
+use crate::{
+    json::Document,
+    resources::{Resource, SettingsDiagnostic},
+};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -12,8 +15,7 @@ static VALID: OnceLock<Mutex<BTreeMap<PathBuf, Sources>>> = OnceLock::new();
 pub(crate) fn retain_valid(
     root: &Path,
     entries: &mut BTreeMap<String, Resource>,
-    warnings: &mut Vec<String>,
-) {
+) -> Vec<SettingsDiagnostic> {
     // Keep a single version of each currently installed file, not a reload history.
     // Parsing and copying stay outside the shared lock. Removed files/profiles are
     // pruned, so independent resource workers do not grow a stale-source backlog.
@@ -55,14 +57,21 @@ pub(crate) fn retain_valid(
             })
             .collect::<Vec<_>>()
     };
+    let mut diagnostics = Vec::new();
     for ((_, path), error, previous) in replacements {
         let resource = entries.get_mut(&path).expect("loaded settings resource");
-        warnings.push(crate::json::source_diagnostic(
-            &resource.origin.to_string_lossy(),
-            &error,
-        ));
+        diagnostics.push(SettingsDiagnostic {
+            path: resource.origin.clone(),
+            user: path.starts_with("Packages/User/")
+                && resource
+                    .origin
+                    .extension()
+                    .is_some_and(|e| e == "sublime-settings"),
+            reason: error,
+        });
         resource.bytes = previous
             .map_or_else(|| b"{}".to_vec(), |bytes| (*bytes).clone())
             .into();
     }
+    diagnostics
 }

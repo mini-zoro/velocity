@@ -220,7 +220,7 @@ pub enum SidebarEffect {
         /// Successfully trashed entries, including directory prefixes.
         paths: Vec<PathBuf>,
         /// Per-entry errors to show even when other entries succeeded.
-        failures: Vec<String>,
+        failures: Vec<crate::problems::FileFailure>,
     },
     /// Open files or expand selected directories.
     Open(Vec<PathBuf>),
@@ -464,7 +464,7 @@ pub fn sidebar_command(
             for path in paths {
                 match platform.trash(&path) {
                     Ok(()) => trashed.push(path),
-                    Err(error) => failures.push(format!("{}: {error}", path.display())),
+                    Err(error) => failures.push(crate::problems::FileFailure::new(path, error)),
                 }
             }
             SidebarEffect::Deleted {

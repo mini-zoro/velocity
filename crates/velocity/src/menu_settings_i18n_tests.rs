@@ -1848,11 +1848,6 @@ fn user_settings_reports_types_and_json_location() {
         r#"{"font_size":"large","tab_size":false}"#,
     )
     .unwrap();
-    fs::write(
-        user.join("Rust.sublime-settings"),
-        "{\n  \"font_size\": ?\n}",
-    )
-    .unwrap();
     let app = fixture(Some(data.path()));
     let reports = &app.panels.message;
     assert!(
@@ -1861,13 +1856,21 @@ fn user_settings_reports_types_and_json_location() {
         ),
         "{reports:?}"
     );
-    assert!(
-        reports.contains("Rust.sublime-settings:2:16: expected a value"),
-        "{reports:?}"
-    );
     assert_eq!(app.workspace.settings.number("font_size", 0.), 13.);
     let second = fixture(Some(data.path()));
     assert!(second.panels.message.is_empty());
+    fs::write(
+        user.join("Rust.sublime-settings"),
+        "{\n  \"font_size\": ?\n}",
+    )
+    .unwrap();
+    let malformed = fixture(Some(data.path()));
+    assert!(
+        malformed
+            .panels
+            .message
+            .contains("Rust.sublime-settings:2:16: expected a value")
+    );
 }
 
 #[test]

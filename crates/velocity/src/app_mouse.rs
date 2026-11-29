@@ -131,6 +131,9 @@ impl App {
             ) {
                 self.named_error(w, &error);
             }
+            if let Err(error) = self.flush_sidebar_open_result() {
+                self.named_error(w, &error);
+            }
             if let Some(invocation) = self.panels.pending_command.take() {
                 self.run_named(w, &invocation.command, &invocation.args);
             }

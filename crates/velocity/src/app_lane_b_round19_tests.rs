@@ -2,6 +2,15 @@
 use super::*;
 use vel_text::Text;
 fn app(data: Option<&Path>) -> App {
+    app_in_profile(
+        data,
+        std::rc::Rc::new(std::cell::RefCell::new(crate::session::Sessions::new(data))),
+    )
+}
+fn app_in_profile(
+    data: Option<&Path>,
+    sessions: std::rc::Rc<std::cell::RefCell<crate::session::Sessions>>,
+) -> App {
     let options = Options::default();
     let mut workspace = Workspace::new(
         Text::from("first\nsecond\nthird\n"),
@@ -17,7 +26,7 @@ fn app(data: Option<&Path>) -> App {
         Reporter::for_options(&options, Instant::now()).unwrap(),
         workspace,
         Arc::new(AtomicBool::new(false)),
-        std::rc::Rc::new(std::cell::RefCell::new(crate::session::Sessions::new(data))),
+        sessions,
     );
     a.panels.side_visible = false;
     a.sync_active_view();
@@ -553,9 +562,10 @@ fn r19_bad_user_json_reports_file_and_line_without_modal() {
             );
             let reported = a
                 .workspace
-                .resource_reports
+                .settings_diagnostics
                 .iter()
-                .any(|m| m.contains("Preferences.sublime-settings:2:"));
+                .flatten()
+                .any(|d| d.display().contains("Preferences.sublime-settings:2:"));
             if a.workspace.resource_revision > revision
                 && (!error || reported)
                 && a.workspace.editor().preferences.font_size == expected
@@ -574,11 +584,14 @@ fn r19_bad_user_json_reports_file_and_line_without_modal() {
         if error {
             a.publish_resource_reports();
             assert!(!a.panels.message.contains(".sublime-settings:2:"));
+            let mut diagnostics = Vec::new();
+            w.take_resource_reports_with_settings(Some(&mut diagnostics));
             assert!(
-                w.take_resource_reports()
-                    .join("; ")
-                    .contains(".sublime-settings:2:")
+                diagnostics
+                    .iter()
+                    .any(|d| d.display().contains(".sublime-settings:2:"))
             );
+            assert_eq!(a.sessions.borrow().problems.active.len(), 1);
             assert!(a.workspace.messages.is_empty());
         }
     }

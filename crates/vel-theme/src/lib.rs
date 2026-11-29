@@ -207,6 +207,7 @@ impl ThemeSource {
         Ok(Theme {
             rules,
             setting_keys,
+            diagnostic_accents: [scope.color("var(amber)"), scope.color("var(red)")],
             diagnostics,
         })
     }
@@ -439,6 +440,7 @@ struct Rule {
 pub struct Theme {
     rules: Vec<Rule>,
     setting_keys: Vec<String>,
+    diagnostic_accents: [Option<Color>; 2],
     /// Unsupported extension keys are retained with diagnostics, rather than discarded.
     pub diagnostics: Vec<String>,
 }
@@ -521,6 +523,11 @@ pub struct Resolver {
     entries: usize,
 }
 impl Resolver {
+    /// The compiled theme's amber or red, if defined.
+    pub fn diagnostic_accent(&self, error: bool) -> Option<Color> {
+        self.theme.diagnostic_accents[usize::from(error)]
+    }
+
     /// Creates a cache for 4096 distinct widget/state/configuration combinations.
     pub fn new(theme: Arc<Theme>) -> Self {
         Self::with_capacity(theme, 4096)

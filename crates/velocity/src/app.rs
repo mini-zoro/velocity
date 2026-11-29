@@ -1,5 +1,6 @@
 //! Native application handler and buffered benchmark observations.
 use crate::app_scene_translate as translate_scene;
+use crate::problems::{FileFailure, OpenBatch, Operation};
 use crate::ui_text::{Dialog, UiText};
 #[path = "app_a11y.rs"]
 mod accessibility_adapter;
@@ -30,6 +31,8 @@ pub(crate) mod performance_bench;
 mod pointer_tests;
 #[path = "app_print.rs"]
 mod printing;
+#[path = "app_problems.rs"]
+mod problem_ui;
 #[cfg(target_os = "macos")]
 #[path = "render_scenes.rs"]
 pub(crate) mod render_scenes;
@@ -187,6 +190,21 @@ struct PendingCliCommand {
     incoming: crate::instance::Incoming,
 }
 
+const SAVE_CONFLICT_OVERWRITE: usize = 1;
+
+fn save_conflict_dialog(name: String) -> Dialog {
+    Dialog::new(
+        UiText::tr_fmt(
+            "“{name}” was changed by another application",
+            [("name", name)],
+        ),
+        UiText::tr("Saving now replaces the version on disk."),
+        [UiText::tr("Cancel"), UiText::tr("Overwrite")],
+    )
+    .with_cancel(0)
+    .with_destructive(SAVE_CONFLICT_OVERWRITE)
+}
+
 #[derive(Debug)]
 pub struct App {
     print_jobs: printing::Jobs,
@@ -197,6 +215,12 @@ pub struct App {
     opened_preferences: Vec<App>,
     /// This App is the Settings window: no session state, routing or document commands.
     settings_window: bool,
+    problems_revision: u64,
+    problem_paths: std::collections::BTreeSet<PathBuf>,
+    problem_quiet_since: Option<Instant>,
+    reported_conflict: bool,
+    cli_command_running: bool,
+    pending_opens: Vec<OpenBatch>,
     typing_hides_chrome: bool,
     revealed_directory: Option<std::path::PathBuf>,
     format_hits: Vec<(status_adapter::FormatItem, Rect)>,
@@ -206,7 +230,7 @@ pub struct App {
     #[cfg(test)]
     close_decisions: std::collections::VecDeque<tab_adapter::CloseDecision>,
     #[cfg(test)]
-    overwrite_decisions: std::collections::VecDeque<bool>,
+    overwrite_decisions: std::collections::VecDeque<usize>,
     #[cfg(test)]
     data_loss_dialogs: Vec<Dialog>,
     #[cfg(test)]
@@ -447,13 +471,19 @@ impl App {
         );
         let startup_services_pending =
             workspace.startup_services_pending() || sessions.borrow().startup_writer_pending();
-        Self {
+        let mut app = Self {
             update_revision: 0,
             update_prompt_quiet_since: None,
             macro_origin: None,
             opened_settings: Vec::new(),
             opened_preferences: Vec::new(),
             settings_window: false,
+            problems_revision: 0,
+            problem_paths: Default::default(),
+            problem_quiet_since: None,
+            reported_conflict: false,
+            cli_command_running: false,
+            pending_opens: Vec::new(),
             typing_hides_chrome: false,
             revealed_directory: None,
             format_hits: Vec::new(),
@@ -589,7 +619,10 @@ impl App {
             startup_presented: None,
             startup_interrupted: false,
             presentation_audit: Default::default(),
-        }
+        };
+        app.publish_problem_sources();
+        app.sync_problem_indicator();
+        app
     }
     pub fn restore_ui(&mut self, window: &vel_session::Window) {
         self.panels.restore_session(&self.workspace, window);
@@ -809,9 +842,12 @@ impl App {
         true
     }
     pub fn restore_session_id(&mut self, id: u64) {
-        self.sessions
-            .borrow_mut()
-            .activate_reserved(self.session_id, id);
+        let mut sessions = self.sessions.borrow_mut();
+        sessions.activate_reserved(self.session_id, id);
+        for path in &self.problem_paths {
+            sessions.problems.observe_reload(path, id);
+            sessions.problems.resolve_reload(path, self.session_id);
+        }
         self.session_id = id;
     }
     pub fn restore_remaining_reserved(
@@ -958,6 +994,15 @@ impl App {
         self.panels.reset(&self.workspace);
         Ok(())
     }
+
+    fn user_switch_project(
+        &mut self,
+        window: Option<&WindowHandle>,
+        path: PathBuf,
+    ) -> Result<(), String> {
+        self.switch_to_project(window, path.clone())
+            .or_else(|reason| self.user_open_failures(vec![FileFailure::new(path, reason)]))
+    }
     fn switch_workspace(
         &mut self,
         switch: impl FnOnce(&mut Self) -> Result<(), String>,
@@ -1091,8 +1136,9 @@ impl App {
             paths,
         );
         if let Err(error) = result {
-            eprintln!("Could not checkpoint after closing a window: {error}");
+            self.session_save_problem(&error, true);
         }
+        self.retire_problem_paths();
         // A closed window's files are no longer open for CLI --wait clients.
         for waiter in &mut self.waiters {
             waiter.finish(&mut self.workspace);
@@ -1127,14 +1173,14 @@ impl App {
                     ));
                     return false;
                 }
-                self.panels.message = error.into();
+                self.panels.set_message(error);
             }
         } else {
             if !self.can_close_many(window, &(0..self.workspace.tabs.len()).collect::<Vec<_>>()) {
                 return false;
             }
             if let Err(error) = self.save_workspace_checkpoint() {
-                self.panels.message = error.into();
+                self.panels.set_message(error);
             }
         }
         for waiter in &mut self.waiters {
@@ -1247,7 +1293,7 @@ impl App {
         if let Some(destination) = merge
             && let Err(error) = self.merge_tabs_into(w, destination)
         {
-            self.panels.message = error.into();
+            self.panels.set_message(error);
         }
         self.install_native_menu(w, false);
         self.sessions.borrow_mut().update_system_recents(
@@ -1306,20 +1352,27 @@ impl App {
         self.poll_cli_commands(Some(w));
         self.waiters
             .retain_mut(|waiter| !waiter.complete(&mut self.workspace));
-        let messages = self.sessions.borrow_mut().poll();
-        for message in messages {
-            self.panels.message = message.clone().into();
-            self.reporter
-                .emit(json!({"kind":"session_error","message":message}))?;
-        }
+        self.poll_session_save_reports()?;
         if self.session_due.is_some_and(|due| Instant::now() >= due)
             && let Err(e) = self.checkpoint(false)
         {
-            self.panels.set_message(UiText::tr_fmt(
-                "Session save failed: {detail}",
-                [("detail", e.to_string())],
-            ));
+            self.session_save_problem(&e, true);
             self.session_due = None;
+        }
+        Ok(())
+    }
+    fn poll_session_save_reports(&mut self) -> Result<(), String> {
+        let poll = self.sessions.borrow_mut().poll();
+        for message in poll.notices {
+            self.panels.set_message(message.clone());
+            self.reporter
+                .emit(json!({"kind":"session_error","message":message}))?;
+        }
+        for save in poll.saves {
+            match save {
+                Ok(()) => self.sessions.borrow_mut().problems.session_saved(),
+                Err(reason) => self.session_save_problem(&reason, true),
+            }
         }
         Ok(())
     }
@@ -1574,6 +1627,7 @@ impl App {
             return Ok(());
         }
         let request = &incoming.request;
+        let user_open = request.native_open;
         if self.panels.navigation_overlay_open()
             && (!request.files.is_empty() || request.project.is_some() || request.stdin.is_some())
         {
@@ -1586,7 +1640,7 @@ impl App {
             self.leave_region_focus();
         }
         let mut ids = std::collections::BTreeSet::new();
-        let mut errors = Vec::new();
+        let mut report = OpenBatch::default();
         if let Some(project) = request.project.clone().filter(|p| {
             !self
                 .workspace
@@ -1609,7 +1663,7 @@ impl App {
                 Ok::<_, String>(())
             })();
             if let Err(error) = result {
-                errors.push(error);
+                report.failed.push(FileFailure::new(project, error));
             }
         }
         if request.native_open {
@@ -1618,22 +1672,27 @@ impl App {
                 .iter()
                 .map(|location| location.path.clone())
                 .collect::<Vec<_>>();
-            if let Err(error) =
-                crate::open_requests::open_paths(&mut self.workspace, &mut self.panels, &paths)
-            {
-                errors.push(error);
-            }
+            let mut files = crate::open_requests::open_paths_batch(
+                &mut self.workspace,
+                &mut self.panels,
+                &paths,
+            );
+            report.failed.append(&mut files.failed);
+            report.waiting = files.waiting;
         } else {
             for location in &request.files {
-                let result = crate::open_requests::open_locations(
+                let result = crate::open_requests::open_location(
                     &mut self.workspace,
                     &mut self.panels,
-                    std::iter::once(location.clone()),
+                    location.clone(),
                 );
-                if result.is_empty() && !location.path.is_dir() {
-                    ids.insert(self.workspace.tabs[self.workspace.active].sheet);
+                match result {
+                    Ok(()) if !location.path.is_dir() => {
+                        ids.insert(self.workspace.tabs[self.workspace.active].sheet);
+                    }
+                    Err(failure) => report.failed.push(failure),
+                    _ => {}
                 }
-                errors.extend(result);
             }
         }
         if let Some(stdin) = &request.stdin {
@@ -1642,9 +1701,19 @@ impl App {
         if request.files.is_empty() && request.stdin.is_none() && !self.workspace.is_empty() {
             ids.insert(self.workspace.tabs[self.workspace.active].sheet);
         }
-        if !errors.is_empty() {
-            let error = errors.join("\n");
-            self.panels.message = error.clone().into();
+        if user_open {
+            // LaunchServices relays acknowledge queue ownership; only the
+            // receiving workbench presents the native failure. File CLI
+            // requests below still return rejection before any waiter.
+            self.user_open_batch(report)?;
+        } else if !report.failed.is_empty() {
+            let error = report
+                .failed
+                .iter()
+                .map(FileFailure::diagnostic)
+                .collect::<Vec<_>>()
+                .join("\n");
+            self.panels.set_message(error.clone());
             if incoming.confirmed() {
                 incoming.reject(&error);
                 return Ok(());
@@ -1696,7 +1765,9 @@ impl App {
                 self.workspace.activate_sheet(index);
             }
             self.cli_background = incoming.request.background || command.name == "new_window";
+            self.cli_command_running = true;
             let result = self.run_named_result(w, &command.name, &command.args);
+            self.cli_command_running = false;
             self.cli_background = false;
             if let Err(error) = result {
                 incoming.reject(&error);
@@ -1719,9 +1790,14 @@ impl App {
         self.panels.set_message(message);
     }
     fn publish_resource_reports(&mut self) {
-        let reports = self.workspace.take_resource_reports();
+        self.publish_problem_sources();
+        let mut diagnostics = Vec::new();
+        let reports = self
+            .workspace
+            .take_resource_reports_with_settings(Some(&mut diagnostics));
+        self.show_settings_warnings(diagnostics);
         if !reports.is_empty() {
-            self.panels.message = reports.join("; ").into();
+            self.panels.set_message(reports.join("; "));
             for report in &reports {
                 self.panels.note_console(&self.workspace, report);
             }
@@ -1743,6 +1819,16 @@ impl App {
         }
     }
     fn save_failure(&mut self, window: Option<&WindowHandle>, error: String) {
+        self.save_failure_for(window, error, self.workspace.active, None);
+    }
+
+    fn save_failure_for(
+        &mut self,
+        window: Option<&WindowHandle>,
+        error: String,
+        index: usize,
+        path: Option<PathBuf>,
+    ) {
         // The save dispatcher also reports preflight rejections. Those have
         // not attempted a write, even when collected by Save All.
         if error.lines().all(|line| {
@@ -1750,7 +1836,15 @@ impl App {
                 || line.ends_with("binary/hex documents cannot be saved as text")
                 || line.ends_with("only regular files can be used as documents")
         }) {
-            self.named_error(window, &error);
+            if self.options.mode == Mode::Interactive && !self.cli_command_running {
+                let tab = &self.workspace.tabs[index];
+                let path = path
+                    .or_else(|| tab.path.clone())
+                    .unwrap_or_else(|| tab.ui_name(&self.workspace.ui).into());
+                self.queue_file_problem(Operation::Save(FileFailure::new(path, error)));
+            } else {
+                self.named_error(window, &error);
+            }
         } else {
             self.data_loss_error(
                 window,
@@ -1777,6 +1871,12 @@ impl App {
         self.workspace.sync_shared();
     }
     fn command_enabled_args(&self, name: &str, args: &Value) -> bool {
+        if matches!(
+            name,
+            "active_problem_action" | "dismiss_active_problem" | "dismiss_active_problems"
+        ) {
+            return self.options.mode == Mode::Interactive;
+        }
         if let Some(enabled) = self.update_command_enabled(name, args) {
             return enabled;
         }
@@ -2381,6 +2481,8 @@ impl App {
         let resources = self.workspace.resource_revision;
         let old_chrome = self.window_chrome_preferences();
         let changed = self.workspace.poll();
+        self.publish_problem_sources();
+        self.sync_conflict_presence();
         if self.workspace.resource_revision != resources {
             let chrome = self.window_chrome_preferences();
             if old_chrome.0 != chrome.0 {
@@ -2494,7 +2596,9 @@ impl App {
             return Ok(());
         }
         let overlay = self.panels.overlay;
-        let result = self.run_named_depth(window, name, args, 0);
+        let result = self
+            .run_named_depth(window, name, args, 0)
+            .and_then(|()| self.flush_sidebar_open_result());
         if let Err(error) = &result {
             self.named_error(window, error);
         }
@@ -2552,6 +2656,10 @@ impl App {
         args: &Value,
         depth: usize,
     ) -> Result<(), String> {
+        if let Some(result) = self.problem_command(window, name, args) {
+            self.named_changed(window, false);
+            return result;
+        }
         self.ensure_startup_services();
         self.receive_file_renames();
         // https://docs.sublimetext.io/reference/commands.html
@@ -2719,7 +2827,7 @@ impl App {
             }
             Ok(false) => {}
             Err(error) => {
-                self.panels.message = error.into();
+                self.panels.set_message(error);
                 self.named_changed(window, false);
                 return Ok(());
             }
@@ -2842,7 +2950,7 @@ impl App {
             Ok(saved) => saved,
             Err(error) => {
                 if !self.offer_utf8_save(index, None, &error) {
-                    self.save_failure(Some(w), error);
+                    self.save_failure_for(Some(w), error, index, None);
                 }
                 false
             }
@@ -2885,27 +2993,26 @@ impl App {
                 .resolve_save_conflict(index, path.as_deref())?
                 .0
         {
-            let overwrite = if let Some(window) = window {
-                Dialog::new(
-                    UiText::tr("File changed on disk"),
-                    UiText::tr(
-                        "The file has changed since it was loaded. Overwrite the disk contents?",
-                    ),
-                    [UiText::tr("Overwrite"), UiText::tr("Cancel")],
-                )
-                .show(&self.workspace.translations, window)
-                    == 0
+            let dialog =
+                save_conflict_dialog(path.as_deref().and_then(Path::file_name).map_or_else(
+                    || self.workspace.tabs[index].ui_name(&self.workspace.ui),
+                    |name| name.to_string_lossy().into_owned(),
+                ));
+            let choice = if let Some(window) =
+                window.filter(|_| self.options.mode == Mode::Interactive && !cfg!(test))
+            {
+                dialog.show(&self.workspace.translations, window)
             } else {
                 #[cfg(test)]
                 {
-                    self.overwrite_decisions.pop_front().unwrap_or(false)
+                    self.overwrite_decisions.pop_front().unwrap_or(0)
                 }
                 #[cfg(not(test))]
                 {
-                    false
+                    0
                 }
             };
-            if !overwrite {
+            if choice != SAVE_CONFLICT_OVERWRITE {
                 self.panels
                     .set_message(UiText::tr("Save cancelled: file changed on disk"));
                 return Ok(false);
@@ -3127,8 +3234,8 @@ impl App {
                                 self.workspace.tabs[active].format = previous.0.clone();
                                 self.workspace.tabs[active].encoding_chosen = previous.1;
                                 self.workspace.tabs[active].preferred_encoding = previous.2.clone();
-                                if !self.offer_utf8_save(active, path, &error) {
-                                    self.save_failure(window, error);
+                                if !self.offer_utf8_save(active, path.clone(), &error) {
+                                    self.save_failure_for(window, error, active, path);
                                 }
                                 false
                             }
@@ -3183,7 +3290,7 @@ impl App {
                 Ok(true) => (),
                 Ok(false) => return false,
                 Err(error) => {
-                    self.panels.message = error.into();
+                    self.panels.set_message(error);
                     return false;
                 }
             }
@@ -3194,7 +3301,7 @@ impl App {
         match self.decide_close_document(Some(w), index, false) {
             Ok(close) => close,
             Err(error) => {
-                self.panels.message = error.into();
+                self.panels.set_message(error);
                 false
             }
         }
@@ -3265,10 +3372,10 @@ impl App {
         };
         match decision {
             tab_adapter::CloseDecision::Save(path) => {
-                match self.save_tab_with_path(window, index, false, path) {
+                match self.save_tab_with_path(window, index, false, path.clone()) {
                     Ok(saved) => Ok(saved),
                     Err(error) => {
-                        self.save_failure(window, error);
+                        self.save_failure_for(window, error, index, path);
                         Ok(false)
                     }
                 }
@@ -3396,7 +3503,8 @@ impl App {
             return Ok(());
         }
         if name == "command_note" {
-            self.panels.message = args["message"].as_str().unwrap_or_default().into();
+            self.panels
+                .set_message(args["message"].as_str().unwrap_or_default());
             return Ok(());
         }
         if name == "add_folder" && args["dir"].is_null() {
@@ -3613,15 +3721,30 @@ impl App {
         if name == "open_file"
             && let Some(file) = args["file"].as_str()
         {
-            return self.workspace.open_file_argument(file, args);
+            return match self.workspace.open_file_argument(file, args) {
+                Ok(()) => {
+                    let mut batch = OpenBatch::default();
+                    batch.note_load(&self.workspace);
+                    self.user_open_batch(batch)
+                }
+                Err(error)
+                    if self.cli_command_running
+                        || file.starts_with("res://")
+                        || file.starts_with("Packages/") =>
+                {
+                    Err(error)
+                }
+                Err(reason) => self.user_open_failures(vec![FileFailure::new(file.into(), reason)]),
+            };
         }
         if name == "open_recent_file" {
             let path = Path::new(args["file"].as_str().ok_or("missing file")?);
-            return crate::open_requests::open_paths(
+            let batch = crate::open_requests::open_paths_batch(
                 &mut self.workspace,
                 &mut self.panels,
                 &[path.to_owned()],
             );
+            return self.user_open_batch(batch);
         }
         if name == "prompt_open_file" {
             let paths = window.map(|w| w.open_files());
@@ -3629,7 +3752,12 @@ impl App {
             let paths = paths.or_else(|| self.open_file_choices.take());
             return match paths {
                 Some(paths) => {
-                    crate::open_requests::open_paths(&mut self.workspace, &mut self.panels, &paths)
+                    let batch = crate::open_requests::open_paths_batch(
+                        &mut self.workspace,
+                        &mut self.panels,
+                        &paths,
+                    );
+                    self.user_open_batch(batch)
                 }
                 None => Ok(()),
             };
@@ -3690,7 +3818,7 @@ impl App {
             && let Some(path) = args["file"].as_str()
         {
             return self
-                .switch_to_project(window, vel_session::project::project_path(Path::new(path)));
+                .user_switch_project(window, vel_session::project::project_path(Path::new(path)));
         }
         if matches!(name, "clear_recent_files" | "clear_recent_projects") {
             let kind = if name == "clear_recent_files" {
@@ -3796,7 +3924,7 @@ impl App {
                 }
             }
             "minihtml_navigate" => {
-                self.panels.message = args["href"].as_str().unwrap_or("").into();
+                self.panels.set_message(args["href"].as_str().unwrap_or(""));
             }
             "show_indexing_status" => {
                 self.panels.refresh_locale(&self.workspace);
@@ -3852,13 +3980,17 @@ impl App {
                         self.open_native_window_request(
                             w,
                             crate::instance::Request {
-                                project: Some(path),
+                                project: Some(path.clone()),
+                                native_open: !self.cli_command_running,
                                 ..crate::instance::Request::new(&Options::default(), None)?
                             },
-                        )?;
+                        )
+                        .or_else(|reason| {
+                            self.user_open_failures(vec![FileFailure::new(path, reason)])
+                        })?;
                         return Ok(());
                     }
-                    return self.switch_to_project(Some(w), path);
+                    return self.user_switch_project(Some(w), path);
                 }
                 return Ok(());
             }
@@ -6093,6 +6225,7 @@ impl AppHandler for App {
                     .into_iter()
                     .map(crate::cli::FileLocation::path_only)
                     .collect();
+                request.native_open = true;
                 if (request.project.is_some() || !request.files.is_empty())
                     && let Err(e) = self.open_native_window_request(w, request)
                 {
@@ -6113,13 +6246,13 @@ impl AppHandler for App {
         let request = match crate::open_requests::native_request(paths) {
             Ok(request) => request,
             Err(error) => {
-                self.named_error(Some(w), &error);
+                self.report_native_open_failure(paths, &error);
                 return;
             }
         };
         self.publish_open_route();
         if let Err(error) = self.receive_request(w, crate::instance::Incoming::local(request)) {
-            self.named_error(Some(w), &error);
+            self.report_native_open_failure(paths, &error);
         }
     }
     #[cfg(target_os = "macos")]
@@ -6152,6 +6285,9 @@ impl AppHandler for App {
                     w.request_frame();
                 }
             }
+            if self.poll_problem_ui(w) {
+                w.request_frame();
+            }
             self.builds.poll(&mut self.panels);
             #[cfg(windows)]
             w.set_taskbar_build_active(self.builds.task.is_some());
@@ -6173,7 +6309,9 @@ impl AppHandler for App {
         self.poll_updates(w);
     }
     fn on_idle_prompt(&mut self, w: &WindowHandle) {
-        self.show_pending_update_prompt(w);
+        if !self.show_pending_problem_prompt(w) && !self.conflicts_precede_update() {
+            self.show_pending_update_prompt(w);
+        }
     }
     fn memory_guard_document_bytes(&self) -> Option<u64> {
         (self.options.mode == Mode::Interactive).then(|| self.loaded_document_bytes())
@@ -6390,11 +6528,16 @@ impl AppHandler for App {
         if event.kind == MouseKind::Down
             && event.button == 0
             && self.panels.overlay.is_none()
-            && self
+            && ((self
                 .panels
-                .update_hit
+                .problem_hit
                 .is_some_and(|rect| vel_ui::contains(rect, event.position))
-            && self.open_update_actions(w)
+                && self.open_problem_menu(w))
+                || (self
+                    .panels
+                    .update_hit
+                    .is_some_and(|rect| vel_ui::contains(rect, event.position))
+                    && self.open_update_actions(w)))
         {
             return;
         }
@@ -6563,6 +6706,9 @@ impl AppHandler for App {
                         changed |= self.poll_updates(w);
                     }
                 }
+                if ctx.reason == FrameReason::Timer {
+                    changed |= self.poll_problem_ui(w);
+                }
             }
             if focus_changed {
                 self.install_native_menu(w, true);
@@ -6618,30 +6764,6 @@ impl AppHandler for App {
                     return Err(self.workspace.messages.join("; "));
                 }
                 return self.finish(w);
-            }
-            let conflicts: Vec<_> = self
-                .workspace
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.external.is_some())
-                .map(|(i, _)| i)
-                .collect();
-            for index in conflicts {
-                let reload = Dialog::new(
-                    UiText::tr("File changed on disk"),
-                    UiText::tr_fmt(
-                        "{name} has unsaved edits. Reloading discards them.",
-                        [(
-                            "name",
-                            self.workspace.tabs[index].ui_name(&self.workspace.ui),
-                        )],
-                    ),
-                    [UiText::tr("Keep Edits"), UiText::tr("Reload")],
-                )
-                .show(&self.workspace.translations, w)
-                    == 1;
-                self.workspace.reload_external(index, reload);
             }
             for message in std::mem::take(&mut self.workspace.messages) {
                 self.status_error(UiText::command_error(&message));
@@ -7046,6 +7168,7 @@ impl AppHandler for App {
         proceed
     }
     fn on_session_ending(&mut self, _window: &WindowHandle) {
+        self.sessions.borrow_mut().problems.ending = true;
         if let Some(updates) = self.sessions.borrow_mut().updates.as_mut() {
             updates.ending_session();
         }
@@ -7058,10 +7181,7 @@ impl AppHandler for App {
             && self.hot_exit().retain(true)
             && let Err(error) = self.save_workspace_checkpoint()
         {
-            self.panels.set_message(UiText::tr_fmt(
-                "Could not checkpoint during logout: {detail}",
-                [("detail", error)],
-            ));
+            self.session_save_problem(&error, false);
         }
     }
     fn on_window_close_requested(&mut self, w: &WindowHandle) -> bool {
@@ -7146,6 +7266,10 @@ impl AppHandler for App {
             .panels
             .update_hit
             .is_some_and(|rect| vel_ui::contains(rect, point))
+            || self
+                .panels
+                .problem_hit
+                .is_some_and(|rect| vel_ui::contains(rect, point))
         {
             return CursorShape::Arrow;
         }
