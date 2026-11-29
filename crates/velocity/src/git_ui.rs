@@ -125,17 +125,28 @@ fn status_label(s: &StatusSnapshot) -> String {
             .filter(|f| f.statuses.iter().any(|b| badges.contains(b)))
             .count()
     };
-    format!(
-        "{name}  ?{} M{} S{} !{}",
-        count(&[Badge::Untracked]),
-        count(&[Badge::Modified, Badge::Missing]),
-        count(&[
-            Badge::StagedAddition,
-            Badge::StagedModification,
-            Badge::StagedDeletion
-        ]),
-        count(&[Badge::Unmerged])
-    )
+    use std::fmt::Write as _;
+    // Zero counts are noise next to the branch name; a clean tree shows the branch alone.
+    let mut label = format!("{name} ");
+    for (mark, n) in [
+        ("?", count(&[Badge::Untracked])),
+        ("M", count(&[Badge::Modified, Badge::Missing])),
+        (
+            "S",
+            count(&[
+                Badge::StagedAddition,
+                Badge::StagedModification,
+                Badge::StagedDeletion,
+            ]),
+        ),
+        ("!", count(&[Badge::Unmerged])),
+    ] {
+        if n > 0 {
+            let _ = write!(label, " {mark}{n}");
+        }
+    }
+    label.truncate(label.trim_end().len());
+    label
 }
 pub fn badge_text(badge: Badge) -> (&'static str, &'static str) {
     match badge {

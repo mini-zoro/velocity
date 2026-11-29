@@ -1,11 +1,13 @@
 # Velocity UI
 
 An original, quiet UI built around the existing Velocity color schemes. The chrome (title bar,
-tab strip, side bar, status bar, panels) is derived from the bundled scheme backgrounds: in dark
-mode it is the scheme background darkened by 25% (`surface` `#0f1a22`), floating panels lighten
-it by 5% (`overlay`); in light mode chrome darkens it by 6% (`#e8e6df`) and floating panels are
-60% towards white. They are plain variables, so user themes can override `layer0.tint` or the
-variables. Only the selected tab uses the live scheme background (`tint_index` 0), so it always
+tab strip, side bar, status bar, panels) in dark mode is derived from the bundled scheme
+background: darkened by 25% (`surface` `#0f1a22`), with floating panels lightened by 5%
+(`overlay`). Light mode uses the Settings window's neutral greys around a white sheet: chrome
+`#ececef`, floating panels `#f7f7f9`, inputs `#ffffff`, text `#14161a`. The Settings window takes
+its surfaces from these variables in both modes (`palette_matches_theme` in
+`settings_ui_view.rs` keeps them in step), so the two windows read as one app. They are plain
+variables, so user themes can override `layer0.tint` or the variables. Only the selected tab uses the live scheme background (`tint_index` 0), so it always
 matches the sheet below it. The host selects `Velocity.sublime-theme` or
 `Velocity Light.sublime-theme` from OS appearance; the light variant inherits the full rule set
 and overrides variables, title-bar style and content darkness.

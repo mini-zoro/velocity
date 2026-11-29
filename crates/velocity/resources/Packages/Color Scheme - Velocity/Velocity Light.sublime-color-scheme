@@ -3,7 +3,7 @@
   "name": "Velocity Light",
   "author": "Velocity contributors",
   "variables": {
-    "bg": "#f7f5ed",
+    "bg": "#ffffff",
     "fg": "#263743",
     "muted": "#607279",
     "blue": "#175c8a",
@@ -13,10 +13,10 @@
     "violet": "#69419b",
     "rose": "#8a375d",
     "red": "#a3312e",
-    "selection": "#c9dbe7",
-    "line": "#ebece5",
-    "guide": "#dddbcf",
-    "border": "#a8b9bc"
+    "selection": "#cfe0f1",
+    "line": "#f2f4f7",
+    "guide": "#e3e5e9",
+    "border": "#b4bcc5"
   },
   "globals": {
     "background": "var(bg)",
@@ -34,8 +34,8 @@
     "accent": "var(blue)",
     "gutter": "var(bg)",
     "gutter_foreground": "var(muted)",
-    "find_highlight": "var(amber)",
-    "find_highlight_foreground": "var(bg)",
+    "find_highlight": "#fbe38e",
+    "find_highlight_foreground": "var(fg)",
     "minimap_border": "var(border)",
     "rulers": "var(border)",
     "guide": "var(guide)",

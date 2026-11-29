@@ -54,6 +54,45 @@ pub(super) fn mix(a: Color, b: Color, t: f32) -> Color {
     std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t)
 }
 
+/// `#rrggbb` as straight sRGB components, the way theme colours are read.
+const fn rgb(hex: u32) -> Color {
+    [
+        ((hex >> 16) & 0xff) as f32 / 255.,
+        ((hex >> 8) & 0xff) as f32 / 255.,
+        (hex & 0xff) as f32 / 255.,
+        1.,
+    ]
+}
+
+/// The window's base colours, taken from the bundled theme so Settings and the editor window
+/// read as one app; `palette_matches_theme` keeps them equal to the generated variables.
+#[derive(Clone, Copy)]
+struct Surfaces {
+    /// Content: the theme's `overlay` (palettes and popups).
+    bg: Color,
+    /// The theme's `surface` (sidebar, tab strip, status bar).
+    sidebar: Color,
+    /// Light: the theme's `inset` (white input faces). Dark insets are darker wells, so
+    /// controls lift `overlay` 8% toward white instead, like the system's dark controls.
+    control: Color,
+    /// The theme's `fg`.
+    fg: Color,
+}
+
+const LIGHT: Surfaces = Surfaces {
+    bg: rgb(0xf7f7f9),
+    sidebar: rgb(0xececef),
+    control: rgb(0xffffff),
+    fg: rgb(0x14161a),
+};
+
+const DARK: Surfaces = Surfaces {
+    bg: rgb(0x202e38),
+    sidebar: rgb(0x0f1a22),
+    control: rgb(0x323f48),
+    fg: rgb(0xe3ebee),
+};
+
 pub(super) struct Ink {
     normal: Style,
     strong: Style,
@@ -85,23 +124,22 @@ pub(super) struct Ink {
 impl Ink {
     fn new(theme: &mut ThemeUi, settings: &Settings, dark: bool) -> Self {
         use vel_theme::{Element, ElementPath};
-        // Calm neutral surfaces: a slightly darker sidebar, lighter control faces.
-        let (bg, sidebar, control, fg, accent, fill, red) = if dark {
+        // The bundled theme's surfaces: a sidebar in the window chrome's colour, content in
+        // the floating panels' colour, lighter control faces.
+        let Surfaces {
+            bg,
+            sidebar,
+            control,
+            fg,
+        } = if dark { DARK } else { LIGHT };
+        let (accent, fill, red) = if dark {
             (
-                [0.122, 0.127, 0.139, 1.],
-                [0.094, 0.098, 0.109, 1.],
-                [0.188, 0.194, 0.210, 1.],
-                [0.86, 0.87, 0.90, 1.],
                 [0.36, 0.68, 1., 1.],
                 [0.04, 0.50, 1., 1.],
                 [1., 0.40, 0.37, 1.],
             )
         } else {
             (
-                [0.968, 0.968, 0.975, 1.],
-                [0.925, 0.926, 0.937, 1.],
-                [1., 1., 1., 1.],
-                [0.08, 0.085, 0.10, 1.],
                 [0., 0.36, 0.80, 1.],
                 [0., 0.40, 0.85, 1.],
                 [0.68, 0.020, 0.026, 1.],
@@ -1776,5 +1814,36 @@ impl Page {
                 .as_ref()
                 .and_then(|edit| (id == AX_CONTROL + edit.row as Id * 64).then_some(&edit.input))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn variable(theme: &str, name: &str) -> Color {
+        let json: String = theme.lines().filter(|l| !l.starts_with("//")).collect();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let hex = value["variables"][name].as_str().unwrap();
+        rgb(u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap())
+    }
+
+    /// Settings shares the editor window's surfaces; a palette change in generate.py has to
+    /// change these constants too.
+    #[test]
+    fn palette_matches_theme() {
+        let light =
+            include_str!("../resources/Packages/Theme - Velocity/Velocity Light.sublime-theme");
+        let dark = include_str!("../resources/Packages/Theme - Velocity/Velocity.sublime-theme");
+        for (theme, ours) in [(light, LIGHT), (dark, DARK)] {
+            assert_eq!(ours.bg, variable(theme, "overlay"));
+            assert_eq!(ours.sidebar, variable(theme, "surface"));
+            assert_eq!(ours.fg, variable(theme, "fg"));
+        }
+        assert_eq!(LIGHT.control, variable(light, "inset"));
+        assert_eq!(
+            DARK.control,
+            mix(DARK.bg, [1.; 4], 0.08).map(|c| (c * 255.).round() / 255.)
+        );
     }
 }
