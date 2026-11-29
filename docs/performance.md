@@ -1789,3 +1789,112 @@ the gate session in front is not reached.
 | Oniguruma programs, decoded grammar contexts, HIR candidates | about 6 MiB | Live in `OnceLock`s shared by every parser; rebuilding them is the expensive part of the first highlight |
 | Per-document parser checkpoints and line memos | about 1.2 MB per 55 KB Rust file | Trade directly against re-highlighting after edits (typing) |
 | Per-window theme and configuration | 2–3 MB per further window | Both appearances are compiled on purpose; configuration loading is under concurrent start-up work; further windows already add 5–7 MiB |
+
+## Startup: the opened file in the first frame (2026-11-29)
+
+A native trace on the user's Mac (2026-11-28, macOS 26, Retina, isolated profile,
+900×620, a 400-line Rust file; median of seven warm launches, process time) put the
+first submitted frame at 557 ms but the file on screen at about 1,560 ms:
+`workspace_configured` 112, `nsapplication_ready` 152, `window_layer_ready` 303,
+`ordered_front` 386, `first_visible_display_tick` 539, `first_submit` 558,
+`first_presented_callback` 567, `startup_without_scanout` 1,561. The CI `startup`
+scenario agreed: an empty "untitled" document at about 0.8 s, the file at 1.7–1.9 s,
+with one grey, unhighlighted frame (4.9–5.4% of the window in a colour the final
+frame does not use) and the title still "untitled".
+
+### Why the first frame had no file and startup waited a second
+
+The CLI that launches the GUI forwards its files over the instance socket within
+milliseconds, but the GUI took requests only in its model poll, which runs once
+startup is done: after a drawable reports a positive `presentedTime`, or after a
+one-second timeout. The prepared first frame was therefore always the empty
+document, and the file arrived with the timeout.
+
+`presentedTime` never became positive on either machine:
+
+- Native trace: 54–58 drawables in the waiting second of every launch, one per
+  display tick (the wait re-presents the prepared frame), all with
+  `presentedTime == 0`, each callback about 5 ms after its present, well inside one
+  refresh. That is the callback of an untimed or discarded drawable, not of a late
+  scanout. On an M1 Pro earlier (`e163180`, macOS 15) only the first
+  drawable was skipped and the first positive time came 134–152 ms after the first
+  present. Apple documents zero as "not presented or dropped", so the record cannot
+  say which; sessions that are screen-shared or remotely controlled report zero for
+  every drawable (the case the timeout was written for).
+- CI (macOS 15 VM with ScreenCaptureKit recording): at most two presented handlers
+  run in the second, both with zero, yet the recording shows the drawable's pixels
+  (status bar "Plain Text", line 1) on screen, for example at 814 ms, 28 ms after
+  `first_submit` (run `46153718939`). There the drawables are shown and
+  only not timed.
+
+A new `presentation_timing` record now states, once per launch, whether a positive
+time arrives after startup (`first_positive_presented_time`) or 30 drawables pass
+without one. On the next native run it separates "macOS 26 never times this layer
+in this session" from "the startup drawables are dropped".
+
+### Changes
+
+| Change | Where | Measured (CI, same runner, `main` interleaved) | Cost |
+| --- | --- | --- | --- |
+| Forwarded CLI requests are applied before `Platform::run`, at the end of `on_start` and on each startup tick, without starting services; `-n` and project requests wait for the running window | `App::accept_startup_requests` | Title correct (final run, single-window cases): 1,506–1,642 → 316–827 ms (median per case); no "untitled" frame | None: the same open, earlier |
+| The first frame asks for its rows' highlighting and waits for it at most 50 ms | `App::wait_for_startup_highlight` | Waited 0.1–0.4 ms in every launch (the highlighter finishes during AppKit start-up); no grey frame | Up to 50 ms for a slow grammar |
+| A presented first frame re-presents for 250 ms, not 1 s; input ends the wait at once; hidden windows keep 1 s | `stop_waiting_for_scanout` | End of the startup wait (services, CLI commands, restored windows), final run: 1,449–1,600 → 753–1,143 ms | Services start 250 ms after the first frame, not 1 s |
+| The prepared frame is also presented before ordering in, with `presentsWithTransaction`, so it is committed with the window | `StartupStep::Prepare`, `WindowHandle::presents_with_window` | First window pixels to first content (final run): 1,117–1,192 → 0 ms in every single-window case | Ordering in 0.5–12 ms later on the runner (`waitUntilScheduled`) |
+| The first window's configuration loads on a worker while the main thread reads the accent and creates NSApplication | `Workspace::configure_startup` | `nsapplication_ready` 148 → 125, `window_layer_ready` 327 → 270, first offscreen frame 518 → 445 ms (run `46170955520`) | One thread; theme compile waits for the accent |
+| A startup tick presents first, then rebuilds the frame for new content (scope snapshot, analysis) | `on_frame` | Removes the 12 ms rebuild before the first visible present | One extra offscreen render during startup |
+
+First content in the startup scenario, medians from process start (packages built in,
+so the final frame is highlighted):
+
+| Case | `main` | branch (final, run `46173928115`) | run `46167017055` | run `46170955520` | run `46172507095` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| light | 1,531 | 453 | 686 | 578 | 741 |
+| light, no window animation | 1,675 | 874 | 631 | 924 | 674 |
+| dark | 1,575 | 623 | 722 | 601 | 786 |
+| dark scheme, light system | 1,575 | 435 | 773 | 961 | 874 |
+| restore two windows | 1,658 | 852 | 1,258 | 1,276 | 1,101 |
+
+`main` is the final run's interleaved build on the same runner; the earlier runs'
+`main` medians were 1,350–2,275 ms. The final run has every change below. Run
+`46167017055` predates the worker configuration and the present-first tick; runs
+`46170955520` and `46172507095` waited for the GPU
+before the launch present (12 ms blocking, then 8 ms polling); the runner's virtual
+GPU never finished in time, so their windows showed theme colours 83–317 ms before
+content. Run `46172507095` also recorded a window listed on screen at 516 ms and
+captured only at 1,082 ms without any launch present, the same delay the first run
+showed in two dark launches, so the runner's compositor, not the transaction
+present, causes it; the final build presents unconditionally and records whether the
+GPU was done (`first_frame_gpu_done_at_launch` or `…_busy_…`).
+
+No flash in any run: the largest share of the window in a colour the final frame does
+not use was 0.0–0.2% (`main`: 4.9–5.4%, the grey frame). Retired instructions against
+`main` (`5cce251`), minimum of three runs each: features −0.02%, 1,000 carets −0.21%,
+smoke −0.13%.
+
+### `window_layer_ready` and `workspace_configured`
+
+New milestones split them. On the runner (branch, median): `shared_application_ready`
+34 ms after `launch_defaults_registered`, `application_did_finish_launching` 78–87 ms
+after `application_run` (AppKit's `finishLaunching`), `window_created` 59–70 ms after
+that (`NSWindow` `initWithContentRect:` with `defer:false`, a WindowServer round
+trip), and the rest of the window, view, layer, menu and display link under 10 ms.
+The accent query (`system_accent_read`, AppKit's first use) was 42 ms headless on
+this machine and 26 ms on the runner, previously counted as resource scanning. With
+the configuration on a worker the runner's main thread is the critical path (accent
+26 + NSApplication 46 ms against a 55 ms worker), so creating the window earlier
+would gain nothing there; the remaining startup is main-thread AppKit work.
+The GPU device (3 ms natively) was left in place.
+
+The startup scenario (`scripts/e2e/startup.swift`) now also reports when the native
+title first read its final text (`window1_titled`), the first frame that matches the
+final one at the stable threshold (`screen_first_exact`, the highlighted frame with
+packages), and the end of the startup wait; `startup_packages` builds both sides with
+the syntax packages.
+
+### Native verification still needed
+
+On the user's Mac, with the same isolated script: `startup_requests_accepted` before
+`nsapplication_ready`; `first_frame_highlight_ready`; `first_frame_presented_with_window`
+and `…_gpu_done_…`; the window's first pixels with content; `startup_without_scanout`
+with reason `presented` about 250 ms after the first visible tick (or
+`first_real_scanout`); and the `presentation_timing` record.

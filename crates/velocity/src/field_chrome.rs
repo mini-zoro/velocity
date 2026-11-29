@@ -25,7 +25,34 @@ pub(crate) fn refresh_system_accent() -> bool {
         let [r, g, b, a] = color.map(|c| (c.clamp(0., 1.) * 255.).round() as u64);
         1 << 32 | r << 24 | g << 16 | b << 8 | a
     });
-    SYSTEM_ACCENT.swap(packed, Ordering::Relaxed) != packed
+    let changed = SYSTEM_ACCENT.swap(packed, Ordering::Relaxed) != packed;
+    release_system_accent();
+    changed
+}
+
+/// Set while the first window's configuration is loaded on a worker before the main
+/// thread has read the accent: its theme compile is keyed by the accent and waits.
+static ACCENT_PENDING: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+static ACCENT_READ: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The next `wait_for_system_accent` blocks until the main thread reads the accent.
+pub(crate) fn defer_system_accent() {
+    *ACCENT_PENDING.lock().unwrap_or_else(|e| e.into_inner()) = true;
+}
+
+/// Ends a `defer_system_accent` wait, read or not.
+pub(crate) fn release_system_accent() {
+    let mut pending = ACCENT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if std::mem::take(&mut *pending) {
+        ACCENT_READ.notify_all();
+    }
+}
+
+/// Waits (at most five seconds, a hang watchdog) for a deferred accent read. Returns at
+/// once when nothing was deferred, so tests and reloads never wait.
+pub(crate) fn wait_for_system_accent() {
+    let pending = ACCENT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = ACCENT_READ.wait_timeout_while(pending, std::time::Duration::from_secs(5), |p| *p);
 }
 
 /// The system accent as `#rrggbb`, once the main thread has read it.

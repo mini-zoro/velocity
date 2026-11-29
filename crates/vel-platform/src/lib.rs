@@ -452,6 +452,11 @@ pub trait AppHandler: 'static {
     }
     /// Observe a native lifecycle phase for startup instrumentation.
     fn on_platform_phase(&mut self, _phase: &'static str) {}
+    /// A phase that happened at `at`, reported once the window's handler exists.
+    fn on_platform_phase_at(&mut self, phase: &'static str, at: Instant) {
+        let _ = at;
+        self.on_platform_phase(phase);
+    }
     /// Offer a key to the keymap before native interpretation, unless composing.
     /// Returning true consumes it.
     fn on_key(&mut self, _window: &WindowHandle, _event: KeyEvent) -> bool {
@@ -634,6 +639,12 @@ impl Platform {
     /// The Finder Sync extension embedded in the running application, if installed.
     pub fn finder_new_text_file_extension() -> Option<std::path::PathBuf> {
         macos::finder::extension_bundle()
+    }
+    /// Creates the shared NSApplication with the launch's activation policy ahead of
+    /// [`Platform::run_with_options`], which repeats both idempotently. Main thread only:
+    /// the caller overlaps this AppKit setup with work on other threads.
+    pub fn prepare_application(activate: bool) -> Result<(), String> {
+        macos::prepare_application(activate)
     }
 }
 impl Platform {

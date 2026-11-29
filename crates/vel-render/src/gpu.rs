@@ -1276,6 +1276,14 @@ impl Renderer {
             .transpose()
     }
     /// Waits for GPU completion outside any measured frame.
+    /// Whether all submitted GPU work, such as the prepared first frame, has finished.
+    /// Does not block.
+    pub fn gpu_idle(&self) -> bool {
+        self.gpu
+            .device
+            .poll(wgpu::PollType::Poll)
+            .is_ok_and(|status| status.is_queue_empty())
+    }
     pub fn wait_idle(&self) -> Result<(), String> {
         self.gpu.check_device()?;
         self.gpu
