@@ -9,6 +9,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-fixtures = []
+
 [dependencies]
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["fast"] }
 semver = { version = "=1.0.28", features = ["serde"] }

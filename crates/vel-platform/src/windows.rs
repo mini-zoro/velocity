@@ -11,7 +11,7 @@ use crate::memory_guard;
 use crate::requests::{ContextRequest, OpenHost, WindowTitle, open_target};
 use crate::{
     AppHandler, Appearance, Command, FrameContext, FrameReason, MenuEntry, MouseEvent, MouseKind,
-    Point, Presentation, Rect, ScrollEvent, Size, TextInput, WindowOptions,
+    Point, Presentation, PromptActivity, Rect, ScrollEvent, Size, TextInput, WindowOptions,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -37,7 +37,13 @@ use windows_sys::Win32::{
         },
     },
     UI::{
-        HiDpi::*, Input::KeyboardAndMouse::GetFocus, Shell::DragAcceptFiles, WindowsAndMessaging::*,
+        HiDpi::*,
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, GetFocus, IsWindowEnabled, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+            VK_XBUTTON1, VK_XBUTTON2,
+        },
+        Shell::DragAcceptFiles,
+        WindowsAndMessaging::*,
     },
 };
 use windows_sys::w;
@@ -45,6 +51,11 @@ use windows_sys::w;
 const CLASS: *const u16 = w!("VelocityEditorWindow");
 const IDLE_PERIOD: Duration = Duration::from_millis(100);
 const SIZING_TIMER: usize = 1;
+
+thread_local! {
+    static LAST_PROMPT_KEY: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PROMPT_FOREGROUND_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
 
 type Factory = Box<dyn FnMut() -> Result<(WindowOptions, Box<dyn AppHandler>), String>>;
 type TitleTheme = (Option<Appearance>, Option<[f32; 4]>);
@@ -217,6 +228,43 @@ impl WindowHandle {
         })
     }
 
+    /// Ask to run the idle presentation hook after this poll, without scheduling a wake.
+    pub fn request_idle_prompt(&self) {
+        self.0.idle_prompt.set(true);
+    }
+
+    pub fn prompt_activity(&self) -> PromptActivity {
+        let Some(hwnd) = self.hwnd().map(NonNull::as_ptr) else {
+            return PromptActivity::default();
+        };
+        // SAFETY: These are read-only desktop state queries; hwnd belongs to this host.
+        let (foreground, enabled, mouse) = unsafe {
+            (
+                GetForegroundWindow(),
+                IsWindowEnabled(hwnd) != 0,
+                [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+                    .into_iter()
+                    .any(|button| GetAsyncKeyState(i32::from(button)) < 0),
+            )
+        };
+        PromptActivity {
+            active: foreground == hwnd,
+            key: foreground == hwnd,
+            visible: self.is_visible(),
+            ime: self.0.ime.borrow().active
+                || self
+                    .0
+                    .runtime
+                    .upgrade()
+                    .and_then(|runtime| runtime.lookup(foreground))
+                    .is_some_and(|host| host.ime.borrow().active),
+            mouse: mouse || self.0.pressed.get() != 0,
+            modal: !enabled || self.0.menu_tracking.get() || self.0.sizing.get(),
+            foreground_since: PROMPT_FOREGROUND_SINCE.get(),
+            last_key: LAST_PROMPT_KEY.get(),
+        }
+    }
+
     /// Animates only in a visible, foreground editor that has keyboard focus.
     pub fn caret_is_active(&self) -> bool {
         self.0.is_drawable()
@@ -361,6 +409,7 @@ struct Host {
     refresh: Cell<u32>,
     frames: RefCell<model::Frames>,
     idle_at: Cell<Instant>,
+    idle_prompt: Cell<bool>,
     first_present: Cell<bool>,
     title: RefCell<WindowTitle>,
     normal_frame: Cell<Option<Rect>>,
@@ -405,6 +454,7 @@ impl Host {
             refresh: Cell::new(60),
             frames: RefCell::new(model::Frames::default()),
             idle_at: Cell::new(Instant::now()),
+            idle_prompt: Cell::new(false),
             first_present: Cell::new(true),
             title: RefCell::new(WindowTitle::new(title)),
             normal_frame: Cell::new(None),
@@ -554,6 +604,12 @@ impl Host {
             self.render(reason, now)?;
         }
         Ok(())
+    }
+
+    fn run_idle_prompt(self: &Rc<Self>) {
+        if self.idle_prompt.replace(false) && !self.closing.get() {
+            self.with_app(|app, w| app.on_idle_prompt(w));
+        }
     }
 
     fn is_drawable(&self) -> bool {
@@ -890,6 +946,9 @@ impl Runtime {
                     self.stop.set(true);
                     break;
                 }
+                if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                    LAST_PROMPT_KEY.set(Some(Instant::now()));
+                }
                 let host = self.lookup(msg.hwnd);
                 if let Some(host) = &host {
                     host.drain();
@@ -922,9 +981,12 @@ impl Runtime {
             let windows = self.windows.borrow().clone();
             for host in &windows {
                 host.tick(Instant::now())?;
-                if self.stop.get() {
+                if self.stop.get() || self.quit_requested.get() {
                     break;
                 }
+                // Only the outer event loop, not the native sizing timer,
+                // can present a dialog requested during tick().
+                host.run_idle_prompt();
             }
             if self.stop.get()
                 || self.quit_requested.get()
@@ -1254,11 +1316,15 @@ impl Host {
                 }
                 return None;
             }
-            WM_ACTIVATEAPP if wparam != 0 => memory_guard::became_foreground(),
+            WM_ACTIVATEAPP if wparam != 0 => {
+                PROMPT_FOREGROUND_SINCE.set(Some(Instant::now()));
+                memory_guard::became_foreground();
+            }
             WM_ACTIVATE | WM_SETFOCUS => {
                 if self.is_drawable()
                     && (message == WM_SETFOCUS || wparam as u16 != WA_INACTIVE as u16)
                 {
+                    PROMPT_FOREGROUND_SINCE.set(Some(Instant::now()));
                     memory_guard::became_foreground();
                 }
                 self.request(FrameReason::Resize);

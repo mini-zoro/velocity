@@ -95,7 +95,13 @@ impl WindowHandle {
 
     /// Returns a zero-based button index. Escape, closing the dialog, and
     /// errors return a non-choice rather than silently confirming an action.
-    pub fn alert(&self, message: &str, detail: &str, buttons: &[&str]) -> usize {
+    pub fn alert(
+        &self,
+        message: &str,
+        detail: &str,
+        buttons: &[&str],
+        cancel: Option<usize>,
+    ) -> usize {
         let buttons = if buttons.is_empty() {
             &["OK"][..]
         } else {
@@ -103,8 +109,13 @@ impl WindowHandle {
         };
         let buttons = &buttons[..buttons.len().min(32)];
         let hwnd = self.parent();
-        task_dialog(hwnd, message, detail, buttons)
-            .unwrap_or_else(|| classic_dialog(hwnd, message, detail, buttons))
+        let answer = task_dialog(hwnd, message, detail, buttons)
+            .unwrap_or_else(|| classic_dialog(hwnd, message, detail, buttons));
+        if answer == usize::MAX {
+            cancel.unwrap_or(answer)
+        } else {
+            answer
+        }
     }
 
     /// Copies a snapshot of CF_UNICODETEXT, normalizing CRLF to editor line feeds.

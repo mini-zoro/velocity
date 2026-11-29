@@ -389,6 +389,19 @@ pub struct FrameContext<'a> {
     /// Scheduling source.
     pub reason: FrameReason,
 }
+
+/// Native input and window state for a presentation requested by an idle poll.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PromptActivity {
+    pub active: bool,
+    pub key: bool,
+    pub visible: bool,
+    pub ime: bool,
+    pub mouse: bool,
+    pub modal: bool,
+    pub foreground_since: Option<Instant>,
+    pub last_key: Option<Instant>,
+}
 /// Presented-handler observation, including skipped drawables with a zero time.
 #[derive(Clone, Copy, Debug)]
 pub struct Presentation {
@@ -493,6 +506,9 @@ pub trait AppHandler: 'static {
     /// all windows are closed. Windows also uses it for minimized windows.
     /// A new window may be created through the supplied handle.
     fn on_idle(&mut self, _window: &WindowHandle) {}
+    /// Requested during an existing timer poll. Runs after the frame/native
+    /// input callbacks have returned; it may present a nested native dialog.
+    fn on_idle_prompt(&mut self, _window: &WindowHandle) {}
     /// Validate a native menu action in the current view.
     fn command_enabled(&self, _name: &str, _args: &str) -> bool {
         true

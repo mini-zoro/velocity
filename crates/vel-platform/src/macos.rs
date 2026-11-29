@@ -51,9 +51,10 @@ pub(super) fn activate_pid(pid: i32) {
     }
 }
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSData, NSFileManager, NSNotification,
-    NSObject, NSObjectNSDelayedPerforming, NSObjectProtocol, NSPoint, NSPointInRect, NSRange,
-    NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer, NSURL,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSData, NSDefaultRunLoopMode,
+    NSFileManager, NSNotification, NSObject, NSObjectNSDelayedPerforming, NSObjectProtocol,
+    NSPoint, NSPointInRect, NSRange, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString,
+    NSTimer, NSURL,
 };
 use objc2_metal::MTLDrawable;
 use objc2_quartz_core::{
@@ -102,6 +103,8 @@ impl fmt::Debug for WindowHandle {
     }
 }
 thread_local! {
+    static LAST_PROMPT_KEY: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PROMPT_FOREGROUND_SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
     static SIMPLE_PRESENTATION: RefCell<Option<NSApplicationPresentationOptions>> = const { RefCell::new(None) };
     static WINDOWS: RefCell<lifetime::Windows<Retained<Delegate>, Rc<Host>>> =
         const { RefCell::new(lifetime::Windows::new()) };
@@ -417,6 +420,33 @@ impl WindowHandle {
     /// Whether this native window currently receives keyboard input.
     pub fn is_focused(&self) -> bool {
         self.0.window().is_some_and(|w| w.isKeyWindow())
+    }
+    /// Ask to run the idle presentation hook after this poll, without scheduling a wake.
+    pub fn request_idle_prompt(&self) {
+        self.0.idle_prompt.set(true);
+    }
+
+    pub fn prompt_activity(&self) -> PromptActivity {
+        let app = NSApplication::sharedApplication(self.0.mtm);
+        let Some(window) = self.0.window() else {
+            return PromptActivity::default();
+        };
+        PromptActivity {
+            active: app.isActive(),
+            key: window.isKeyWindow(),
+            visible: window.isVisible() && !window.isMiniaturized(),
+            ime: WINDOWS.with_borrow(|windows| {
+                windows
+                    .owners()
+                    .any(|delegate| delegate.ivars().host.input.borrow().marked.is_some())
+            }),
+            mouse: NSEvent::pressedMouseButtons() != 0,
+            modal: app.modalWindow().is_some()
+                || window.attachedSheet().is_some()
+                || self.0.context_tracking.get(),
+            foreground_since: PROMPT_FOREGROUND_SINCE.get(),
+            last_key: LAST_PROMPT_KEY.get(),
+        }
     }
     /// True only while the first frame is prepared, before the window is ordered in.
     /// A drawable presented then is committed with the transaction that orders the
@@ -754,14 +784,28 @@ impl WindowHandle {
             .map(|p| p.to_string().into())
     }
     /// Displays a native alert and returns the zero-based chosen button.
-    pub fn alert(&self, message: &str, detail: &str, buttons: &[&str]) -> usize {
+    pub fn alert(
+        &self,
+        message: &str,
+        detail: &str,
+        buttons: &[&str],
+        cancel: Option<usize>,
+    ) -> usize {
         let alert = NSAlert::new(self.0.mtm);
         alert.setMessageText(&NSString::from_str(message));
         alert.setInformativeText(&NSString::from_str(detail));
-        for button in buttons {
-            alert.addButtonWithTitle(&NSString::from_str(button));
+        for (index, button) in buttons.iter().enumerate() {
+            let button = alert.addButtonWithTitle(&NSString::from_str(button));
+            if Some(index) == cancel && index != 0 {
+                button.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+                button.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+            }
         }
-        (alert.runModal() - 1000).max(0) as usize
+        let response = alert.runModal() - 1000;
+        match cancel {
+            Some(cancel) if !(0..buttons.len() as isize).contains(&response) => cancel,
+            _ => response.max(0) as usize,
+        }
     }
     /// Current backing scale, updated before resize callbacks.
     pub fn scale_factor(&self) -> f64 {
@@ -975,6 +1019,7 @@ struct Host {
     context: RefCell<ContextRequest<Retained<NSEvent>>>,
     context_scheduled: Cell<bool>,
     context_tracking: Cell<bool>,
+    idle_prompt: Cell<bool>,
     cursor: Cell<Option<CursorShape>>,
     input: RefCell<TextInputState>,
     ax_elements: RefCell<std::collections::HashMap<accessibility::Id, Retained<a11y::AxElement>>>,
@@ -1471,6 +1516,24 @@ impl Host {
             self.render(FrameReason::Input, false);
         }
     }
+    fn run_idle_prompt(self: &Rc<Self>) {
+        if !self.idle_prompt.replace(false) || self.stopped.get() || lifecycle::hosts_busy() {
+            return;
+        }
+        // The frame timer is in common modes. Don't open an alert inside AppKit
+        // menu tracking, a modal session, or a window tracking loop.
+        let mode = NSRunLoop::currentRunLoop().currentMode();
+        // SAFETY: NSDefaultRunLoopMode is an immutable Foundation constant.
+        if mode.as_deref() != Some(unsafe { NSDefaultRunLoopMode }) {
+            return;
+        }
+        self.dispatching.set(true);
+        if let Some(app) = self.app.borrow_mut().as_mut() {
+            app.on_idle_prompt(&self.handle());
+        }
+        self.dispatching.set(false);
+        self.drain();
+    }
     fn schedule_context_menu(&self) {
         if self.stopped.get()
             || self.context_tracking.get()
@@ -1700,6 +1763,7 @@ define_class!(
                 h.timer.take();
                 h.render(FrameReason::Timer, true);
                 lifecycle::poll_memory(h.mtm);
+                h.run_idle_prompt();
             }
         }
         #[unsafe(method(settleDrawablePool:))]
@@ -1716,6 +1780,7 @@ define_class!(
         }
         #[unsafe(method(keyDown:))] fn key_down(&self, event: &NSEvent) {
             if let Some(h) = self.ivars().host.upgrade() {
+                LAST_PROMPT_KEY.set(Some(Instant::now()));
                 let key = key_event(event, KeyState::Down);
                 let marked = h.input.borrow().marked.is_some();
                 if marked && key.modifiers.command() { return; }
@@ -1737,6 +1802,7 @@ define_class!(
         fn key_equivalent(&self,event:&NSEvent)->bool {
             if event.modifierFlags().intersects(NSEventModifierFlags::Command|NSEventModifierFlags::Control) {
             self.ivars().host.upgrade().is_some_and(|h| {
+                    LAST_PROMPT_KEY.set(Some(Instant::now()));
                 if h.input.borrow().marked.is_some() {
                     return event.modifierFlags().contains(NSEventModifierFlags::Command);
                 }
@@ -1747,7 +1813,7 @@ define_class!(
             } else { false }
         }
         #[unsafe(method(keyUp:))] fn key_up(&self, e: &NSEvent) { if let Some(h) = self.ivars().host.upgrade() { h.dispatch(Event::Key(key_event(e, KeyState::Up))); } }
-        #[unsafe(method(flagsChanged:))] fn flags_changed(&self, e: &NSEvent) { if let Some(h) = self.ivars().host.upgrade() { h.dispatch(Event::Key(key_event(e, KeyState::FlagsChanged))); } }
+        #[unsafe(method(flagsChanged:))] fn flags_changed(&self, e: &NSEvent) { if let Some(h) = self.ivars().host.upgrade() { LAST_PROMPT_KEY.set(Some(Instant::now())); h.dispatch(Event::Key(key_event(e, KeyState::FlagsChanged))); } }
         #[unsafe(method(mouseDown:))] fn mouse_down(&self, e: &NSEvent) { self.mouse(e, MouseKind::Down); }
         #[unsafe(method(mouseMoved:))] fn mouse_moved(&self, e: &NSEvent) { self.mouse(e, MouseKind::Move); }
         #[unsafe(method(mouseDragged:))] fn mouse_dragged(&self, e: &NSEvent) { self.mouse(e, MouseKind::Drag); }
@@ -2109,6 +2175,7 @@ define_class!(
     unsafe impl NSApplicationDelegate for ApplicationDelegate {
         #[unsafe(method(applicationDidBecomeActive:))]
         fn became_active(&self, _n: &NSNotification) {
+            PROMPT_FOREGROUND_SINCE.set(Some(Instant::now()));
             memory_guard::became_foreground();
             promote_to_regular(&NSApplication::sharedApplication(self.mtm()));
         }
@@ -2242,6 +2309,9 @@ define_class!(
             // shortcut AppKit relocated to the current keyboard layout.
             if !command.installed_equivalent.is_empty()
                 && NSApplication::sharedApplication(self.mtm()).currentEvent().is_some_and(|event| {
+                    if event.r#type() == NSEventType::KeyDown {
+                        LAST_PROMPT_KEY.set(Some(Instant::now()));
+                    }
                     event.r#type() == NSEventType::KeyDown
                         && event.modifierFlags().contains(NSEventModifierFlags::Command)
                         && (host.input.borrow().marked.is_some() || !relocated_equivalent(
@@ -2370,6 +2440,7 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn became_key(&self, _n: &NSNotification) {
             let h = &self.ivars().host;
+            PROMPT_FOREGROUND_SINCE.set(Some(Instant::now()));
             if NSApplication::sharedApplication(h.mtm).isActive() {
                 memory_guard::became_foreground();
             }
@@ -3349,6 +3420,7 @@ fn new_host(mtm: MainThreadMarker, options: &WindowOptions, app: Box<dyn AppHand
         context: RefCell::new(ContextRequest::default()),
         context_scheduled: Cell::new(false),
         context_tracking: Cell::new(false),
+        idle_prompt: Cell::new(false),
         cursor: Cell::new(None),
         input: RefCell::new(TextInputState::default()),
         ax_elements: RefCell::new(Default::default()),

@@ -66,6 +66,7 @@ vel-config = { path = "../vel-config" }
 vel-snippet = { path = "../vel-snippet" }
 
 [dev-dependencies]
+vel-update = { path = "../vel-update", features = ["test-fixtures"] }
 regex = "=1.13.1"
 regex-automata = "=0.4.18"
 zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }

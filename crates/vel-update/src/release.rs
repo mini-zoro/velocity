@@ -20,6 +20,8 @@ struct Release {
     draft: bool,
     prerelease: bool,
     assets: Vec<Asset>,
+    #[serde(default)]
+    body: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -31,10 +33,59 @@ struct Asset {
 #[derive(Clone, Debug)]
 pub struct Offer {
     pub version: Version,
+    pub summary: Summary,
     pub(crate) platform: Platform,
     pub(crate) asset_url: String,
     pub(crate) digest: [u8; 32],
     pub(crate) proof: (Vec<u8>, Vec<u8>),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Summary {
+    pub bullets: Vec<String>,
+    pub remaining: usize,
+}
+
+fn summarize(body: &str) -> Summary {
+    let mut summary = Summary::default();
+    let lines = body
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| !matches!(*line, "## What's Changed" | "## What’s Changed"))
+        .skip(1)
+        .take_while(|line| !line.starts_with("# ") && !line.starts_with("## "));
+    for line in lines {
+        let Some(bullet) = line.strip_prefix("* ").or_else(|| line.strip_prefix("- ")) else {
+            continue;
+        };
+        let title = bullet
+            .rsplit_once(" by @")
+            .filter(|(_, suffix)| {
+                suffix.split_once(" in ").is_some_and(|(login, url)| {
+                    !login.is_empty()
+                        && !login.contains(char::is_whitespace)
+                        && url.starts_with("https://")
+                        && !url.contains(char::is_whitespace)
+                })
+            })
+            .map_or(bullet, |(title, _)| title)
+            .trim();
+        if title.is_empty() {
+            continue;
+        }
+        if summary.bullets.len() == 5 {
+            summary.remaining += 1;
+            continue;
+        }
+        // Leave room for the translated heading, bullets and overflow count.
+        let mut chars = title.chars().filter(|ch| !ch.is_control());
+        let mut title: String = chars.by_ref().take(89).collect();
+        if let Some(last) = chars.next() {
+            title.push(if chars.next().is_some() { '…' } else { last });
+        }
+        summary.bullets.push(title);
+    }
+    summary
 }
 
 impl Offer {
@@ -43,6 +94,19 @@ impl Offer {
             "{RELEASES}/tag/v{}",
             self.version.to_string().replace('+', "%2B")
         )
+    }
+
+    /// An offline offer for downstream presentation tests, not a verified download.
+    #[cfg(feature = "test-fixtures")]
+    pub fn test_offer(version: &str, body: &str) -> Self {
+        Self {
+            version: Version::parse(version).unwrap(),
+            summary: summarize(body),
+            platform: Platform::current(),
+            asset_url: String::new(),
+            digest: [0; 32],
+            proof: (Vec::new(), Vec::new()),
+        }
     }
 }
 
@@ -58,6 +122,8 @@ pub enum Outcome {
 pub struct State {
     last_check: Option<u64>,
     skipped: Option<Version>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompted: Option<(Version, u64)>,
     // The ETag and its response are one unit: a 304 must not erase a pending release.
     cached: Option<(String, Option<Release>)>,
 }
@@ -103,6 +169,19 @@ impl State {
         state.skipped = Some(version);
         state.save(data)
     }
+
+    pub fn prompted_at(&self, version: &Version) -> Option<SystemTime> {
+        let (last_version, at) = self.prompted.as_ref()?;
+        (last_version == version)
+            .then(|| UNIX_EPOCH.checked_add(Duration::from_secs(*at)))
+            .flatten()
+    }
+
+    pub fn record_prompt(data: &Path, version: &Version, now: SystemTime) -> Result<()> {
+        let mut state = Self::load(data);
+        state.prompted = Some((version.clone(), timestamp(now)));
+        state.save(data)
+    }
 }
 
 #[derive(Debug)]
@@ -136,13 +215,13 @@ impl Client {
         state.last_check = Some(timestamp(now));
         // Record attempts, not just successes: offline launches must not retry on every tick.
         state.save(data)?;
-        let result = self.check_release(state);
+        let result = self.check_release(state, manual);
         // Save the new validator even for an unavailable/unsigned candidate.
         state.save(data)?;
         result
     }
 
-    fn check_release(&self, state: &mut State) -> Result<Outcome> {
+    fn check_release(&self, state: &mut State, manual: bool) -> Result<Outcome> {
         let mut body = Vec::new();
         #[cfg(test)]
         let endpoint = self
@@ -177,10 +256,11 @@ impl Client {
         let Some(version) = candidate(&release, &self.current)? else {
             return Ok(Outcome::Current);
         };
-        if state
-            .skipped
-            .as_ref()
-            .is_some_and(|v| v.cmp_precedence(&version).is_eq())
+        if !manual
+            && state
+                .skipped
+                .as_ref()
+                .is_some_and(|v| v.cmp_precedence(&version).is_eq())
         {
             return Ok(Outcome::Skipped(version));
         }
@@ -209,6 +289,7 @@ impl Client {
         let digest = verify::signed_digest(&sums, &signature, &keys, &asset)?;
         Ok(Outcome::Available(Offer {
             version,
+            summary: summarize(release.body.as_deref().unwrap_or_default()),
             platform: self.platform,
             asset_url,
             digest,

@@ -1,4 +1,4 @@
-use crate::Size;
+use crate::{PromptActivity, Size};
 use std::{ffi::c_void, time::Instant};
 /// Non-macOS placeholder. Native construction requires macOS 14+.
 #[derive(Clone, Debug)]
@@ -155,7 +155,19 @@ impl WindowHandle {
         None
     }
     /// No native alert on this platform.
-    pub fn alert(&self, _message: &str, _detail: &str, _buttons: &[&str]) -> usize {
+    pub fn request_idle_prompt(&self) {}
+
+    pub fn prompt_activity(&self) -> PromptActivity {
+        PromptActivity::default()
+    }
+
+    pub fn alert(
+        &self,
+        _message: &str,
+        _detail: &str,
+        _buttons: &[&str],
+        _cancel: Option<usize>,
+    ) -> usize {
         0
     }
 

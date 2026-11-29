@@ -203,6 +203,7 @@ pub(crate) struct Dialog {
     pub title: UiText,
     pub detail: UiText,
     pub buttons: Vec<UiText>,
+    cancel: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -246,7 +247,13 @@ impl Dialog {
             title,
             detail: detail.into(),
             buttons: buttons.into_iter().collect(),
+            cancel: None,
         }
+    }
+
+    pub fn with_cancel(mut self, button: usize) -> Self {
+        self.cancel = Some(button);
+        self
     }
 
     pub fn localize(&mut self, tr: &Translator) {
@@ -260,7 +267,7 @@ impl Dialog {
     pub fn show(mut self, tr: &Translator, window: &vel_platform::WindowHandle) -> usize {
         self.localize(tr);
         let buttons: Vec<&str> = self.buttons.iter().map(UiText::as_ref).collect();
-        window.alert(&self.title, &self.detail, &buttons)
+        window.alert(&self.title, &self.detail, &buttons, self.cancel)
     }
 }
 
