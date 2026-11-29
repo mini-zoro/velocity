@@ -293,6 +293,7 @@ pub struct App {
     session_id: u64,
     session_due: Option<Instant>,
     update_revision: u64,
+    update_prompt_quiet_since: Option<Instant>,
     restored_windows: Vec<(vel_session::Window, u64)>,
     waiters: Vec<crate::instance::Waiter>,
     cli_commands: std::collections::VecDeque<PendingCliCommand>,
@@ -448,6 +449,7 @@ impl App {
             workspace.startup_services_pending() || sessions.borrow().startup_writer_pending();
         Self {
             update_revision: 0,
+            update_prompt_quiet_since: None,
             macro_origin: None,
             opened_settings: Vec::new(),
             opened_preferences: Vec::new(),
@@ -5264,7 +5266,9 @@ impl App {
         {
             scene.layers.push(lifted_tab);
         }
-        self.panels.update_notice = self.update_label();
+        if self.options.mode == Mode::Interactive {
+            self.panels.update_notice = self.update_label();
+        }
         self.panels.paint(&self.workspace, &mut scene);
         self.paint_accessibility_focus(&mut scene);
         self.capture_format_hits(&scene);
@@ -6167,6 +6171,9 @@ impl AppHandler for App {
             }
         }
         self.poll_updates(w);
+    }
+    fn on_idle_prompt(&mut self, w: &WindowHandle) {
+        self.show_pending_update_prompt(w);
     }
     fn memory_guard_document_bytes(&self) -> Option<u64> {
         (self.options.mode == Mode::Interactive).then(|| self.loaded_document_bytes())

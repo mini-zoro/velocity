@@ -115,12 +115,7 @@ final class MemorySession {
         try? FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
         files = memoryProject(root: repository, into: project)
-        if let settings {
-            let user = data.appendingPathComponent("Packages/User")
-            try? FileManager.default.createDirectory(at: user, withIntermediateDirectories: true)
-            try? settings.write(to: user.appendingPathComponent("Preferences.sublime-settings"),
-                                atomically: true, encoding: .utf8)
-        }
+        writeScenarioPreferences(data, settings ?? #"{"update_check": false}"#)
     }
 
     var executable: String {
@@ -477,7 +472,7 @@ func scenarioMemory(_ options: ArraySlice<String>) -> Never {
         for build in builds {
             _ = shell("pkill -x velocity 2>/dev/null; true")
             let chinese = MemorySession(build: build, name: "memory-\(build.label)-zh", root: work, repository: root,
-                                        report: report, settings: #"{"ui_language": "zh-Hans"}"#)
+                                        report: report, settings: #"{"ui_language": "zh-Hans", "update_check": false}"#)
             if let sample = chinese.run(diagnostics: false) {
                 report.note("\(build.label) zh-Hans UI", detail: "1w \(mib(sample.single)) MiB, 2w \(mib(sample.two)), 3w \(mib(sample.three))")
                 for line in sample.categories { report.note("\(build.label) zh-Hans categories", detail: line) }

@@ -39,7 +39,8 @@ build() {
     swiftc --version 2>&1 | head -1
     swiftc -O -wmo -o "$E2E_BIN/e2e" \
         "$VELOCITY_E2E/main.swift" "$VELOCITY_E2E/ax-support.swift" "$VELOCITY_E2E/scenarios.swift" \
-        "$VELOCITY_E2E/tabdrag.swift" "$VELOCITY_E2E/startup.swift" "$VELOCITY_E2E/memory.swift"
+        "$VELOCITY_E2E/tabdrag.swift" "$VELOCITY_E2E/startup.swift" "$VELOCITY_E2E/memory.swift" \
+        "$VELOCITY_E2E/update.swift"
     echo "driver: $E2E_BIN/e2e"
 }
 
@@ -144,6 +145,7 @@ scenario() {
     [ "$name" = tabdrag ] && limit=1200
     [ "$name" = startup ] && limit=1800
     [ "$name" = memory ] && limit=1800
+    [ "$name" = update ] && limit=150
     E2E_SUMMARY="$E2E_RESULTS/$name.summary" \
         run_with_timeout "$limit" "$E2E_BIN/e2e" scenario "$name" "$work/data" 2>&1 | tee "$log" || status=$?
     if [ "$status" -ge 128 ]; then
@@ -164,11 +166,12 @@ scenarios() {
         echo "no probe log at $probe_log; running the probe first" >&2
         probe
     fi
-    local keyboard=0 pointer=0
+    local keyboard=0 pointer=0 hid_keyboard=0
     # Selecting Pinyin is the gate, not the TextEdit baseline: the ime scenario is
     # where Velocity's own composition is judged.
     if grep -q '^PASS \[probe\] Pinyin HID: typing in a window opened after the switch commits' "$probe_log"; then keyboard=1; fi
     if grep -q '^PASS \[probe\] HID click places the caret' "$probe_log"; then pointer=1; fi
+    if grep -q '^PASS \[probe\] HID keyboard into TextEdit' "$probe_log"; then hid_keyboard=1; fi
     echo "probe: keyboard=$keyboard pointer=$pointer"
     if [ "$keyboard" = 1 ] && [ "$pointer" = 1 ]; then
         # Scenarios that need the input method and the mouse.
@@ -180,11 +183,16 @@ scenarios() {
         scenario activate
         scenario background
     fi
+    if [ "$hid_keyboard" = 1 ]; then
+        scenario update
+    else
+        echo 'SUMMARY [update] SKIP HID keyboard unavailable (probe)' | tee "$E2E_RESULTS/update.log"
+    fi
     scenario footprint
     # Screen recording only; no keyboard or mouse.
     scenario startup
     {
-        printf '\n### Scenario selection\n\nkeyboard(IME)=%s pointer(mouse)=%s (from the probe)\n' "$keyboard" "$pointer"
+        printf '\n### Scenario selection\n\nkeyboard(IME)=%s pointer(mouse)=%s keyboard(HID)=%s (from the probe)\n' "$keyboard" "$pointer" "$hid_keyboard"
     } >>"$SUMMARY"
 }
 
@@ -212,6 +220,7 @@ summary() {
             verdict=$(printf '%s' "$line" | awk '{print $3}')
             case "$verdict" in
                 PASS) printf '| %s | PASS | %s |\n' "$name" "$(printf '%s' "$line" | sed -n 's/^SUMMARY \[[^]]*\] PASS //p')" ;;
+                SKIP) printf '| %s | SKIP | %s |\n' "$name" "$(printf '%s' "$line" | sed -n 's/^SUMMARY \[[^]]*\] SKIP //p')" ;;
                 FAIL)
                     printf '| %s | FAIL | %s |\n' "$name" "$(printf '%s' "$line" | sed -n 's/^SUMMARY \[[^]]*\] FAIL //p')"
                     failed=1

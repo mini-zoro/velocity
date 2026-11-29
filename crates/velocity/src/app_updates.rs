@@ -1,5 +1,8 @@
 use super::*;
-use crate::updates::{self, Notice};
+use crate::{
+    panels::UpdateLabel,
+    updates::{self, Notice, Prompt, PromptContext},
+};
 use vel_update::Reason;
 
 impl App {
@@ -8,16 +11,107 @@ impl App {
         let Some(updates) = sessions.updates.as_mut() else {
             return false;
         };
-        updates.poll(
-            self.workspace.global_bool("update_check", true),
-            Instant::now(),
-        );
-        if updates.take_immediate() {
-            window.request_app_quit();
-        }
+        let automatic = self.workspace.global_bool("update_check", true);
+        updates.poll(automatic, Instant::now());
+        let restart = updates.take_immediate();
         let changed = self.update_revision != updates.revision;
         self.update_revision = updates.revision;
+        let pending = updates.pending_prompt(automatic).is_some();
+        drop(sessions);
+        if restart {
+            window.request_app_quit();
+        } else if pending && self.startup_done && !self.settings_window {
+            window.request_idle_prompt();
+        } else {
+            self.update_prompt_quiet_since = None;
+        }
         changed
+    }
+
+    pub(super) fn show_pending_update_prompt(&mut self, window: &WindowHandle) {
+        if !self.startup_done
+            || self.options.mode != Mode::Interactive
+            || self.settings_window
+            || window.is_closed()
+        {
+            return;
+        }
+        let automatic_enabled = self.workspace.global_bool("update_check", true);
+        let (source, explicit_window, dragging_tab) = {
+            let sessions = self.sessions.borrow();
+            let Some(updates) = sessions.updates.as_ref() else {
+                return;
+            };
+            let Some(source) = updates.pending_prompt(automatic_enabled) else {
+                self.update_prompt_quiet_since = None;
+                return;
+            };
+            let explicit_window = source
+                .explicit()
+                .then(|| updates.explicit_window())
+                .flatten()
+                .filter(|id| {
+                    sessions
+                        .handles
+                        .get(id)
+                        .is_some_and(|handle| !handle.is_closed())
+                });
+            (source, explicit_window, sessions.tab_drag.is_some())
+        };
+        let native = window.prompt_activity();
+        let now = Instant::now();
+        let editor = self.workspace.editor();
+        let overlay = self.panels.overlay.is_some()
+            || editor.completion.visible()
+            || editor
+                .html
+                .borrow()
+                .popup
+                .as_ref()
+                .is_some_and(|popup| popup.visible);
+        let mut context = PromptContext {
+            automatic_enabled,
+            active: native.active,
+            key: native.key,
+            visible: native.visible,
+            settings: self.settings_window,
+            // If the initiating workbench closed, fall back to the key workbench.
+            explicit_target: explicit_window
+                .map_or(native.active && native.key, |id| id == self.session_id),
+            ime: native.ime,
+            mouse: native.mouse,
+            dragging_tab,
+            overlay,
+            modal: native.modal,
+            since_input: native
+                .last_input
+                .map(|at| now.saturating_duration_since(at)),
+            ..PromptContext::default()
+        };
+        if !source.explicit() && context.unobstructed() {
+            let since = *self.update_prompt_quiet_since.get_or_insert(now);
+            context.quiet_for = now.saturating_duration_since(
+                native
+                    .foreground_since
+                    .map_or(since, |focus| focus.max(since)),
+            );
+        } else {
+            self.update_prompt_quiet_since = None;
+        }
+        let result = present_update_prompt(
+            &self.sessions,
+            &self.workspace.translations,
+            context,
+            self.session_id,
+            |dialog| dialog.show(&self.workspace.translations, window),
+        );
+        if let Some(url) = result {
+            self.update_prompt_quiet_since = None;
+            if let Some(url) = url {
+                self.run_named(Some(window), "open_url", &json!({"url": url}));
+            }
+            window.request_frame();
+        }
     }
 
     pub(super) fn updating_on_quit(&self) -> bool {
@@ -42,17 +136,13 @@ impl App {
             .is_some_and(updates::Updates::awaiting_startup)
     }
 
-    pub(super) fn update_label(&self) -> Option<(String, bool)> {
+    pub(super) fn update_label(&self) -> Option<UpdateLabel> {
         let sessions = self.sessions.borrow();
         let updates = sessions.updates.as_ref()?;
         let notice = updates.notice.as_ref()?;
-        let mut label = match notice {
+        let label = match notice {
             Notice::Checking => UiText::tr("Checking for Velocity updates…"),
             Notice::Current => UiText::tr("Velocity is up to date."),
-            Notice::Skipped(version) => UiText::tr_fmt(
-                "Velocity {version} was skipped.",
-                [("version", version.clone())],
-            ),
             Notice::Available(offer, Ok(_)) => UiText::tr_fmt(
                 "Velocity {version} is available — Update Actions…",
                 [("version", offer.version.to_string())],
@@ -75,44 +165,44 @@ impl App {
                 "Velocity {version} is ready to install on quit.",
                 [("version", offer.version.to_string())],
             ),
-            Notice::Recovered => {
-                UiText::tr("The update did not finish. Velocity reopened the previous version.")
-            }
-            Notice::Error(reason, _) => UiText::tr(match reason {
-                Reason::Network => "Could not reach GitHub to check or download the update.",
-                Reason::Release => "GitHub returned invalid Velocity release information.",
-                Reason::MissingSignature => "Update blocked: the release signature is missing.",
-                Reason::SigningKey => "Update blocked: this build has no update verification key.",
-                Reason::Signature => "Update blocked: the release signature could not be verified.",
-                Reason::Checksum => "Update blocked: the download checksum could not be verified.",
-                Reason::NotWritable => "Update blocked: the install folder is not writable.",
-                Reason::ManualInstall => {
-                    "Install this Velocity update manually from the release page."
-                }
-                Reason::Staging => "The update could not be staged or verified.",
-                Reason::State => "Velocity could not save or read its update state.",
-            }),
+            Notice::Recovered => recovery_text(),
+            Notice::Error(reason, _) => update_reason(*reason),
         };
-        label.refresh(&self.workspace.translations);
-        Some((
-            label.to_string(),
-            !updates.worker_busy() && notice.actions("later"),
-        ))
+        let tr = &self.workspace.translations;
+        let pill = match notice {
+            Notice::Checking => Some(UiText::tr("Checking…")),
+            Notice::Available(offer, _) => Some(available_pill(&offer.version.to_string())),
+            Notice::Downloading(offer) => Some(UiText::tr_fmt(
+                "Downloading {version}…",
+                [("version", offer.version.to_string())],
+            )),
+            Notice::Ready(offer) => Some(UiText::tr_fmt(
+                "Restart to update {version}",
+                [("version", offer.version.to_string())],
+            )),
+            _ => None,
+        };
+        Some(UpdateLabel {
+            banner: localized(tr, label),
+            pill: pill.map(|text| localized(tr, text)),
+            actionable: !updates.user_actions_busy() && notice.actions("later"),
+        })
     }
 
     pub(super) fn open_update_actions(&self, window: &WindowHandle) -> bool {
-        let sessions = self.sessions.borrow();
-        let Some(updates) = sessions
-            .updates
-            .as_ref()
-            .filter(|updates| !updates.worker_busy())
-        else {
-            return false;
+        let entries = {
+            let sessions = self.sessions.borrow();
+            let Some(notice) = sessions
+                .updates
+                .as_ref()
+                .filter(|updates| !updates.user_actions_busy())
+                .and_then(|updates| updates.notice.as_ref())
+            else {
+                return false;
+            };
+            updates::menu(&self.workspace.translations, Some(notice))
         };
-        let Some(notice) = &updates.notice else {
-            return false;
-        };
-        window.show_context_menu(&updates::menu(&self.workspace.translations, Some(notice)))
+        window.show_context_menu(&entries)
     }
 
     pub(super) fn update_command_enabled(&self, name: &str, args: &Value) -> Option<bool> {
@@ -123,7 +213,7 @@ impl App {
         let updates = sessions
             .updates
             .as_ref()
-            .filter(|updates| !updates.worker_busy());
+            .filter(|updates| !updates.user_actions_busy());
         Some(updates.is_some_and(|updates| {
             name == updates::CHECK
                 || updates.notice.as_ref().is_some_and(|notice| {
@@ -157,10 +247,10 @@ impl App {
         let mut notes = None;
         if let Some(updates) = self.sessions.borrow_mut().updates.as_mut() {
             if name == updates::CHECK {
-                updates.check(true);
+                updates.check_from(self.session_id);
             } else {
                 match args["action"].as_str().unwrap_or_default() {
-                    "restart" => updates.stage(true),
+                    "restart" => updates.restart_from(self.session_id),
                     "on_quit" => updates.stage(false),
                     "notes" => {
                         notes =
@@ -182,3 +272,136 @@ impl App {
         true
     }
 }
+
+type SharedSessions = std::rc::Rc<std::cell::RefCell<crate::session::Sessions>>;
+
+/// The presenter can enter another event loop. The claim, not a live borrow,
+/// protects the result while the alert is open.
+fn present_update_prompt(
+    sessions: &SharedSessions,
+    tr: &vel_i18n::Translator,
+    context: PromptContext,
+    window: u64,
+    present: impl FnOnce(Dialog) -> usize,
+) -> Option<Option<String>> {
+    let prompt = sessions
+        .borrow_mut()
+        .updates
+        .as_mut()?
+        .claim_prompt(context)?;
+    let choice = present(update_dialog(&prompt, tr));
+    Some(
+        sessions
+            .borrow_mut()
+            .updates
+            .as_mut()?
+            .finish_prompt(prompt, choice, window),
+    )
+}
+
+pub(super) fn available_pill(version: &str) -> UiText {
+    UiText::tr_fmt("↑ {version}", [("version", version.into())])
+}
+
+fn localized(tr: &vel_i18n::Translator, mut text: UiText) -> String {
+    text.refresh(tr);
+    text.to_string()
+}
+
+fn recovery_text() -> UiText {
+    UiText::tr("The update did not finish. Velocity reopened the previous version.")
+}
+
+fn update_reason(reason: Reason) -> UiText {
+    UiText::tr(match reason {
+        Reason::Network => "Could not reach GitHub to check or download the update.",
+        Reason::Release => "GitHub returned invalid Velocity release information.",
+        Reason::MissingSignature => "Update blocked: the release signature is missing.",
+        Reason::SigningKey => "Update blocked: this build has no update verification key.",
+        Reason::Signature => "Update blocked: the release signature could not be verified.",
+        Reason::Checksum => "Update blocked: the download checksum could not be verified.",
+        Reason::NotWritable => "Update blocked: the install folder is not writable.",
+        Reason::ManualInstall => "Install this Velocity update manually from the release page.",
+        Reason::Staging => "The update could not be staged or verified.",
+        Reason::State => "Velocity could not save or read its update state.",
+    })
+}
+
+fn update_dialog(prompt: &Prompt, tr: &vel_i18n::Translator) -> Dialog {
+    let ok = || [UiText::tr("OK")];
+    match prompt {
+        Prompt::Available(offer, blocked) => {
+            let current = [("current", updates::VERSION.into())];
+            let (mut detail, primary) = if let Some(reason) = blocked {
+                let reason = localized(tr, update_reason(*reason));
+                (
+                    UiText::tr_fmt("You have {current}.", current)
+                        .with_raw_suffix(&format!("\n\n{reason}")),
+                    UiText::tr("Open Release Page"),
+                )
+            } else {
+                (
+                    UiText::tr_fmt(
+                        "You have {current}. Velocity downloads the update, verifies its signature and restarts; your windows and unsaved changes come back.",
+                        current,
+                    ),
+                    UiText::tr("Update and Restart"),
+                )
+            };
+            if !offer.summary.bullets.is_empty() {
+                let mut summary = format!("\n\n{}", localized(tr, UiText::tr("What's new")));
+                for bullet in &offer.summary.bullets {
+                    summary.push_str("\n• ");
+                    summary.push_str(bullet);
+                }
+                if offer.summary.remaining > 0 {
+                    summary.push('\n');
+                    summary.push_str(&localized(
+                        tr,
+                        UiText::tr_fmt(
+                            "and {count} more",
+                            [("count", offer.summary.remaining.to_string())],
+                        ),
+                    ));
+                }
+                detail = detail.with_raw_suffix(&summary);
+            }
+            Dialog::new(
+                UiText::tr_fmt(
+                    "Velocity {version} is available",
+                    [("version", offer.version.to_string())],
+                ),
+                detail,
+                [
+                    primary,
+                    UiText::tr("Later"),
+                    UiText::tr("Skip This Version"),
+                ],
+            )
+            .with_cancel(1)
+        }
+        Prompt::Current => Dialog::new(
+            UiText::tr_fmt(
+                "Velocity {current} is the latest version.",
+                [("current", updates::VERSION.into())],
+            ),
+            "",
+            ok(),
+        ),
+        Prompt::CheckFailed(reason) => Dialog::new(
+            UiText::tr("Could not check for updates"),
+            update_reason(*reason),
+            ok(),
+        ),
+        Prompt::InstallFailed(reason) => Dialog::new(
+            UiText::tr("Could not install the update"),
+            update_reason(*reason),
+            ok(),
+        ),
+        Prompt::Recovered => Dialog::new(recovery_text(), "", ok()),
+    }
+}
+
+#[cfg(test)]
+#[path = "app_updates_tests.rs"]
+mod tests;

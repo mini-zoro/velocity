@@ -447,6 +447,7 @@ case "scenario":
     case "tabs": scenarioTabs(options.dropFirst())
     case "activate": scenarioActivate(options.dropFirst())
     case "background": scenarioBackground(options.dropFirst())
+    case "update": scenarioUpdate(options.dropFirst())
     case "footprint": scenarioFootprint(options.dropFirst())
     case "tabdrag": scenarioTabDrag(options.dropFirst())
     case "startup": scenarioStartup(options.dropFirst())

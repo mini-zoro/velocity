@@ -17,7 +17,7 @@ use vel_config::{
     keymap::{Invocation, Key},
 };
 use vel_platform::{Command, Point, Rect, Size, TextInput};
-use vel_render::scene::{Layer, Scene, Underline};
+use vel_render::scene::{Layer, Scene, SolidRect, Underline};
 use vel_search::{
     files, fuzzy,
     goto::{Query, Target},
@@ -114,6 +114,43 @@ pub(crate) fn status_format_menu(
         }
     }
 }
+#[derive(Debug)]
+pub(crate) struct UpdateLabel {
+    pub banner: String,
+    pub pill: Option<String>,
+    pub actionable: bool,
+}
+
+fn update_pill_rect(status: Rect, left: f64, right: f64, text: f64, s: f64) -> Option<Rect> {
+    let edge = right - 4. * s;
+    let room = edge - left - 100. * s;
+    let width = (text + 16. * s).min(room);
+    let height = status.height - 6. * s;
+    (width >= 36. * s && height > 0.).then_some(Rect {
+        x: edge - width,
+        y: status.y + 3. * s,
+        width,
+        height,
+    })
+}
+
+fn update_pill_ink([red, green, blue, _]: [f32; 4]) -> [f32; 4] {
+    let linear = |channel: f32| {
+        if channel <= 0.04045 {
+            channel / 12.92
+        } else {
+            ((channel + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminance = 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue);
+    // Choose whichever has the higher contrast against the opaque accent.
+    if luminance > 0.179 {
+        [0., 0., 0., 1.]
+    } else {
+        [1.; 4]
+    }
+}
+
 /// Pure input model for the status text; shared by paint and headless App tests.
 pub(crate) fn status_position(workspace: &Workspace) -> String {
     let editor = workspace.editor();
@@ -684,7 +721,7 @@ pub struct Panels {
     /// Status-bar items placed by the last paint, right to left; clicks use these rects.
     /// None until the first paint.
     status_items: Option<Vec<(details::StatusItem, Rect)>>,
-    pub(crate) update_notice: Option<(String, bool)>,
+    pub(crate) update_notice: Option<UpdateLabel>,
     pub(crate) update_hit: Option<Rect>,
     /// Find-panel controls laid out for panel, bounds, and both scales.
     find_layout: Option<(Panel, Rect, f64, f64, details::FindControls)>,
@@ -7656,6 +7693,11 @@ impl Panels {
             ];
             let mut right = status.x + status.width - 6. * s;
             let mut status_items = Vec::new();
+            let pill = self
+                .update_notice
+                .as_ref()
+                .and_then(|notice| notice.pill.as_deref().map(|text| (text, notice.actionable)));
+            let reserve = if pill.is_some() { 56. * s } else { 0. };
             // Item padding comes from the theme's status_button content margin (already
             // UI-scaled); labels are measured with the style they are painted with.
             let button = theme.style(
@@ -7685,7 +7727,7 @@ impl Panels {
                 };
                 let width = theme.advance(&label_style, &label) + pad_left + pad_right + icon * s;
                 // Keep at least 140 DIPs for the position (or message) text.
-                if right - width - left < 140. * s {
+                if right - width - left < 140. * s + reserve {
                     break;
                 }
                 let rect = Rect {
@@ -7741,33 +7783,55 @@ impl Panels {
                 ));
             }
             self.status_items = Some(status_items);
-            let room = (right - 8. * s - left).max(0.);
-            let message = if let Some((notice, actionable)) = &self.update_notice
-                && (self.status_message(workspace).is_empty() || self.message_in_find_panel())
+            if let Some((label, actionable)) = pill
+                && let Some(rect) =
+                    update_pill_rect(status, left, right, theme.advance(&text, label), s)
             {
-                if *actionable && room > 1. {
-                    self.update_hit = Some(Rect {
-                        x: left,
-                        width: room.min(theme.advance(&text, notice) + 6. * s),
-                        ..status
-                    });
-                }
-                notice.clone()
-            } else if self.status_message(workspace).is_empty() || self.message_in_find_panel() {
-                // The find panels show their own message; do not repeat it here.
-                format!(
-                    "{}{}{}",
-                    document_hint,
-                    if editor.vintage.is_some() {
-                        format!("{} · ", editor.localized_vintage_status(&workspace.ui))
-                    } else {
-                        String::new()
-                    },
-                    status_position(workspace)
-                )
-            } else {
-                self.status_message(workspace).to_owned()
-            };
+                let mut accent = theme.accent();
+                accent[3] = 1.;
+                layer
+                    .surfaces
+                    .push(vel_render::scene::Surface::Fill(SolidRect {
+                        rect,
+                        radius: (rect.height / 2.) as f32,
+                        clip: status,
+                        color: accent,
+                    }));
+                let mut pill_text = text.clone();
+                pill_text.foreground = update_pill_ink(accent);
+                theme.text_fit(
+                    &mut layer,
+                    &pill_text,
+                    label,
+                    rect.x + 8. * s,
+                    status.y + 17. * s,
+                    rect.width - 16. * s,
+                    rect,
+                );
+                self.update_hit = actionable.then_some(Rect {
+                    y: status.y,
+                    height: status.height,
+                    ..rect
+                });
+                right = rect.x;
+            }
+            let room = (right - 8. * s - left).max(0.);
+            let message =
+                if self.status_message(workspace).is_empty() || self.message_in_find_panel() {
+                    // The find panels show their own message; do not repeat it here.
+                    format!(
+                        "{}{}{}",
+                        document_hint,
+                        if editor.vintage.is_some() {
+                            format!("{} · ", editor.localized_vintage_status(&workspace.ui))
+                        } else {
+                            String::new()
+                        },
+                        status_position(workspace)
+                    )
+                } else {
+                    self.status_message(workspace).to_owned()
+                };
             theme.text_fit(
                 &mut layer,
                 &text,
@@ -7783,7 +7847,7 @@ impl Panels {
             );
         } else {
             self.status_items = None;
-            if let Some((notice, actionable)) = &self.update_notice {
+            if let Some(notice) = &self.update_notice {
                 let path = [
                     vel_theme::Element::new("window", &[]),
                     vel_theme::Element::new("status_bar", &[]),
@@ -7805,7 +7869,8 @@ impl Panels {
                 );
                 let s = self.ui_scale;
                 let height = 25. * s;
-                let width = (theme.advance(&text, notice) + 20. * s).min(self.size.width - 16. * s);
+                let width =
+                    (theme.advance(&text, &notice.banner) + 20. * s).min(self.size.width - 16. * s);
                 if self.size.height >= height && width > 20. * s {
                     let rect = Rect {
                         x: 8. * s,
@@ -7817,13 +7882,13 @@ impl Panels {
                     theme.text_fit(
                         &mut layer,
                         &text,
-                        notice,
+                        &notice.banner,
                         rect.x + 10. * s,
                         rect.y + 17. * s,
                         width - 20. * s,
                         rect,
                     );
-                    self.update_hit = actionable.then_some(rect);
+                    self.update_hit = notice.actionable.then_some(rect);
                 }
             }
         }
@@ -9062,6 +9127,114 @@ mod tests {
             dropped += usize::from(shown.len() < 2);
         }
         assert!(dropped > 0);
+    }
+
+    #[test]
+    fn update_pill_stays_clickable_beside_status_items_and_keeps_left_message() {
+        let mut workspace = workspace();
+        workspace.set_file_type("Rust").unwrap();
+        let label = format!("Restart to update {}", "123.".repeat(20));
+        for has_items in [true, false] {
+            for setting in ["show_syntax", "show_indentation"] {
+                workspace.editor_mut().settings.set(
+                    vel_config::settings::Layer::View,
+                    setting,
+                    json!(has_items),
+                );
+            }
+            let mut last_width = f64::INFINITY;
+            for width in [1200., 520., 300., 220.] {
+                let mut panels = Panels::new(&workspace, false);
+                panels.set_message("Saved");
+                panels.update_notice = Some(UpdateLabel {
+                    banner: "Update ready".into(),
+                    pill: Some(label.clone()),
+                    actionable: true,
+                });
+                panels.layout(Size {
+                    width,
+                    height: 400.,
+                });
+                let mut scene = Scene::default();
+                panels.paint(&workspace, &mut scene);
+                let status_top = 400. - STATUS * panels.ui_scale;
+                let hit = panels.update_hit.expect("update pill hit target");
+                assert_eq!(hit.y, status_top);
+                assert!(contains(
+                    hit,
+                    Point {
+                        x: hit.x + hit.width / 2.,
+                        y: hit.y + 1.
+                    }
+                ));
+                assert!(!contains(
+                    hit,
+                    Point {
+                        x: hit.x - 1.,
+                        y: hit.y + 1.
+                    }
+                ));
+                let items = panels.status_items.as_ref().unwrap();
+                if width == 1200. {
+                    assert_eq!(items.len(), if has_items { 2 } else { 0 });
+                }
+                assert!(hit.x + hit.width <= width);
+                assert!(items.iter().all(|(_, rect)| hit.x + hit.width < rect.x));
+                let runs: Vec<_> = scene
+                    .layers
+                    .iter()
+                    .flat_map(|layer| &layer.text)
+                    .filter(|run| f64::from(run.baseline) > status_top)
+                    .collect();
+                assert!(
+                    runs.iter()
+                        .any(|run| run.text == "Saved" && run.clip.x + run.clip.width < hit.x)
+                );
+                if width <= 300. {
+                    assert!(
+                        runs.iter()
+                            .any(|run| run.clip.x == hit.x && run.text.ends_with('…'))
+                    );
+                }
+                // At narrower widths the pill also has no unexplained growth,
+                // except when an existing status item is dropped.
+                if !has_items {
+                    assert!(hit.width <= last_width);
+                }
+                last_width = hit.width;
+
+                panels.update_notice.as_mut().unwrap().actionable = false;
+                panels.paint(&workspace, &mut Scene::default());
+                assert!(panels.update_hit.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn update_pill_keeps_banner_hit_target_when_status_bar_is_hidden() {
+        let workspace = workspace();
+        let mut panels = Panels::new(&workspace, false);
+        panels.chrome = false;
+        panels.update_notice = Some(UpdateLabel {
+            banner: "Update ready".into(),
+            pill: Some("↑ 9.0.0".into()),
+            actionable: true,
+        });
+        panels.layout(Size {
+            width: 520.,
+            height: 400.,
+        });
+        let mut scene = Scene::default();
+        panels.paint(&workspace, &mut scene);
+        assert!(panels.status_items.is_none());
+        assert!(panels.update_hit.is_some());
+        assert!(
+            scene
+                .layers
+                .iter()
+                .flat_map(|layer| &layer.text)
+                .any(|run| { run.text == "Update ready" })
+        );
     }
     /// Left and right ends of the text runs painted in the status bar.
     fn status_runs(workspace: &Workspace, scene: &Scene, top: f64) -> Vec<(f64, f64)> {

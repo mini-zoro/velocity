@@ -1011,6 +1011,20 @@ fn status_scene(fixture: &Fixture, dark: bool) -> Result<App, String> {
     Ok(app)
 }
 
+fn update_pill_scene(fixture: &Fixture, dark: bool) -> Result<App, String> {
+    let mut app = status_scene(fixture, dark)?;
+    // Inject presentation only. The offscreen renderer never starts an updater.
+    app.options.mode = Mode::ThemeUi;
+    let mut pill = super::update_ui::available_pill("0.1.6");
+    pill.refresh(&app.workspace.translations);
+    app.panels.update_notice = Some(crate::panels::UpdateLabel {
+        pill: Some(pill.to_string()),
+        banner: String::new(),
+        actionable: true,
+    });
+    Ok(app)
+}
+
 fn output_scene(fixture: &Fixture, dark: bool) -> Result<App, String> {
     let mut app = project_app(fixture, dark)?;
     open(&mut app, &fixture.file)?;
@@ -1733,6 +1747,11 @@ const SCENARIOS: &[Scenario] = &[
         name: "status_narrow",
         size: (520., 340.),
         build: status_scene,
+    },
+    Scenario {
+        name: "update_pill",
+        size: (920., 520.),
+        build: update_pill_scene,
     },
     Scenario {
         name: "quick_panel_many",

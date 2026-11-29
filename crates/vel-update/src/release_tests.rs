@@ -46,6 +46,7 @@ fn asset_names_and_origins_are_exact() {
         draft: false,
         prerelease: false,
         assets: vec![],
+        body: None,
     };
     for name in [
         "Velocity-0.2.0-windows-x64.zip",
@@ -167,6 +168,79 @@ fn portable_zip(version: &str) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
+const RELEASE_BODY: &str = "\
+## Install
+* Download the installer
+
+## What's Changed
+* Make launch faster by @alice in https://github.com/mini-zoro/velocity/pull/1
+* Version 0.2.0 by @alice in https://github.com/mini-zoro/velocity/pull/8
+* Keep workspace state by @bob in https://github.com/mini-zoro/velocity/pull/2
+* Render line numbers by @carol in https://github.com/mini-zoro/velocity/pull/3
+* Restore tab order by @dave in https://github.com/mini-zoro/velocity/pull/4
+* Show status by @eve in https://github.com/mini-zoro/velocity/pull/5
+* Speed up scrolling by @alice in https://github.com/mini-zoro/velocity/pull/6
+* Use the system accent by @bob in https://github.com/mini-zoro/velocity/pull/7
+
+**Full Changelog**: https://github.com/mini-zoro/velocity/compare/v0.1.0...v0.2.0
+
+## New Contributors
+* @alice made their first contribution
+";
+
+#[test]
+fn release_notes_only_show_bounded_whats_changed_bullets() {
+    let summary = summarize(RELEASE_BODY);
+    assert_eq!(
+        summary.bullets,
+        [
+            "Make launch faster",
+            "Keep workspace state",
+            "Render line numbers",
+            "Restore tab order",
+            "Show status"
+        ]
+    );
+    assert_eq!(summary.remaining, 2);
+    assert!(summarize("## Install\n* Read this").bullets.is_empty());
+
+    let oversized = summarize(&format!("## What's Changed\n* {}", "更新".repeat(500)));
+    assert_eq!(oversized.bullets[0].chars().count(), 90);
+    assert!(oversized.bullets[0].ends_with('…'));
+}
+
+#[test]
+fn legacy_state_keeps_etag_and_loads_without_prompt_or_release_body() {
+    let data = tempfile::tempdir().unwrap();
+    let dir = crate::install::updates_dir(data.path()).unwrap();
+    fs::write(
+        dir.join("check.json"),
+        r#"{"last_check":100,"skipped":"0.2.0","cached":["old-etag",{"tag_name":"v0.2.0","draft":false,"prerelease":false,"assets":[]}]}"#,
+    ).unwrap();
+    let version = v("0.2.0");
+    let state = State::load(data.path());
+    assert_eq!(state.prompted_at(&version), None);
+    assert!(
+        state
+            .cached
+            .as_ref()
+            .unwrap()
+            .1
+            .as_ref()
+            .unwrap()
+            .body
+            .is_none()
+    );
+    let now = UNIX_EPOCH + Duration::from_secs(500);
+    State::record_prompt(data.path(), &version, now).unwrap();
+    let state = State::load(data.path());
+    assert_eq!(state.prompted_at(&version), Some(now));
+    assert_eq!(state.prompted_at(&v("0.2.1")), None);
+    assert_eq!(state.last_check, Some(100));
+    assert_eq!(state.skipped, Some(version));
+    assert_eq!(state.cached.unwrap().0, "old-etag");
+}
+
 #[test]
 fn loopback_latest_etag_schedule_skip_and_stage() {
     let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -179,8 +253,9 @@ fn loopback_latest_etag_schedule_skip_and_stage() {
     let assets = [name, "SHA256SUMS", "SHA256SUMS.sig"].map(|name| {
         serde_json::json!({"name":name,"browser_download_url":format!("{base}{}", asset(name))})
     });
-    let release =
-        serde_json::json!({"tag_name":"v0.2.0","draft":false,"prerelease":false,"assets":assets});
+    let release = serde_json::json!({
+        "tag_name":"v0.2.0","draft":false,"prerelease":false,"assets":assets,"body":RELEASE_BODY
+    });
     let requests = [
         (
             "/latest".to_owned(),
@@ -191,6 +266,9 @@ fn loopback_latest_etag_schedule_skip_and_stage() {
         (asset("SHA256SUMS"), false, 200, sums.clone()),
         (asset("SHA256SUMS.sig"), false, 200, sig.clone()),
         (asset(name), false, 200, zip),
+        ("/latest".into(), true, 304, Vec::new()),
+        (asset("SHA256SUMS"), false, 200, sums.clone()),
+        (asset("SHA256SUMS.sig"), false, 200, sig.clone()),
         ("/latest".into(), true, 304, Vec::new()),
         (asset("SHA256SUMS"), false, 200, sums),
         (asset("SHA256SUMS.sig"), false, 200, sig),
@@ -252,6 +330,7 @@ fn loopback_latest_etag_schedule_skip_and_stage() {
     else {
         panic!("expected verified release")
     };
+    assert_eq!(offer.summary.bullets[0], "Make launch faster");
     let files = super::super::install::tests::portable_files("0.1.3");
     let portable = installed.path().join("Velocity");
     for (path, bytes) in files {
@@ -280,7 +359,10 @@ fn loopback_latest_etag_schedule_skip_and_stage() {
     State::skip(data.path(), v("0.2.0")).unwrap();
     let mut state = State::load(data.path());
     assert!(
-        matches!(client.check(data.path(), &mut state, now + CHECK_INTERVAL, true).unwrap(), Outcome::Skipped(version) if version == v("0.2.0"))
+        matches!(client.check(data.path(), &mut state, now + CHECK_INTERVAL, true).unwrap(), Outcome::Available(offer) if offer.version == v("0.2.0") && offer.summary.remaining == 2)
+    );
+    assert!(
+        matches!(client.check(data.path(), &mut state, now + CHECK_INTERVAL * 2, false).unwrap(), Outcome::Skipped(version) if version == v("0.2.0"))
     );
     thread.join().unwrap();
 }
