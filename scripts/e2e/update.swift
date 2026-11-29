@@ -182,23 +182,10 @@ func scenarioUpdate(_ options: ArraySlice<String>) -> Never {
     report.check(updateDialogWindows(pid)?.isEmpty == true, "no dialog before the manual check")
     guard report.failures == 0 else { finish(pid) }
 
-    let command = ["--data-dir", environment.dataDir.path, "--command", "check_for_updates"]
+    // The native menu is the path users take. CLI --command runs editor commands
+    // only, and Check for Updates… is an app command.
     let triggeredAt = ProcessInfo.processInfo.systemUptime
-    do {
-        let result = try updateCLI(fixture.environment.launcher, command, variables: variables)
-        if result.status == 0 {
-            report.info("CLI accepted check_for_updates")
-        } else if result.output.split(whereSeparator: \.isNewline).contains("velocity: unknown command check_for_updates") {
-            // The CLI currently goes through run_named_result, not the native update
-            // dispatcher. Keep testing the alert path, but only for that rejection.
-            report.note("CLI dispatch rejected check_for_updates; trying the native menu", detail: result.output)
-            report.check(pressUpdateMenu(pid), "trigger the manual check from the native menu")
-        } else {
-            report.check(false, "forward the manual check", detail: "exit=\(result.status) \(result.output)")
-        }
-    } catch {
-        report.check(false, "forward the manual check", detail: "\(error)")
-    }
+    report.check(pressUpdateMenu(pid), "trigger the manual check from the native menu")
     guard report.failures == 0 else { finish(pid) }
 
     var dialog: UpdateDialog?
