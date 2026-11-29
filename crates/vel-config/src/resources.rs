@@ -29,6 +29,20 @@ impl Resource {
         std::str::from_utf8(&self.bytes).map_err(|e| format!("{}: {e}", self.path))
     }
 }
+
+#[derive(Clone, Debug)]
+pub struct SettingsDiagnostic {
+    pub path: PathBuf,
+    pub reason: String,
+    pub user: bool,
+}
+
+impl SettingsDiagnostic {
+    pub fn display(&self) -> String {
+        crate::json::source_diagnostic(&self.path.to_string_lossy(), &self.reason)
+    }
+}
+
 /// Resource overlay. Add bundled resources, then installed/user data directories.
 #[derive(Default, Debug)]
 pub struct Resources {
@@ -92,12 +106,23 @@ impl Resources {
         data: &Path,
         observe: impl FnMut(&Path),
     ) -> Vec<String> {
+        let (mut warnings, settings) = self.load_reporting_settings(data, observe);
+        warnings.extend(settings.iter().map(SettingsDiagnostic::display));
+        warnings
+    }
+
+    /// Load a complete settings diagnostic snapshot separately from other resource warnings.
+    pub fn load_reporting_settings(
+        &mut self,
+        data: &Path,
+        observe: impl FnMut(&Path),
+    ) -> (Vec<String>, Vec<SettingsDiagnostic>) {
         let mut warnings = Vec::new();
         if let Err(error) = self.load_inner(data, &mut Some(&mut warnings), observe) {
             warnings.push(format!("{}: {error}", data.display()));
         }
-        crate::settings_source::retain_valid(data, &mut self.entries, &mut warnings);
-        warnings
+        let settings = crate::settings_source::retain_valid(data, &mut self.entries);
+        (warnings, settings)
     }
     fn load_inner(
         &mut self,

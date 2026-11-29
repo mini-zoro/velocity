@@ -160,12 +160,15 @@ pub struct Sessions {
     system_recent_enabled: Option<bool>,
     pub messages: Vec<String>,
     pub(crate) updates: Option<crate::updates::Updates>,
+    pub(crate) problems: crate::problems::Problems,
     windows: BTreeMap<u64, (Window, Vec<Document>)>,
     departures: departures::Journal,
     writer: Option<Writer>,
     writer_path: Option<PathBuf>,
     profile: Option<PathBuf>,
     workspaces: BTreeMap<PathBuf, Writer>,
+    failed_writers: BTreeSet<Option<PathBuf>>,
+    writer_start_error: Option<String>,
     next: u64,
     live: BTreeSet<u64>,
     ready: BTreeSet<u64>,
@@ -191,6 +194,12 @@ pub struct Sessions {
     pub(crate) preference_updates: BTreeMap<u64, Vec<(String, Option<vel_config::Value>)>>,
     // Drop all writers before releasing the per-profile lock.
     pub instance: Option<crate::instance::Instance>,
+}
+
+#[derive(Default)]
+pub(crate) struct SessionPoll {
+    pub notices: Vec<String>,
+    pub saves: Vec<Result<(), String>>,
 }
 
 #[derive(Debug, Default)]
@@ -255,12 +264,15 @@ impl Sessions {
             system_recent_enabled: None,
             messages,
             updates: None,
+            problems: Default::default(),
             windows: BTreeMap::new(),
             departures,
             writer: None,
             writer_path: path,
             profile: data.map(Path::to_owned),
             workspaces: BTreeMap::new(),
+            failed_writers: BTreeSet::new(),
+            writer_start_error: None,
             next: 1,
             live: BTreeSet::new(),
             ready: BTreeSet::new(),
@@ -291,7 +303,7 @@ impl Sessions {
         if let Some(path) = self.writer_path.take() {
             match Writer::new(path, Duration::from_millis(400)) {
                 Ok(writer) => self.writer = Some(writer),
-                Err(error) => self.messages.push(error),
+                Err(error) => self.writer_start_error = Some(error),
             }
         }
     }
@@ -322,6 +334,7 @@ impl Sessions {
     /// must not remain eligible to receive requests.
     pub(crate) fn release_route(&mut self, id: u64) {
         self.cancel_window_tab_drag(id);
+        self.problems.conflicts.remove(&id);
         self.live.remove(&id);
         self.ready.remove(&id);
         self.open_windows.remove(&id);
@@ -347,7 +360,6 @@ impl Sessions {
     pub(crate) fn publishes(&self, id: u64) -> bool {
         self.windows.contains_key(&id) || self.open_windows.contains_key(&id)
     }
-    #[cfg(test)]
     pub(crate) fn is_live(&self, id: u64) -> bool {
         self.live.contains(&id)
     }
@@ -904,7 +916,25 @@ impl Sessions {
                     .as_ref()
                     .map_or(Ok(()), |writer| writer.flush().map(|_| ()))
             });
+        if application.is_ok()
+            && let Some(writer) = &self.writer
+        {
+            // The flush supersedes any unread autosave results for this writer.
+            for _ in writer.results.try_iter() {}
+            self.failed_writers.remove(&None);
+        }
         let projects = self.evict_unused_workspaces();
+        self.failed_writers.retain(|path| {
+            path.as_ref()
+                .is_none_or(|path| self.workspaces.contains_key(path))
+        });
+        if application.is_ok()
+            && projects.is_ok()
+            && self.writer.is_some()
+            && self.failed_writers.is_empty()
+        {
+            self.problems.session_saved();
+        }
         application.and(projects)
     }
     /// Open project workspace writers (one per project that a live window shows).
@@ -1034,14 +1064,34 @@ impl Sessions {
             Err(errors.join("\n"))
         }
     }
-    pub fn poll(&mut self) -> Vec<String> {
+    pub(crate) fn poll(&mut self) -> SessionPoll {
         // Startup may have initialized the writer after the first frame.
-        let mut out = std::mem::take(&mut self.messages);
-        for writer in self.writer.iter().chain(self.workspaces.values()) {
-            out.extend(writer.warnings.try_iter());
+        let mut out = SessionPoll {
+            notices: std::mem::take(&mut self.messages),
+            ..Default::default()
+        };
+        if let Some(error) = self.writer_start_error.take() {
+            self.failed_writers.insert(None);
+            out.saves.push(Err(error));
+        }
+        for (key, writer) in self.writer.iter().map(|writer| (None, writer)).chain(
+            self.workspaces
+                .iter()
+                .map(|(path, writer)| (Some(path), writer)),
+        ) {
+            out.notices.extend(writer.warnings.try_iter());
             while let Ok(result) = writer.results.try_recv() {
-                if let Err(e) = result {
-                    out.push(format!("Session save failed: {e}"));
+                match result {
+                    Ok(_) => {
+                        self.failed_writers.remove(&key.cloned());
+                        if self.failed_writers.is_empty() {
+                            out.saves.push(Ok(()));
+                        }
+                    }
+                    Err(error) => {
+                        self.failed_writers.insert(key.cloned());
+                        out.saves.push(Err(error));
+                    }
                 }
             }
         }

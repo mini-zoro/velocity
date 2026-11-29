@@ -430,6 +430,28 @@ mod tests {
         assert_eq!(reopen_plan(&[host]), ReopenPlan::Focus(9));
     }
 
+    #[test]
+    fn windowless_open_keeps_the_batch_for_the_created_workbench() {
+        let paths = vec!["unreadable.txt".into(), "fifo".into()];
+        let mut requests = OpenRequests::default();
+        requests.push(paths.clone());
+        assert_eq!(reopen_plan(&[]), ReopenPlan::CreateWindow);
+        assert!(requests.pop(&[]).is_none());
+        let mut host = OpenHost {
+            id: 7,
+            ready: false,
+            key: false,
+        };
+        assert!(requests.pop(&[host]).is_none());
+        host.ready = true;
+        host.key = true;
+        assert_eq!(
+            requests.pop(&[host]),
+            Some((7, NativeOpenRequest::Paths(paths)))
+        );
+        assert!(requests.is_empty());
+    }
+
     struct MenuApp;
     impl AppHandler for MenuApp {
         fn on_frame(&mut self, _: &mut FrameContext<'_>) -> Result<(), String> {

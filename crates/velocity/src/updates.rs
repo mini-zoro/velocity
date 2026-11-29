@@ -58,10 +58,20 @@ impl PromptContext {
     pub fn unobstructed(self) -> bool {
         self.workbench_ready() && !self.ime && !self.mouse && !self.dragging_tab && !self.overlay
     }
+
+    pub fn manual_ready(self) -> bool {
+        !self.settings && !self.modal && !self.ime && !self.mouse
+    }
+
+    pub fn idle_ready(self) -> bool {
+        self.unobstructed()
+            && self.quiet_for >= INPUT_IDLE
+            && self.since_input.is_none_or(|age| age >= INPUT_IDLE)
+    }
 }
 
 fn prompt_allowed(source: PromptSource, context: PromptContext) -> bool {
-    if context.settings || context.modal || context.ime || context.mouse {
+    if !context.manual_ready() {
         return false;
     }
     if source.explicit() {

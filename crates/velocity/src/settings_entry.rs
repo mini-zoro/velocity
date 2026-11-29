@@ -434,7 +434,7 @@ impl App {
             self.sessions.clone(),
         );
         if matches!(name, "customize_color_scheme" | "customize_theme") {
-            app.panels.message = self.panels.message.clone();
+            app.panels.set_message(self.panels.message.clone());
         }
         if let Some(window) = window {
             window.new_window(

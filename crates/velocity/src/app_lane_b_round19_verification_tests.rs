@@ -262,7 +262,7 @@ fn r19_verify_settings_errors_report_only_in_initiating_window_and_not_on_unrela
     let path = user.join("Preferences.sublime-settings");
     std::fs::write(&path, "{\"font_size\":19}").unwrap();
     let mut a = app(Some(data.path()));
-    let mut b = app(Some(data.path()));
+    let mut b = app_in_profile(Some(data.path()), a.sessions.clone());
     named(&mut b, "open_file", json!({"file":path}));
     named(&mut b, "select_all", json!({}));
     named(
@@ -279,6 +279,14 @@ fn r19_verify_settings_errors_report_only_in_initiating_window_and_not_on_unrela
     settled(&mut b);
     assert!(b.panels.message.contains("Preferences.sublime-settings"));
     assert!(b.panels.message.contains(".sublime-settings:2:"));
+    assert_eq!(a.sessions.borrow().problems.active.len(), 1);
+    for window in [&mut a, &mut b] {
+        window.sync_problem_indicator();
+        assert_eq!(
+            window.panels.problem_notice.as_ref().unwrap().0.as_str(),
+            "⚠ 1"
+        );
+    }
     assert_eq!(a.workspace.editor().preferences.font_size, 19.);
     assert_eq!(b.workspace.editor().preferences.font_size, 19.);
     a.panels.message.clear();
@@ -301,7 +309,7 @@ fn r19_verify_settings_errors_report_only_in_initiating_window_and_not_on_unrela
         a.panels.message.is_empty(),
         "closing the reporter repeated the error"
     );
-    let mut c = app(Some(data.path()));
+    let mut c = app_in_profile(Some(data.path()), a.sessions.clone());
     settled(&mut c);
     assert!(
         c.panels.message.is_empty(),

@@ -37,7 +37,7 @@ impl App {
             return;
         }
         let automatic_enabled = self.workspace.global_bool("update_check", true);
-        let (source, explicit_window, dragging_tab) = {
+        let (source, explicit_window) = {
             let sessions = self.sessions.borrow();
             let Some(updates) = sessions.updates.as_ref() else {
                 return;
@@ -56,38 +56,15 @@ impl App {
                         .get(id)
                         .is_some_and(|handle| !handle.is_closed())
                 });
-            (source, explicit_window, sessions.tab_drag.is_some())
+            (source, explicit_window)
         };
         let native = window.prompt_activity();
         let now = Instant::now();
-        let editor = self.workspace.editor();
-        let overlay = self.panels.overlay.is_some()
-            || editor.completion.visible()
-            || editor
-                .html
-                .borrow()
-                .popup
-                .as_ref()
-                .is_some_and(|popup| popup.visible);
-        let mut context = PromptContext {
-            automatic_enabled,
-            active: native.active,
-            key: native.key,
-            visible: native.visible,
-            settings: self.settings_window,
-            // If the initiating workbench closed, fall back to the key workbench.
-            explicit_target: explicit_window
-                .map_or(native.active && native.key, |id| id == self.session_id),
-            ime: native.ime,
-            mouse: native.mouse,
-            dragging_tab,
-            overlay,
-            modal: native.modal,
-            since_input: native
-                .last_input
-                .map(|at| now.saturating_duration_since(at)),
-            ..PromptContext::default()
-        };
+        let mut context = self.prompt_context(native, now);
+        context.automatic_enabled = automatic_enabled;
+        // If the initiating workbench closed, fall back to the key workbench.
+        context.explicit_target =
+            explicit_window.map_or(native.active && native.key, |id| id == self.session_id);
         if !source.explicit() && context.unobstructed() {
             let since = *self.update_prompt_quiet_since.get_or_insert(now);
             context.quiet_for = now.saturating_duration_since(
@@ -111,6 +88,36 @@ impl App {
                 self.run_named(Some(window), "open_url", &json!({"url": url}));
             }
             window.request_frame();
+        }
+    }
+
+    pub(super) fn prompt_context(
+        &self,
+        native: vel_platform::PromptActivity,
+        now: Instant,
+    ) -> PromptContext {
+        let editor = self.workspace.editor();
+        PromptContext {
+            active: native.active,
+            key: native.key,
+            visible: native.visible,
+            settings: self.settings_window,
+            ime: native.ime,
+            mouse: native.mouse,
+            dragging_tab: self.sessions.borrow().tab_drag.is_some(),
+            overlay: self.panels.overlay.is_some()
+                || editor.completion.visible()
+                || editor
+                    .html
+                    .borrow()
+                    .popup
+                    .as_ref()
+                    .is_some_and(|popup| popup.visible),
+            modal: native.modal,
+            since_input: native
+                .last_input
+                .map(|at| now.saturating_duration_since(at)),
+            ..PromptContext::default()
         }
     }
 

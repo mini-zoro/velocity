@@ -379,11 +379,8 @@ fn r19_recovery_binary_lazy_views_never_write_through_the_text_path() {
                 a.workspace.editor_mut().read_only = false;
                 let snapshot = a.workspace.editor_mut().binary.take();
                 named(&mut a, "save", json!({}));
-                assert!(
-                    a.panels.message.contains("binary/hex"),
-                    "{}",
-                    a.panels.message
-                );
+                assert!(matches!(a.sessions.borrow().problems.actions.back(),
+                    Some((_, Operation::Save(failure))) if failure.reason.contains("binary/hex")));
                 assert_eq!(std::fs::read(&path).unwrap(), bytes);
                 a.workspace.editor_mut().binary = snapshot;
                 a.workspace.editor_mut().read_only = true;

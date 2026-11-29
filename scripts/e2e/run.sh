@@ -40,7 +40,7 @@ build() {
     swiftc -O -wmo -o "$E2E_BIN/e2e" \
         "$VELOCITY_E2E/main.swift" "$VELOCITY_E2E/ax-support.swift" "$VELOCITY_E2E/scenarios.swift" \
         "$VELOCITY_E2E/tabdrag.swift" "$VELOCITY_E2E/startup.swift" "$VELOCITY_E2E/memory.swift" \
-        "$VELOCITY_E2E/update.swift"
+        "$VELOCITY_E2E/update.swift" "$VELOCITY_E2E/problems.swift"
     echo "driver: $E2E_BIN/e2e"
 }
 
@@ -185,8 +185,10 @@ scenarios() {
     fi
     if [ "$hid_keyboard" = 1 ]; then
         scenario update
+        scenario problems
     else
         echo 'SUMMARY [update] SKIP HID keyboard unavailable (probe)' | tee "$E2E_RESULTS/update.log"
+        echo 'SUMMARY [problems] SKIP HID keyboard unavailable (probe)' | tee "$E2E_RESULTS/problems.log"
     fi
     scenario footprint
     # Screen recording only; no keyboard or mouse.

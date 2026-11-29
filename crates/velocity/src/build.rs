@@ -267,7 +267,7 @@ impl Builds {
                     self.accept_results(panels, results);
                 }
                 Event::Warning(message) => {
-                    panels.message = message.clone().into();
+                    panels.set_message(message.clone());
                     self.environment_warning = Some(message);
                 }
                 Event::Error(e) => panels.output.push_str(&format!("\n[Build error: {e}]\n")),

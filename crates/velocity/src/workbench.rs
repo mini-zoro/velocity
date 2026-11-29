@@ -657,10 +657,6 @@ impl Workspace {
                     }
                     self.report_restore_failure(None, &[], &error);
                 }
-                let message = self.tabs[index].path.as_deref().map_or_else(
-                    || error.clone(),
-                    |path| vel_fileio::regular::error(path, &error),
-                );
                 self.fail_shared_document(index)?;
                 // A read failure is retryable. Register the path even when the
                 // first restore failed before reaching the normal watch boundary.
@@ -672,7 +668,14 @@ impl Workspace {
                 }
                 // The error document is ready for normal focus/close operations.
                 // A load error must not trap a tab or turn into a modal dialog.
-                self.resource_reports.push(message);
+                if let Some(path) = &self.tabs[index].path {
+                    self.load_failures.push((
+                        self.tabs[index].sheet,
+                        crate::problems::FileFailure::new(path.clone(), error),
+                    ));
+                } else {
+                    self.resource_reports.push(error);
+                }
                 Ok(())
             }
             result => result,

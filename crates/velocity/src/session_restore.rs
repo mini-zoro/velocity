@@ -187,12 +187,9 @@ impl Workspace {
             window,
             documents,
         );
-        self.resource_reports.push(match backup {
-            Ok(path) => format!(
-                "Session recovery: {reason}. Original session backed up at {}",
-                path.display()
-            ),
-            Err(error) => format!("Session recovery: {reason}. Could not save the backup: {error}"),
+        self.restore_failures.push(crate::problems::RestoreFailure {
+            reason: reason.into(),
+            backup,
         });
     }
     fn recover_window_text(

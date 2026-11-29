@@ -456,6 +456,10 @@ impl<'a> Scope<'a> {
             colors,
         })
     }
+
+    pub(crate) fn color(&self, expression: &str) -> Option<Color> {
+        Color::parse(expression, &self.colors).ok()
+    }
 }
 pub(crate) fn parse_value(
     p: &Property,

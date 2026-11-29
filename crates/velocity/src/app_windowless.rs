@@ -94,7 +94,9 @@ impl AppHandler for Controller {
         proceed
     }
     fn on_session_ending(&mut self, _window: &WindowHandle) {
-        if let Some(update) = self.sessions.borrow_mut().updates.as_mut() {
+        let mut sessions = self.sessions.borrow_mut();
+        sessions.problems.ending = true;
+        if let Some(update) = sessions.updates.as_mut() {
             update.ending_session();
         }
     }

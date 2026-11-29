@@ -560,7 +560,10 @@ fn r19_review_settings_errors_retain_each_file_and_other_valid_changes_apply() {
     a.workspace.request_resource_reload();
     let deadline = Instant::now() + crate::test_timing::HANG_GUARD;
     while a.workspace.editor().preferences.font_size != 21.
-        || a.workspace.resource_reports.is_empty()
+        || a.workspace
+            .settings_diagnostics
+            .as_ref()
+            .is_none_or(Vec::is_empty)
     {
         a.workspace.poll();
         assert!(Instant::now() < deadline);

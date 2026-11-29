@@ -203,7 +203,8 @@ pub(crate) struct Dialog {
     pub title: UiText,
     pub detail: UiText,
     pub buttons: Vec<UiText>,
-    cancel: Option<usize>,
+    pub(crate) cancel: Option<usize>,
+    destructive: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -248,11 +249,17 @@ impl Dialog {
             detail: detail.into(),
             buttons: buttons.into_iter().collect(),
             cancel: None,
+            destructive: None,
         }
     }
 
     pub fn with_cancel(mut self, button: usize) -> Self {
         self.cancel = Some(button);
+        self
+    }
+
+    pub fn with_destructive(mut self, button: usize) -> Self {
+        self.destructive = Some(button);
         self
     }
 
@@ -267,7 +274,13 @@ impl Dialog {
     pub fn show(mut self, tr: &Translator, window: &vel_platform::WindowHandle) -> usize {
         self.localize(tr);
         let buttons: Vec<&str> = self.buttons.iter().map(UiText::as_ref).collect();
-        window.alert(&self.title, &self.detail, &buttons, self.cancel)
+        window.alert(
+            &self.title,
+            &self.detail,
+            &buttons,
+            self.cancel,
+            self.destructive,
+        )
     }
 }
 

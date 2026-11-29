@@ -390,7 +390,7 @@ impl Actions {
                     "Crash report prompt dismissed; reports retained locally",
                 )))
             }) {
-                panels.message = error.into();
+                panels.set_message(error);
             }
         }
         let Some(result) = self.rx.as_ref().and_then(|rx| match rx.try_recv() {

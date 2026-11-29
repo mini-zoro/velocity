@@ -453,7 +453,7 @@ fn trash_requires_boolean_confirmation_preserves_files_and_reports_partial_failu
     };
     assert_eq!(paths.as_slice(), std::slice::from_ref(&a));
     assert_eq!(failures.len(), 1);
-    assert!(failures[0].contains(&b.display().to_string()));
+    assert_eq!(failures[0].path, b);
     assert_eq!(platform.trashed, [a]);
     assert!(!paths[0].exists() && b.exists());
     let trash_file = fs::read_dir(&platform.trash)

@@ -151,6 +151,37 @@ fn update_pill_ink([red, green, blue, _]: [f32; 4]) -> [f32; 4] {
     }
 }
 
+fn paint_status_pill(
+    theme: &mut vel_ui::theme::ThemeUi,
+    layer: &mut Layer,
+    text: &vel_ui::theme::Style,
+    label: &str,
+    rect: Rect,
+    mut color: [f32; 4],
+    scale: f64,
+) {
+    color[3] = 1.;
+    layer
+        .surfaces
+        .push(vel_render::scene::Surface::Fill(SolidRect {
+            rect,
+            radius: (rect.height / 2.) as f32,
+            clip: rect,
+            color,
+        }));
+    let mut ink = text.clone();
+    ink.foreground = update_pill_ink(color);
+    theme.text_fit(
+        layer,
+        &ink,
+        label,
+        rect.x + 8. * scale,
+        rect.y + 14. * scale,
+        rect.width - 16. * scale,
+        rect,
+    );
+}
+
 /// Pure input model for the status text; shared by paint and headless App tests.
 pub(crate) fn status_position(workspace: &Workspace) -> String {
     let editor = workspace.editor();
@@ -694,6 +725,7 @@ pub struct Panels {
     pub highlights: Vec<Range<usize>>,
     find_match_count: usize,
     pub message: UiText,
+    message_level: crate::problems::Level,
     pub result_view: files::Results,
     pub result_selected: usize,
     result_navigated: bool,
@@ -723,6 +755,8 @@ pub struct Panels {
     status_items: Option<Vec<(details::StatusItem, Rect)>>,
     pub(crate) update_notice: Option<UpdateLabel>,
     pub(crate) update_hit: Option<Rect>,
+    pub(crate) problem_notice: Option<(UiText, crate::problems::Level)>,
+    pub(crate) problem_hit: Option<Rect>,
     /// Find-panel controls laid out for panel, bounds, and both scales.
     find_layout: Option<(Panel, Rect, f64, f64, details::FindControls)>,
     /// State the shown tool tip was last derived from (control, options, panel).
@@ -901,6 +935,7 @@ impl Default for Panels {
             highlights: vec![],
             find_match_count: 0,
             message: UiText::default(),
+            message_level: Default::default(),
             result_selected: 0,
             result_navigated: false,
             result_scroll: Scroll::default(),
@@ -926,6 +961,8 @@ impl Default for Panels {
             status_items: None,
             update_notice: None,
             update_hit: None,
+            problem_notice: None,
+            problem_hit: None,
             tooltip_key: 0,
             output_mirrored: 0,
             input_caption: UiText::default(),
@@ -1003,8 +1040,23 @@ impl Default for Panels {
 impl Panels {
     pub(crate) fn reset(&mut self, workspace: &Workspace) {
         let find_pasteboard = self.find_pasteboard.take();
+        let problem_notice = self.problem_notice.take();
+        let elevated = (self.message_level > crate::problems::Level::Info).then(|| {
+            (
+                std::mem::take(&mut self.message),
+                self.message_level,
+                self.message_until,
+            )
+        });
         *self = Self::new(workspace, true);
         self.find_pasteboard = find_pasteboard;
+        self.problem_notice = problem_notice;
+        if let Some((message, level, until)) = elevated {
+            self.message_seen.clone_from(&message);
+            self.message = message;
+            self.message_level = level;
+            self.message_until = until;
+        }
     }
     pub fn new(workspace: &Workspace, workers: bool) -> Self {
         let mut ui = Self {
@@ -1109,7 +1161,7 @@ impl Panels {
                 &reference.path,
                 language.scheme.clone(),
             ) {
-                self.message = e.into();
+                self.set_message(e);
             }
         }
         self.output_editor = Some(editor);
@@ -3486,12 +3538,13 @@ impl Panels {
         }
     }
     fn update_find_status(&mut self) {
-        let Some(search) = &self.search else { return };
-        if !self.find_status.is_empty() && self.message == self.find_status {
-            self.message.clear();
+        if self.search.is_some() && !self.find_status.is_empty() && self.message == self.find_status
+        {
+            self.set_message(UiText::default());
             self.message_seen.clear();
             self.message_until = None;
         }
+        let Some(search) = &self.search else { return };
         self.find_status = if search.query.is_empty() {
             UiText::default()
         } else if self.highlights.is_empty() {
@@ -4101,11 +4154,11 @@ impl Panels {
                 Target::Symbol(term) => {
                     let language = workspace.editor().language.borrow();
                     let analysis = language.as_ref().and_then(|l| l.analysis.as_ref());
-                    self.message = if analysis.is_none() {
+                    self.set_message(if analysis.is_none() {
                         UiText::tr("Indexing symbols…")
                     } else {
                         UiText::default()
-                    };
+                    });
                     if let Some(analysis) = analysis {
                         // Build 4107 displays symbol kinds: https://www.sublimetext.com/download
                         // Index metadata supplies source order; keep that for an empty query.
@@ -5808,9 +5861,20 @@ impl Panels {
                 column: 1,
             };
             let spelling = location.path.clone();
-            workspace.open_from_sidebar(location, permanent)?;
-            if permanent {
-                self.note_sidebar_spelling(workspace, &spelling);
+            let mut batch = crate::problems::OpenBatch::default();
+            match workspace.open_from_sidebar(location, permanent) {
+                Ok(()) => {
+                    batch.note_load(workspace);
+                    if permanent {
+                        self.note_sidebar_spelling(workspace, &spelling);
+                    }
+                }
+                Err(reason) => batch
+                    .failed
+                    .push(crate::problems::FileFailure::new(spelling, reason)),
+            }
+            if !batch.failed.is_empty() || !batch.waiting.is_empty() {
+                workspace.sidebar_open_result = Some(batch);
             }
         }
         Ok(())
@@ -5870,7 +5934,7 @@ impl Panels {
         if self.vintage_prompt.is_some()
             && let Err(error) = self.sync_vintage_prompt(workspace, viewport.clone())
         {
-            self.message = error.into();
+            self.set_message(error);
         }
         let intelligence_changed = folder_edit_changed
             | self.intel.poll(workspace)
@@ -6155,7 +6219,7 @@ impl Panels {
                     rows_changed |= self.children.remove(&path).is_some();
                     // Missing children disappear through their parent's listing.
                     if workspace.folders.iter().any(|folder| folder.path == path) {
-                        self.message = error.into();
+                        self.set_message(error);
                         changed = true;
                     }
                 }
@@ -6208,7 +6272,7 @@ impl Panels {
             self.quick_elapsed_ms = ranked.elapsed.as_secs_f64() * 1000.;
             self.publish_quick(workspace, ranked.hits);
             if let Err(error) = self.preview_current(workspace) {
-                self.message = error.into();
+                self.set_message(error);
             }
             changed = true;
         }
@@ -7567,6 +7631,7 @@ impl Panels {
             }
         }
         self.update_hit = None;
+        self.problem_hit = None;
         if self.status_visible() {
             let status = self.tree.nodes[&4].rect;
             let status_style = style(4, None, &mut theme);
@@ -7697,7 +7762,16 @@ impl Panels {
                 .update_notice
                 .as_ref()
                 .and_then(|notice| notice.pill.as_deref().map(|text| (text, notice.actionable)));
-            let reserve = if pill.is_some() { 56. * s } else { 0. };
+            let problem_width = self
+                .problem_notice
+                .as_ref()
+                .map_or(0., |(label, _)| theme.advance(&text, label) + 16. * s);
+            let problem_reserve = if problem_width > 0. {
+                problem_width + 4. * s
+            } else {
+                0.
+            };
+            let reserve = problem_reserve + if pill.is_some() { 56. * s } else { 0. };
             // Item padding comes from the theme's status_button content margin (already
             // UI-scaled); labels are measured with the style they are painted with.
             let button = theme.style(
@@ -7784,36 +7858,41 @@ impl Panels {
             }
             self.status_items = Some(status_items);
             if let Some((label, actionable)) = pill
-                && let Some(rect) =
-                    update_pill_rect(status, left, right, theme.advance(&text, label), s)
+                && let Some(rect) = update_pill_rect(
+                    status,
+                    left + problem_reserve,
+                    right,
+                    theme.advance(&text, label),
+                    s,
+                )
             {
-                let mut accent = theme.accent();
-                accent[3] = 1.;
-                layer
-                    .surfaces
-                    .push(vel_render::scene::Surface::Fill(SolidRect {
-                        rect,
-                        radius: (rect.height / 2.) as f32,
-                        clip: status,
-                        color: accent,
-                    }));
-                let mut pill_text = text.clone();
-                pill_text.foreground = update_pill_ink(accent);
-                theme.text_fit(
-                    &mut layer,
-                    &pill_text,
-                    label,
-                    rect.x + 8. * s,
-                    status.y + 17. * s,
-                    rect.width - 16. * s,
-                    rect,
-                );
+                let accent = theme.accent();
+                paint_status_pill(&mut theme, &mut layer, &text, label, rect, accent, s);
                 self.update_hit = actionable.then_some(Rect {
                     y: status.y,
                     height: status.height,
                     ..rect
                 });
                 right = rect.x;
+            }
+            if let Some((label, level)) = &self.problem_notice {
+                let width = problem_width.min(right - left - 4. * s);
+                if width > 16. * s {
+                    let rect = Rect {
+                        x: right - width - 4. * s,
+                        y: status.y + 3. * s,
+                        width,
+                        height: status.height - 6. * s,
+                    };
+                    let color = theme.diagnostic_accent(*level == crate::problems::Level::Error);
+                    paint_status_pill(&mut theme, &mut layer, &text, label, rect, color, s);
+                    self.problem_hit = Some(Rect {
+                        y: status.y,
+                        height: status.height,
+                        ..rect
+                    });
+                    right = rect.x;
+                }
             }
             let room = (right - 8. * s - left).max(0.);
             let message =
@@ -7847,7 +7926,7 @@ impl Panels {
             );
         } else {
             self.status_items = None;
-            if let Some(notice) = &self.update_notice {
+            if self.update_notice.is_some() || self.problem_notice.is_some() {
                 let path = [
                     vel_theme::Element::new("window", &[]),
                     vel_theme::Element::new("status_bar", &[]),
@@ -7869,26 +7948,49 @@ impl Panels {
                 );
                 let s = self.ui_scale;
                 let height = 25. * s;
-                let width =
-                    (theme.advance(&text, &notice.banner) + 20. * s).min(self.size.width - 16. * s);
-                if self.size.height >= height && width > 20. * s {
-                    let rect = Rect {
-                        x: 8. * s,
-                        y: (self.size.height - height - 6. * s).max(0.),
-                        width,
-                        height,
-                    };
-                    theme.surface(&mut layer, &bar, rect, rect);
-                    theme.text_fit(
-                        &mut layer,
-                        &text,
-                        &notice.banner,
-                        rect.x + 10. * s,
-                        rect.y + 17. * s,
-                        width - 20. * s,
-                        rect,
-                    );
-                    self.update_hit = notice.actionable.then_some(rect);
+                let y = (self.size.height - height - 6. * s).max(0.);
+                let mut x = 8. * s;
+                if self.size.height >= height
+                    && let Some((label, level)) = &self.problem_notice
+                {
+                    let width =
+                        (theme.advance(&text, label) + 16. * s).min(self.size.width - 16. * s);
+                    if width > 16. * s {
+                        let rect = Rect {
+                            x,
+                            y: y + 3. * s,
+                            width,
+                            height: height - 6. * s,
+                        };
+                        let color =
+                            theme.diagnostic_accent(*level == crate::problems::Level::Error);
+                        paint_status_pill(&mut theme, &mut layer, &text, label, rect, color, s);
+                        self.problem_hit = Some(rect);
+                        x += width + 6. * s;
+                    }
+                }
+                if let Some(notice) = &self.update_notice {
+                    let width = (theme.advance(&text, &notice.banner) + 20. * s)
+                        .min(self.size.width - x - 8. * s);
+                    if self.size.height >= height && width > 20. * s {
+                        let rect = Rect {
+                            x,
+                            y,
+                            width,
+                            height,
+                        };
+                        theme.surface(&mut layer, &bar, rect, rect);
+                        theme.text_fit(
+                            &mut layer,
+                            &text,
+                            &notice.banner,
+                            rect.x + 10. * s,
+                            rect.y + 17. * s,
+                            width - 20. * s,
+                            rect,
+                        );
+                        self.update_hit = notice.actionable.then_some(rect);
+                    }
                 }
             }
         }
@@ -9236,6 +9338,75 @@ mod tests {
                 .any(|run| { run.text == "Update ready" })
         );
     }
+    #[test]
+    fn status_levels_preserve_the_five_second_slot() {
+        use crate::problems::Level;
+        let mut panels = Panels::default();
+        let t = Instant::now();
+        let step = |seconds| t + Duration::from_secs(seconds);
+        panels.set_status("Saved".into(), Level::Info, t);
+        panels.set_status("Copied".into(), Level::Info, step(1));
+        assert_eq!(panels.message.as_str(), "Copied");
+        assert!(!panels.expire_message(step(5)));
+        assert!(panels.expire_message(step(6)));
+        for level in [Level::Warning, Level::Error] {
+            panels.set_status("Problem".into(), level, step(8));
+            panels.set_status("Saved".into(), Level::Info, step(12));
+            assert_eq!(panels.message.as_str(), "Problem");
+            panels.set_status("Saved".into(), Level::Info, step(13));
+            assert_eq!(panels.message.as_str(), "Saved");
+        }
+    }
+
+    #[test]
+    fn status_problem_indicator_layout_and_fallback_hit_targets() {
+        let workspace = workspace();
+        for width in [300., 980.] {
+            for chrome in [true, false] {
+                for update in [false, true] {
+                    let mut panels = Panels::new(&workspace, false);
+                    panels.chrome = chrome;
+                    panels.problem_notice = Some(("⚠ 2".into(), crate::problems::Level::Warning));
+                    panels.update_notice = update.then(|| UpdateLabel {
+                        banner: "Update ready".into(),
+                        pill: Some("Update available".into()),
+                        actionable: true,
+                    });
+                    panels.layout(Size {
+                        width,
+                        height: 400.,
+                    });
+                    panels.paint(&workspace, &mut Scene::default());
+                    let hit = panels
+                        .problem_hit
+                        .expect("problem indicator must remain visible");
+                    assert!(hit.x >= 0. && hit.x + hit.width <= width);
+                    let point = Point {
+                        x: hit.x + hit.width / 2.,
+                        y: hit.y + hit.height / 2.,
+                    };
+                    assert!(contains(hit, point));
+                    assert!(!contains(
+                        hit,
+                        Point {
+                            x: hit.x - 1.,
+                            y: point.y
+                        }
+                    ));
+                    if update {
+                        let update = panels
+                            .update_hit
+                            .expect("update control should fit beside problems");
+                        assert!(hit.x + hit.width < update.x);
+                        assert!(!contains(update, point));
+                    } else {
+                        assert!(panels.update_hit.is_none());
+                    }
+                }
+            }
+        }
+    }
+
     /// Left and right ends of the text runs painted in the status bar.
     fn status_runs(workspace: &Workspace, scene: &Scene, top: f64) -> Vec<(f64, f64)> {
         let metrics = workspace.themes.ui.borrow().metrics.clone();

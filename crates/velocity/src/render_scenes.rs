@@ -1025,6 +1025,18 @@ fn update_pill_scene(fixture: &Fixture, dark: bool) -> Result<App, String> {
     Ok(app)
 }
 
+fn problems_scene(fixture: &Fixture, dark: bool, update: bool) -> Result<App, String> {
+    let mut app = if update {
+        update_pill_scene(fixture, dark)?
+    } else {
+        status_scene(fixture, dark)?
+    };
+    let mut label = UiText::tr_fmt("⚠ {count}", [("count", "2".into())]);
+    label.refresh(&app.workspace.translations);
+    app.panels.problem_notice = Some((label, crate::problems::Level::Warning));
+    Ok(app)
+}
+
 fn output_scene(fixture: &Fixture, dark: bool) -> Result<App, String> {
     let mut app = project_app(fixture, dark)?;
     open(&mut app, &fixture.file)?;
@@ -1752,6 +1764,16 @@ const SCENARIOS: &[Scenario] = &[
         name: "update_pill",
         size: (920., 520.),
         build: update_pill_scene,
+    },
+    Scenario {
+        name: "problems_indicator",
+        size: (520., 340.),
+        build: |f, d| problems_scene(f, d, false),
+    },
+    Scenario {
+        name: "problems_with_update",
+        size: (920., 520.),
+        build: |f, d| problems_scene(f, d, true),
     },
     Scenario {
         name: "quick_panel_many",
