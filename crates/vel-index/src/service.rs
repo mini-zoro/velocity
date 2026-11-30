@@ -953,6 +953,7 @@ impl Coordinator {
         let mut generation = 0u64;
         let mut inflight = 0usize;
         let mut running = HashMap::new();
+        let mut grammar_activity = None;
         let mut observed_files = polling::Stamps::new();
         let mut observed_directories = polling::Stamps::new();
         let mut polling = polling::Polling::new();
@@ -1512,6 +1513,9 @@ impl Coordinator {
                 }
             }
             let mut pool_full = false;
+            if !pending.is_empty() || !subtrees.is_empty() {
+                grammar_activity.get_or_insert_with(|| self.syntaxes.index_activity());
+            }
             let due: Vec<_> = pending
                 .iter()
                 .filter(|(_, (at, _, _))| *at <= Instant::now() || !flushes.is_empty())
@@ -1559,6 +1563,9 @@ impl Coordinator {
                 }
             }
             let active = !pending.is_empty() || inflight > 0 || !subtrees.is_empty();
+            if !active {
+                grammar_activity = None;
+            }
             {
                 let mut status = self.status.lock().unwrap();
                 status.total_files = observed_files.len();
@@ -1604,6 +1611,7 @@ impl Coordinator {
                 }
             }
         }
+        drop(grammar_activity);
         watcher.take();
         if let Err(e) = journal.flush() {
             self.log(format!("persist: {e}"));

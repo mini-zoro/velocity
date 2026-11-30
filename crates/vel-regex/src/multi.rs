@@ -144,6 +144,14 @@ impl Pool {
             let Some(machine) = &mut resident.machine else {
                 return false;
             };
+            // If the last context matcher disappeared during another search,
+            // MultiSet::drop could not take the lock. No caller can use this
+            // machine again: reclaim it now, regardless of its size or age.
+            if resident.owner.strong_count() == 0 {
+                freed += machine.bytes();
+                self.stats.idle_evictions += 1;
+                return false;
+            }
             if resident.last_used > since {
                 resident.idle_periods = 0;
                 pending = true;
@@ -209,6 +217,7 @@ impl Pool {
 #[derive(Debug)]
 struct Resident {
     machine: Option<Machine>,
+    owner: Weak<MultiSet>,
     /// Consecutive idle trims that found this machine unused.
     idle_periods: u8,
     last_used: u64,
@@ -561,12 +570,7 @@ impl MatcherBackend for MultiDfa {
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 // Context registration must not wait behind another document's search.
-                return PatternSet::with_matcher(Arc::new(MultiSet {
-                    disabled: AtomicBool::new(patterns.len() < self.0.config.minimum_patterns),
-                    id: NEXT_SET.fetch_add(1, Ordering::Relaxed),
-                    patterns: OnigSet(patterns),
-                    shared: self.0.clone(),
-                }));
+                return PatternSet::with_matcher(MultiSet::new(patterns, &self.0));
             }
         };
         if let Some(set) = pool.sets.get(&key).and_then(Weak::upgrade) {
@@ -575,13 +579,7 @@ impl MatcherBackend for MultiDfa {
         if pool.sets.len() >= 8192 {
             pool.sets.retain(|_, set| set.strong_count() > 0);
         }
-        let disabled = patterns.len() < self.0.config.minimum_patterns;
-        let set = Arc::new(MultiSet {
-            disabled: AtomicBool::new(disabled),
-            id: NEXT_SET.fetch_add(1, Ordering::Relaxed),
-            patterns: OnigSet(patterns),
-            shared: self.0.clone(),
-        });
+        let set = MultiSet::new(patterns, &self.0);
         pool.sets.insert(key, Arc::downgrade(&set));
         PatternSet::with_matcher(set)
     }
@@ -591,6 +589,7 @@ struct MultiSet {
     id: usize,
     patterns: OnigSet,
     shared: Arc<Shared>,
+    owner: Weak<Self>,
     disabled: AtomicBool,
 }
 #[derive(Default)]
@@ -601,6 +600,16 @@ struct Candidate {
 }
 type LineCandidates = HashMap<usize, Candidate, fnv::FnvBuildHasher>;
 impl MultiSet {
+    fn new(patterns: Vec<PatternSpec>, shared: &Arc<Shared>) -> Arc<Self> {
+        Arc::new_cyclic(|owner| Self {
+            id: NEXT_SET.fetch_add(1, Ordering::Relaxed),
+            patterns: OnigSet(patterns),
+            shared: shared.clone(),
+            owner: owner.clone(),
+            disabled: AtomicBool::new(false),
+        })
+    }
+
     fn resume_candidates(
         &self,
         machine: &mut Machine,
@@ -700,6 +709,7 @@ impl MultiSet {
                 id,
                 Resident {
                     machine,
+                    owner: self.owner.clone(),
                     idle_periods: 0,
                     last_used: clock,
                     tuning: Tuning::default(),
@@ -904,12 +914,16 @@ impl Drop for MultiSet {
         let mut pool = match self.shared.pool.try_lock() {
             Ok(pool) => pool,
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            // The unreachable machine remains inside the same LRU byte budget.
+            // The next idle pass reclaims it, without blocking another search.
             Err(TryLockError::WouldBlock) => return,
         };
-        if let Some(resident) = pool.machines.remove(&self.id) {
-            pool.stats.resident_bytes -= resident.machine.as_ref().map_or(0, Machine::bytes);
-        }
+        let resident = pool.machines.remove(&self.id);
+        pool.stats.resident_bytes -= resident
+            .as_ref()
+            .and_then(|resident| resident.machine.as_ref())
+            .map_or(0, Machine::bytes);
+        drop(pool);
+        drop(resident);
     }
 }
 
@@ -950,6 +964,42 @@ impl PatternMatcher for MultiSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orphaned_machine_is_evicted_on_first_idle_pass_even_when_large() {
+        let backend = MultiDfa::new(MultiDfaConfig {
+            minimum_patterns: 1,
+            context_cache_limit: 4 * 1024 * 1024,
+            ..MultiDfaConfig::default()
+        });
+        let set = backend.build(vec![PatternSpec {
+            regex: crate::Regex::new("a[bc]{5000}z".into()),
+            allow_empty: false,
+        }]);
+        let line = format!("a{}z", "b".repeat(5000));
+        assert!(
+            set.find_earliest(&line, 0, &mut SearchCache::default())
+                .is_some()
+        );
+        let pool = backend.0.pool.lock().unwrap();
+        let machine = pool
+            .machines
+            .values()
+            .next()
+            .unwrap()
+            .machine
+            .as_ref()
+            .unwrap();
+        assert!(machine.nfa_states() > EVICT_STATES);
+        // Simulate a search in another context holding this pool lock.
+        drop(set);
+        assert!(pool.stats.resident_bytes > 0);
+        drop(pool);
+        let pass = backend.trim_idle();
+        assert!(!pass.pending);
+        assert!(pass.freed_bytes > 0);
+        assert_eq!(backend.stats().resident_bytes, 0);
+    }
 
     #[test]
     fn large_machines_expire_after_twelve_idle_periods_and_at_once_on_pressure() {

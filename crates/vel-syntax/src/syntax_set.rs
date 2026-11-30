@@ -13,7 +13,7 @@ use std::path::Path;
 
 use crate::syntax_definition::ContextId;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use vel_regex::Regex;
 use vel_regex::{MatcherBackend, MultiDfa, PatternSet, PatternSpec, Region};
 
@@ -27,8 +27,8 @@ pub(crate) struct ContextPatterns {
     #[cfg(feature = "matcher-profile")]
     pub profile_name: String,
 }
-type ContextMatcherCache =
-    Mutex<HashMap<(ContextId, Option<(Region, String)>, Option<ContextId>), Arc<ContextPatterns>>>;
+type ContextMatcherKey = (ContextId, Option<(Region, String)>, Option<ContextId>);
+type ContextMatcherCache = Mutex<HashMap<ContextMatcherKey, Arc<ContextPatterns>>>;
 
 /// A syntax set holds multiple syntaxes that have been linked together.
 ///
@@ -44,7 +44,9 @@ pub struct SyntaxSet {
     #[serde(skip, default = "default_backend")]
     matcher_backend: Arc<dyn MatcherBackend>,
     #[serde(skip)]
-    pattern_contexts: ContextMatcherCache,
+    pattern_contexts: Arc<ContextMatcherCache>,
+    #[serde(skip)]
+    index_patterns: Option<ContextMatcherCache>,
     #[serde(skip)]
     pub(crate) index_cache: OnceLock<Arc<crate::index_cache::IndexCache>>,
     syntaxes: Vec<SyntaxReference>,
@@ -86,7 +88,7 @@ pub struct SyntaxReference {
     #[serde(default = "default_syntax_version")]
     pub version: u32,
     #[serde(skip)]
-    pub(crate) lazy_contexts: OnceLock<LazyContexts>,
+    lazy_contexts: ContextSlot,
     #[serde(with = "shared_context_bytes")]
     pub(crate) serialized_lazy_contexts: Arc<Vec<u8>>,
 }
@@ -115,6 +117,50 @@ pub(crate) struct LazyContexts {
     #[serde(serialize_with = "ordered_map")]
     pub(crate) context_ids: HashMap<String, ContextId>,
     pub(crate) contexts: Vec<Context>,
+}
+
+/// A parser runtime pins a grammar on first use. The editor and its index runtime
+/// share the decoder, but it holds only a weak reference so index-only data can die.
+#[derive(Debug, Default)]
+struct ContextSlot {
+    attached: OnceLock<Arc<LazyContexts>>,
+    decoded: Arc<Mutex<Weak<LazyContexts>>>,
+}
+
+impl ContextSlot {
+    fn for_index(&self) -> Self {
+        Self {
+            attached: OnceLock::new(),
+            decoded: self.decoded.clone(),
+        }
+    }
+
+    fn get(&self, bytes: &[u8]) -> &LazyContexts {
+        self.attached.get_or_init(|| {
+            let mut decoded = self.decoded.lock().unwrap();
+            if let Some(contexts) = decoded.upgrade() {
+                return contexts;
+            }
+            let contexts = Arc::new(LazyContexts::deserialize(bytes));
+            *decoded = Arc::downgrade(&contexts);
+            contexts
+        })
+    }
+}
+
+impl Clone for ContextSlot {
+    fn clone(&self) -> Self {
+        // Ordinary set clones may select a different matcher backend. Do not
+        // share their attached contexts' compiled matcher slots.
+        let Some(contexts) = self.attached.get() else {
+            return Self::default();
+        };
+        let contexts = Arc::new((**contexts).clone());
+        Self {
+            decoded: Arc::new(Mutex::new(Arc::downgrade(&contexts))),
+            attached: OnceLock::from(contexts),
+        }
+    }
 }
 
 /// A syntax set builder is used for loading syntax definitions from the file
@@ -158,7 +204,8 @@ impl Clone for SyntaxSet {
     fn clone(&self) -> SyntaxSet {
         SyntaxSet {
             matcher_backend: self.matcher_backend.clone(),
-            pattern_contexts: Mutex::new(HashMap::new()),
+            pattern_contexts: Arc::default(),
+            index_patterns: None,
             index_cache: OnceLock::new(),
             syntaxes: self.syntaxes.clone(),
             path_syntaxes: self.path_syntaxes.clone(),
@@ -174,7 +221,8 @@ impl Default for SyntaxSet {
     fn default() -> Self {
         SyntaxSet {
             matcher_backend: default_backend(),
-            pattern_contexts: Mutex::new(HashMap::new()),
+            pattern_contexts: Arc::default(),
+            index_patterns: None,
             index_cache: OnceLock::new(),
             syntaxes: Vec::new(),
             path_syntaxes: Vec::new(),
@@ -241,12 +289,13 @@ impl SyntaxSet {
     pub(crate) fn cold_index_runtime(&self) -> Self {
         Self {
             matcher_backend: self.matcher_backend.clone(),
-            pattern_contexts: Mutex::default(),
+            pattern_contexts: self.pattern_contexts.clone(),
+            index_patterns: Some(Mutex::default()),
             index_cache: OnceLock::new(),
             syntaxes: self
                 .syntaxes
                 .iter()
-                .map(SyntaxReference::cold_clone)
+                .map(SyntaxReference::for_index)
                 .collect(),
             path_syntaxes: self.path_syntaxes.clone(),
             physical_paths: self.physical_paths.clone(),
@@ -559,7 +608,7 @@ impl SyntaxSet {
 }
 
 impl SyntaxReference {
-    fn cold_clone(&self) -> Self {
+    fn for_index(&self) -> Self {
         let Self {
             path,
             name,
@@ -570,7 +619,7 @@ impl SyntaxReference {
             hidden,
             variables,
             version,
-            lazy_contexts: _,
+            lazy_contexts,
             serialized_lazy_contexts,
         } = self;
         Self {
@@ -583,14 +632,14 @@ impl SyntaxReference {
             hidden: *hidden,
             variables: variables.clone(),
             version: *version,
-            lazy_contexts: OnceLock::new(),
+            lazy_contexts: lazy_contexts.for_index(),
             serialized_lazy_contexts: serialized_lazy_contexts.clone(),
         }
     }
 
     /// Whether this syntax's contexts have been materialized from the parsed cache.
     pub fn contexts_are_loaded(&self) -> bool {
-        self.lazy_contexts.get().is_some()
+        self.lazy_contexts.attached.get().is_some()
     }
     pub(crate) fn context_ids(&self) -> &HashMap<String, ContextId> {
         &self.lazy_contexts().context_ids
@@ -601,8 +650,7 @@ impl SyntaxReference {
     }
 
     fn lazy_contexts(&self) -> &LazyContexts {
-        self.lazy_contexts
-            .get_or_init(|| LazyContexts::deserialize(&self.serialized_lazy_contexts[..]))
+        self.lazy_contexts.get(&self.serialized_lazy_contexts)
     }
 }
 
@@ -847,7 +895,7 @@ impl SyntaxSetBuilder {
                 hidden,
                 variables,
                 version,
-                lazy_contexts: OnceLock::new(),
+                lazy_contexts: ContextSlot::default(),
                 serialized_lazy_contexts: Arc::default(), // initialized in the last step
             };
             syntaxes.push(syntax);
@@ -1013,7 +1061,8 @@ impl SyntaxSetBuilder {
 
         SyntaxSet {
             matcher_backend: default_backend(),
-            pattern_contexts: Mutex::new(HashMap::new()),
+            pattern_contexts: Arc::default(),
+            index_patterns: None,
             index_cache: OnceLock::new(),
             syntaxes,
             path_syntaxes,
@@ -1833,13 +1882,10 @@ impl SyntaxSet {
     pub fn with_matcher_backend(mut self, backend: Arc<dyn MatcherBackend>) -> Self {
         self.matcher_backend = backend;
         self.index_cache = OnceLock::new();
-        self.pattern_contexts = Mutex::new(HashMap::new());
+        self.pattern_contexts = Arc::default();
+        self.index_patterns = None;
         for syntax in &mut self.syntaxes {
-            if let Some(lazy) = syntax.lazy_contexts.get_mut() {
-                for context in &mut lazy.contexts {
-                    context.compiled = Default::default();
-                }
-            }
+            syntax.lazy_contexts = syntax.lazy_contexts.clone();
         }
         self
     }
@@ -1873,6 +1919,11 @@ impl SyntaxSet {
         {
             return Ok(cached.clone());
         }
+        if let Some(private) = &self.index_patterns
+            && let Some(cached) = private.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        {
+            return Ok(cached.clone());
+        }
         let mut rules = Vec::new();
         let mut patterns = Vec::new();
         for (ctx, index) in context_iter_with_base(self, context, base) {
@@ -1900,19 +1951,21 @@ impl SyntaxSet {
             #[cfg(feature = "matcher-profile")]
             profile_name: name,
         });
-        if is_static {
-            let _ = context.compiled.0.set(compiled.clone());
-            return Ok(compiled);
+        // The index may reuse an editor matcher, but never installs one there:
+        // flattening a context can include rules from still-private grammars.
+        if is_static && self.index_patterns.is_none() {
+            return Ok(context.compiled.0.get_or_init(|| compiled).clone());
         }
         let mut cache = self
-            .pattern_contexts
+            .index_patterns
+            .as_ref()
+            .unwrap_or(&self.pattern_contexts)
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if cache.len() > 8192 {
             cache.clear();
         }
-        cache.insert(key, compiled.clone());
-        Ok(compiled)
+        Ok(cache.entry(key).or_insert(compiled).clone())
     }
 }
 

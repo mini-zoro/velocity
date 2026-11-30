@@ -1724,12 +1724,13 @@ which would otherwise remain cached until a new folder finished scanning.
 
 The five-second trimmer releases a machine's search cache after one full idle period
 and evicts small machines after two. Large machines expire after twelve full idle
-periods (about one minute), so they do not rebuild after short pauses. The same thread
-retires the index's decoded grammar runtime after twelve idle periods. A running task
-pins that runtime with an `Arc`; subsequent tasks lazily reload compressed grammars.
-The editor's contexts remain tied to their syntax asset generation: parser rules borrow
-them directly from `OnceLock` storage. Reclaiming formerly opened editor grammars
-individually would require view-owned runtime leases, including their embedded grammars.
+periods (about one minute) if the editor still owns their matchers. The editor and
+index attach to the same decoded grammar when both use it. The index reuses warmed
+editor matchers, but stores newly built matchers privately so they cannot pin rules
+from unopened grammars in the editor. Queued work keeps the runtime warm and each
+running parse holds a lease. The first pass with neither queued work nor leases
+releases the private runtime and its machines. A later batch reloads only grammars
+that no editor has kept. Editor contexts still live for their syntax asset generation.
 
 Pressure evicts candidate machines once any in-progress search releases the pool lock
 and drops unleased index runtimes immediately. There are no periodic wakes once the

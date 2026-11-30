@@ -14,7 +14,7 @@ pub mod syntest;
 mod tm_language;
 mod yaml_load;
 pub use cache::CacheStatus;
-pub use index_cache::{enable_syntax_idle_trim, trim_syntax_pressure};
+pub use index_cache::{IndexActivity, enable_syntax_idle_trim, trim_syntax_pressure};
 pub use metadata::{
     Metadata, MetadataError, MetadataSet, ScopedSpan, Symbol, SymbolCollector, SymbolMetadata,
     SymbolTransformation,

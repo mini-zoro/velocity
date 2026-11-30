@@ -1,6 +1,5 @@
-//! The editor can borrow grammar contexts directly for the life of its linked set.
-//! Index tasks instead lease a separate reloadable runtime, so a dormant index
-//! cannot pin eagerly decoded contexts in a set shared by open views.
+//! The editor and index share decoded grammars, but index-only contexts and
+//! matchers are pinned only by an active index runtime.
 
 use crate::SyntaxSet;
 use std::{
@@ -8,9 +7,6 @@ use std::{
     time::Duration,
 };
 
-// Share the regex trimmer's cadence. Keep the index warm for a minute between
-// batches, but release everything decoded for it when the last task is idle.
-const IDLE_PERIODS: u8 = 12;
 static CACHES: LazyLock<Mutex<Vec<Weak<IndexCache>>>> = LazyLock::new(Mutex::default);
 
 #[derive(Debug, Default)]
@@ -19,22 +15,38 @@ pub(crate) struct IndexCache(Mutex<State>);
 #[derive(Debug, Default)]
 struct State {
     runtime: Option<Arc<SyntaxSet>>,
-    idle_passes: u8,
-    retire: bool,
+    activity: Arc<()>,
+}
+
+/// Keeps the index cache warm across queued tasks, without creating a runtime.
+#[derive(Debug)]
+#[must_use]
+pub struct IndexActivity {
+    _activity: Arc<()>,
 }
 
 impl SyntaxSet {
-    /// Pins the index's decoded grammar and matchers for one running parse. Only
-    /// hold the returned set while parsing, not for the life of a project.
-    /// It shares context IDs with the source set.
-    pub fn index_runtime(&self) -> Arc<Self> {
-        let cache = self.index_cache.get_or_init(|| {
+    fn index_cache(&self) -> &IndexCache {
+        self.index_cache.get_or_init(|| {
             let cache = Arc::new(IndexCache::default());
             CACHES.lock().unwrap().push(Arc::downgrade(&cache));
             cache
-        });
-        let mut state = cache.0.lock().unwrap();
-        state.idle_passes = 0;
+        })
+    }
+
+    /// Marks a batch active until its queued and running tasks finish. Pressure
+    /// may still retire the runtime if there is no parser lease.
+    pub fn index_activity(&self) -> IndexActivity {
+        IndexActivity {
+            _activity: self.index_cache().0.lock().unwrap().activity.clone(),
+        }
+    }
+
+    /// Pins grammar data and matchers for one index parse. It shares context IDs
+    /// and decoded grammars with the editor, but does not extend the lifetime of
+    /// index-only data beyond the next idle pass. Hold it only while parsing.
+    pub fn index_runtime(&self) -> Arc<Self> {
+        let mut state = self.index_cache().0.lock().unwrap();
         state
             .runtime
             .get_or_insert_with(|| {
@@ -52,18 +64,10 @@ impl IndexCache {
         let Some(leased) = state.runtime.as_ref().map(|r| Arc::strong_count(r) > 1) else {
             return (false, false);
         };
-        state.retire |= pressure;
-        if leased {
-            state.idle_passes = 0;
+        if leased || (!pressure && Arc::strong_count(&state.activity) > 1) {
             return (true, false);
         }
-        // The first pass observes the transition to idle. The next twelve are
-        // full periods, not a partial one in which the last task may have run.
-        state.idle_passes += 1;
-        if !state.retire && state.idle_passes <= IDLE_PERIODS {
-            return (true, false);
-        }
-        let old = std::mem::take(&mut *state);
+        let old = state.runtime.take();
         drop(state);
         drop(old);
         (false, true)
@@ -107,18 +111,25 @@ mod tests {
     use super::*;
     use crate::{SyntaxDefinition, SyntaxSetBuilder, parser::InterpreterState};
 
-    #[test]
-    fn index_contexts_reload_and_never_evict_a_leased_runtime() {
+    fn fixture() -> SyntaxSet {
         let mut builder = SyntaxSetBuilder::new();
         builder.add(
             SyntaxDefinition::load_from_str(
-                "name: Fixture\nscope: source.fixture\ncontexts: {main: []}",
+                "name: Fixture\nscope: source.fixture\ncontexts: {main: [{match: 'a', scope: variable.fixture}]}",
                 true,
                 None,
             )
             .unwrap(),
         );
-        let set = builder.build();
+        builder.build()
+    }
+
+    #[test]
+    fn index_contexts_reload_on_first_idle_pass_and_never_evict_a_lease() {
+        let set = fixture();
+        let activity = set.index_activity();
+        let cache = set.index_cache();
+        assert_eq!(cache.trim(false), (false, false));
         let lease = set.index_runtime();
         let syntax = &lease.syntaxes()[0];
         InterpreterState::new(syntax)
@@ -127,20 +138,81 @@ mod tests {
         assert!(syntax.contexts_are_loaded());
         assert!(!set.syntaxes()[0].contexts_are_loaded());
         let weak = Arc::downgrade(&lease);
-        let cache = set.index_cache.get().unwrap();
+        assert_eq!(cache.trim(false), (true, false));
         assert_eq!(cache.trim(true), (true, false));
         drop(lease);
+        assert_eq!(cache.trim(false), (true, false));
+        drop(activity);
         assert_eq!(cache.trim(false), (false, true));
         assert!(weak.upgrade().is_none());
 
+        let _activity = set.index_activity();
         let lease = set.index_runtime();
         assert!(!lease.syntaxes()[0].contexts_are_loaded());
         let weak = Arc::downgrade(&lease);
         drop(lease);
-        for _ in 0..IDLE_PERIODS {
-            assert_eq!(cache.trim(false), (true, false));
-        }
-        assert_eq!(cache.trim(false), (false, true));
+        assert_eq!(cache.trim(true), (false, true));
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn index_reuses_editor_contexts_and_warm_matchers() {
+        let set = fixture();
+        let syntax = &set.syntaxes()[0];
+        let main = syntax.context_ids()["main"];
+        let editor_patterns = set.context_patterns(main, None, main).unwrap();
+        let index = set.index_runtime();
+        let index_patterns = index.context_patterns(main, None, main).unwrap();
+        assert!(std::ptr::eq(
+            set.get_context(&main).unwrap(),
+            index.get_context(&main).unwrap()
+        ));
+        assert!(Arc::ptr_eq(&editor_patterns, &index_patterns));
+    }
+
+    #[test]
+    fn index_reuses_warm_matchers_for_the_same_base_context() {
+        let mut builder = SyntaxSetBuilder::new();
+        for source in [
+            r#"{"name":"Host","scopeName":"source.host","patterns":[{"match":"a"}]}"#,
+            r#"{"name":"Guest","scopeName":"source.guest","patterns":[{"include":"$base"}]}"#,
+        ] {
+            builder.add(SyntaxDefinition::load_tm_language(source).unwrap());
+        }
+        let set = builder.build();
+        let host = set.find_syntax_by_name("Host").unwrap().context_ids()["main"];
+        let guest = set.find_syntax_by_name("Guest").unwrap().context_ids()["main"];
+        assert!(set.get_context(&guest).unwrap().uses_base);
+        let editor_patterns = set.context_patterns(guest, None, host).unwrap();
+        let index = set.index_runtime();
+        assert!(Arc::ptr_eq(
+            &editor_patterns,
+            &index.context_patterns(guest, None, host).unwrap()
+        ));
+    }
+
+    #[test]
+    fn editor_can_adopt_index_contexts_without_pinning_private_matchers() {
+        let set = fixture();
+        let index = set.index_runtime();
+        let main = index.syntaxes()[0].context_ids()["main"];
+        let index_patterns = index.context_patterns(main, None, main).unwrap();
+        let private = Arc::downgrade(&index_patterns);
+        drop(index_patterns);
+        assert!(!set.syntaxes()[0].contexts_are_loaded());
+
+        let context = set.get_context(&main).unwrap();
+        assert!(std::ptr::eq(context, index.get_context(&main).unwrap()));
+        assert!(context.compiled.0.get().is_none());
+        let editor_patterns = set.context_patterns(main, None, main).unwrap();
+        assert!(Arc::ptr_eq(
+            &editor_patterns,
+            &index.context_patterns(main, None, main).unwrap()
+        ));
+
+        drop(index);
+        assert_eq!(set.index_cache().trim(false), (false, true));
+        assert!(private.upgrade().is_none());
+        assert!(std::ptr::eq(context, set.get_context(&main).unwrap()));
     }
 }

@@ -66,6 +66,118 @@ fn probe_line(label: &str, a: &mut App) -> isize {
     live
 }
 
+/// Compare the settled heap with the same ten tabs and 300 small project files.
+/// CSS is indexed but not opened, so the probe also exercises index-only grammars.
+#[test]
+#[ignore = "memory probe: run alone with --ignored --nocapture"]
+fn memory_probe_index_and_tabs_steady_state() {
+    const FILES: [(&str, &str); 5] = [
+        (
+            "rs",
+            "/// Find the next item.\npub fn item_{n}(values: &[u32]) -> Option<u32> {\n    values.iter().find(|&&v| v > {n}).copied()\n}\n",
+        ),
+        (
+            "js",
+            "// Map records to a stable key.\nexport function item_{n}(records) {\n  return records.map(({ name }) => name.replace(/\\W+/g, '-'));\n}\n",
+        ),
+        (
+            "json",
+            "{\n  \"name\": \"item_{n}\",\n  \"value\": {n},\n  \"flags\": [true, null, {\"description\": \"fixture\"}]\n}\n",
+        ),
+        (
+            "md",
+            "## Item {n}\n\nRead the [guide](https://example.com/guide) for **details**.\n\n```js\nconst record = { id: {n} };\n```\n",
+        ),
+        (
+            "css",
+            ".item-{n}:hover > .icon {\n  color: var(--foreground, #abc);\n  transform: translateX(2px);\n}\n",
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let files: Vec<_> = (0..300)
+        .map(|i| {
+            let (ext, text) = FILES[i % FILES.len()];
+            let path = root.join(format!("item_{i:03}.{ext}"));
+            let text = text.replace("{n}", &i.to_string());
+            std::fs::write(&path, text).unwrap();
+            path
+        })
+        .collect();
+    let mut a = app();
+    vel_platform::memory_pressure::enable();
+    vel_syntax::enable_syntax_idle_trim(
+        Duration::from_secs(5),
+        vel_platform::memory_pressure::request,
+    );
+    for (i, path) in files
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 5 != 4)
+        .take(10)
+    {
+        named(&mut a, "open_file", json!({"file": path}));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            a.poll_workspace_model();
+            a.sync_active_view();
+            let _ = a.scene();
+            let tab = a
+                .workspace
+                .tabs
+                .iter()
+                .find(|t| t.path.as_ref() == Some(path));
+            if tab.is_some_and(|t| {
+                t.editor
+                    .language
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|l| l.highlight_complete())
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tab {i} did not finish highlighting"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    probe_line("ten tabs before indexing", &mut a);
+    a.panels.add_folder(&mut a.workspace, root.clone()).unwrap();
+    let start = Instant::now();
+    loop {
+        a.poll_workspace_model();
+        a.panels.poll(&mut a.workspace, 0..0);
+        if a.panels.intel.projects.first().is_some_and(|p| {
+            let status = p.index.status();
+            !status.active && status.indexed_files + status.cached_files == files.len()
+        }) {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "index did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let indexed = Instant::now();
+    eprintln!(
+        "probe indexed {} files in {:.2} s",
+        files.len(),
+        start.elapsed().as_secs_f64()
+    );
+    for (seconds, label) in [
+        (0, "indexed"),
+        (6, "idle 6 s"),
+        (20, "idle 20 s"),
+        (65, "idle 65 s"),
+    ] {
+        std::thread::sleep(Duration::from_secs(seconds).saturating_sub(indexed.elapsed()));
+        probe_line(label, &mut a);
+    }
+}
+
 /// Replays the GUI memory gate's one-window session without a window and prints the
 /// heap after each step. Not an assertion: `cargo test --release -p velocity --bin
 /// velocity -- --ignored --nocapture memory_probe_gate_session`.

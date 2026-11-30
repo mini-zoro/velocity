@@ -132,18 +132,22 @@ fn compare(
         None,
     )
     .unwrap();
-    let new = analyze(path, source, set, metadata).unwrap();
+    let runtime = set.index_runtime();
+    let cold = analyze(path, source, &runtime, metadata).unwrap();
     let (old, replays) = materialized(set, syntax, metadata, source);
-    assert_eq!(new.symbols, old.symbols, "{}", path.display());
-    assert_eq!(new.words.words, old.words.words, "{}", path.display());
-    assert_eq!(
-        new.words.sequences,
-        old.words.sequences,
-        "{}",
-        path.display()
-    );
-    assert_eq!(new.words.trailing, old.words.trailing, "{}", path.display());
-    (new.symbols.len(), replays)
+    let warm = analyze(path, source, &runtime, metadata).unwrap();
+    for new in [cold, warm] {
+        assert_eq!(new.symbols, old.symbols, "{}", path.display());
+        assert_eq!(new.words.words, old.words.words, "{}", path.display());
+        assert_eq!(
+            new.words.sequences,
+            old.words.sequences,
+            "{}",
+            path.display()
+        );
+        assert_eq!(new.words.trailing, old.words.trailing, "{}", path.display());
+    }
+    (old.symbols.len(), replays)
 }
 
 #[test]
