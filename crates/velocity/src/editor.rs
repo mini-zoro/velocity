@@ -231,6 +231,9 @@ impl Editor {
                 registry.register(name, vel_commands::Kind::WindowCommand, None);
             }
         }
+        // The window commands live with the app, which a Windows unit-test build
+        // does not compile (main.rs gates `mod app` the same way).
+        #[cfg(any(target_os = "macos", all(windows, not(test))))]
         for &name in crate::app::WINDOW_COMMANDS {
             if registry.kind(name).is_none() {
                 registry.register(name, vel_commands::Kind::WindowCommand, None);
