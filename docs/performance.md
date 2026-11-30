@@ -1713,6 +1713,29 @@ The freed memory is reused by later allocations, so it stops growth (see the
 soaks below), but it lowers the steady footprint only as far as the session's
 peak allows. The index change lowers that peak and is most of the runner's gain.
 
+### Closing an indexed folder
+
+The project index reads text files eagerly, but does not open editor buffers for them.
+Index symbol analysis uses one scope stack and retains only symbol candidates and the
+parser's bounded branch-replay window. Long lines produce words only. A shared 16 MiB
+source-byte budget keeps simultaneous reads and parses bounded across roots.
+Closing the last root also releases the independent Goto File path snapshot,
+which would otherwise remain cached until a new folder finished scanning.
+
+The five-second trimmer releases a machine's search cache after one full idle period
+and evicts small machines after two. Large machines expire after twelve full idle
+periods (about one minute), so they do not rebuild after short pauses. The same thread
+retires the index's decoded grammar runtime after twelve idle periods. A running task
+pins that runtime with an `Arc`; subsequent tasks lazily reload compressed grammars.
+The editor's contexts remain tied to their syntax asset generation: parser rules borrow
+them directly from `OnceLock` storage. Reclaiming formerly opened editor grammars
+individually would require view-owned runtime leases, including their embedded grammars.
+
+Pressure evicts candidate machines once any in-progress search releases the pool lock
+and drops unleased index runtimes immediately. There are no periodic wakes once the
+caches are gone. Live Rust heap and OS footprint are different: allocator fragmentation
+and deferred page reclamation can keep footprint above the heap baseline.
+
 ### Long use (soaks)
 
 `cargo test --release -p velocity --bin velocity -- --ignored --test-threads=1

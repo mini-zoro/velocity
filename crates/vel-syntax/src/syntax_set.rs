@@ -45,6 +45,8 @@ pub struct SyntaxSet {
     matcher_backend: Arc<dyn MatcherBackend>,
     #[serde(skip)]
     pattern_contexts: ContextMatcherCache,
+    #[serde(skip)]
+    pub(crate) index_cache: OnceLock<Arc<crate::index_cache::IndexCache>>,
     syntaxes: Vec<SyntaxReference>,
     /// Stores the syntax index for every path that was loaded
     path_syntaxes: Vec<(String, usize)>,
@@ -85,8 +87,22 @@ pub struct SyntaxReference {
     pub version: u32,
     #[serde(skip)]
     pub(crate) lazy_contexts: OnceLock<LazyContexts>,
-    #[serde(with = "serde_bytes")]
-    pub(crate) serialized_lazy_contexts: Vec<u8>,
+    #[serde(with = "shared_context_bytes")]
+    pub(crate) serialized_lazy_contexts: Arc<Vec<u8>>,
+}
+
+// Preserve the dump format and share the compressed bytes across parse runtimes.
+mod shared_context_bytes {
+    use serde::{Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub(super) fn serialize<S: Serializer>(value: &Arc<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(value)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Vec<u8>>, D::Error> {
+        serde_bytes::deserialize(d).map(Arc::new)
+    }
 }
 
 fn default_syntax_version() -> u32 {
@@ -143,6 +159,7 @@ impl Clone for SyntaxSet {
         SyntaxSet {
             matcher_backend: self.matcher_backend.clone(),
             pattern_contexts: Mutex::new(HashMap::new()),
+            index_cache: OnceLock::new(),
             syntaxes: self.syntaxes.clone(),
             path_syntaxes: self.path_syntaxes.clone(),
             physical_paths: self.physical_paths.clone(),
@@ -158,6 +175,7 @@ impl Default for SyntaxSet {
         SyntaxSet {
             matcher_backend: default_backend(),
             pattern_contexts: Mutex::new(HashMap::new()),
+            index_cache: OnceLock::new(),
             syntaxes: Vec::new(),
             path_syntaxes: Vec::new(),
             physical_paths: HashMap::new(),
@@ -170,6 +188,7 @@ impl Default for SyntaxSet {
 impl SyntaxSet {
     /// Rebinds absolute path aliases after deserializing a relocatable syntax index.
     pub fn bind_resource_paths<'a>(&mut self, resources: impl Iterator<Item = (&'a str, &'a str)>) {
+        self.index_cache = OnceLock::new();
         self.physical_paths.clear();
         for (virtual_path, physical) in resources {
             if let Some((_, index)) = self
@@ -217,6 +236,23 @@ impl SyntaxSet {
     /// The list of syntaxes in the set
     pub fn syntaxes(&self) -> &[SyntaxReference] {
         &self.syntaxes[..]
+    }
+
+    pub(crate) fn cold_index_runtime(&self) -> Self {
+        Self {
+            matcher_backend: self.matcher_backend.clone(),
+            pattern_contexts: Mutex::default(),
+            index_cache: OnceLock::new(),
+            syntaxes: self
+                .syntaxes
+                .iter()
+                .map(SyntaxReference::cold_clone)
+                .collect(),
+            path_syntaxes: self.path_syntaxes.clone(),
+            physical_paths: self.physical_paths.clone(),
+            warnings: Vec::new(),
+            first_line_cache: OnceLock::new(),
+        }
     }
 
     /// Finds a syntax by its default scope, for example `source.regexp` finds the regex syntax.
@@ -523,6 +559,35 @@ impl SyntaxSet {
 }
 
 impl SyntaxReference {
+    fn cold_clone(&self) -> Self {
+        let Self {
+            path,
+            name,
+            file_extensions,
+            scope,
+            embeds_markup,
+            first_line_match,
+            hidden,
+            variables,
+            version,
+            lazy_contexts: _,
+            serialized_lazy_contexts,
+        } = self;
+        Self {
+            path: path.clone(),
+            name: name.clone(),
+            file_extensions: file_extensions.clone(),
+            scope: *scope,
+            embeds_markup: *embeds_markup,
+            first_line_match: first_line_match.clone(),
+            hidden: *hidden,
+            variables: variables.clone(),
+            version: *version,
+            lazy_contexts: OnceLock::new(),
+            serialized_lazy_contexts: serialized_lazy_contexts.clone(),
+        }
+    }
+
     /// Whether this syntax's contexts have been materialized from the parsed cache.
     pub fn contexts_are_loaded(&self) -> bool {
         self.lazy_contexts.get().is_some()
@@ -783,7 +848,7 @@ impl SyntaxSetBuilder {
                 variables,
                 version,
                 lazy_contexts: OnceLock::new(),
-                serialized_lazy_contexts: Vec::new(), // initialized in the last step
+                serialized_lazy_contexts: Arc::default(), // initialized in the last step
             };
             syntaxes.push(syntax);
             all_context_ids.push(context_ids);
@@ -943,12 +1008,13 @@ impl SyntaxSetBuilder {
                 contexts: all_contexts.remove(0),
             };
 
-            syntax.serialized_lazy_contexts = crate::dumps::dump_binary(&lazy_contexts);
+            syntax.serialized_lazy_contexts = Arc::new(crate::dumps::dump_binary(&lazy_contexts));
         }
 
         SyntaxSet {
             matcher_backend: default_backend(),
             pattern_contexts: Mutex::new(HashMap::new()),
+            index_cache: OnceLock::new(),
             syntaxes,
             path_syntaxes,
             physical_paths: HashMap::new(),
@@ -1766,6 +1832,7 @@ impl SyntaxSet {
     /// Chooses the ordered-context matching backend. Configure before creating parser states.
     pub fn with_matcher_backend(mut self, backend: Arc<dyn MatcherBackend>) -> Self {
         self.matcher_backend = backend;
+        self.index_cache = OnceLock::new();
         self.pattern_contexts = Mutex::new(HashMap::new());
         for syntax in &mut self.syntaxes {
             if let Some(lazy) = syntax.lazy_contexts.get_mut() {

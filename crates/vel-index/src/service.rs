@@ -1,5 +1,5 @@
 use crate::{
-    Error, FileAnalysis, Index, SymbolLocation, SymbolMatch, analyze,
+    Error, FileAnalysis, Index, SymbolLocation, SymbolMatch, analyze_source,
     store::{Journal, Stamp},
     temporary::TemporaryIndex,
 };
@@ -8,8 +8,10 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use notify::Watcher;
 use serde::{Deserialize, Serialize};
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
@@ -19,12 +21,15 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use vel_largefile::LargeDocumentPolicy;
 use vel_search::project::{Folder, Patterns};
 use vel_syntax::{MetadataSet, SyntaxSet};
 use vel_text::Text;
+mod budget;
 mod polling;
 /// Project indexing settings; field names mirror the public editor settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IndexOptions {
     /// Worker count; zero chooses at most eight available cores.
     pub index_workers: usize,
@@ -39,6 +44,10 @@ pub struct IndexOptions {
     pub index_skip_unknown_extensions: bool,
     /// Maximum source bytes per file (also applies to unsaved overlays).
     pub max_file_size: u64,
+    /// A line at least this long makes the file words-only (excluding CRLF).
+    pub long_line_bytes: u64,
+    /// Hard bound on a line passed to the syntax parser, including its terminator.
+    pub max_highlight_line_bytes: u64,
     /// Coalescing delay for repeated unsaved-buffer edits and filesystem events.
     pub debounce: Duration,
     /// Cache parent; None selects the platform user cache directory.
@@ -48,6 +57,7 @@ pub struct IndexOptions {
 }
 impl Default for IndexOptions {
     fn default() -> Self {
+        let large = LargeDocumentPolicy::default();
         Self {
             index_workers: 0,
             index_exclude_patterns: vec!["*.log".into()],
@@ -55,6 +65,8 @@ impl Default for IndexOptions {
             index_exclude_gitignore: true,
             index_skip_unknown_extensions: true,
             max_file_size: 2 * 1024 * 1024,
+            long_line_bytes: large.long_line_bytes,
+            max_highlight_line_bytes: large.max_highlight_line_bytes,
             debounce: Duration::from_millis(15),
             cache_dir: None,
             watch: true,
@@ -72,6 +84,8 @@ pub struct IndexStatus {
     pub cached_files: usize,
     /// Excluded, binary, oversized or unknown files skipped by workers.
     pub skipped_files: usize,
+    /// Successful words-only analyses due to long lines this session.
+    pub skipped_symbols_minified: usize,
     /// Queued, debouncing and in-flight tasks.
     pub pending_files: usize,
     /// Whether scanning/indexing is active.
@@ -105,6 +119,21 @@ struct Task {
     generation: u64,
     overlay: Option<Text>,
     prepared: Option<FileAnalysis>,
+    cancelled: Arc<AtomicBool>,
+}
+struct Running {
+    generation: u64,
+    cancelled: Arc<AtomicBool>,
+}
+fn retire(running: &HashMap<PathBuf, Running>, path: &Path) {
+    if let Some(task) = running.get(path) {
+        task.cancelled.store(true, Ordering::Release);
+    }
+}
+#[derive(Debug)]
+struct AnalyzedFile {
+    analysis: FileAnalysis,
+    skipped_symbols: bool,
 }
 #[derive(Debug)]
 struct Completed {
@@ -112,7 +141,7 @@ struct Completed {
     generation: u64,
     disk: bool,
     stamp: Option<Stamp>,
-    analysis: Result<Option<FileAnalysis>, Error>,
+    analysis: Result<Option<AnalyzedFile>, Error>,
 }
 /// Project service. Construction returns immediately; cache replay, walking and parsing run on
 /// low-priority threads. All writes are serialized, stale tasks and unsaved versions are rejected.
@@ -230,6 +259,8 @@ impl ProjectIndex {
                 options.index_exclude_gitignore,
                 options.index_skip_unknown_extensions,
                 options.max_file_size,
+                options.long_line_bytes,
+                options.max_highlight_line_bytes,
             ))
             .map_err(|e| Error::Analysis(e.to_string()))?,
         );
@@ -785,9 +816,11 @@ impl SharedPool {
                 .clamp(1, 8);
             let (tasks, receiver) = mpsc::sync_channel::<(Task, Arc<ParseResources>)>(count * 4);
             let receiver = Arc::new(Mutex::new(receiver));
+            let budget = Arc::new(budget::Budget::new(budget::IN_FLIGHT_BYTES));
             let mut workers = 0;
             for id in 0..count {
                 let receiver = receiver.clone();
+                let budget = budget.clone();
                 if thread::Builder::new()
                     .name(format!("velocity-index-parse-{id}"))
                     .spawn(move || {
@@ -801,12 +834,7 @@ impl SharedPool {
                                 continue;
                             }
                             let disk = task.overlay.is_none();
-                            let result = analyze_task(
-                                &mut task,
-                                &resources.syntaxes,
-                                &resources.metadata,
-                                &resources.options,
-                            );
+                            let result = analyze_task(&mut task, &resources, &budget);
                             let (stamp, analysis) = result.map_or_else(
                                 |error| (None, Err(error)),
                                 |(stamp, analysis)| (stamp, Ok(analysis)),
@@ -924,7 +952,7 @@ impl Coordinator {
         let mut prepared: HashMap<PathBuf, FileAnalysis> = HashMap::new();
         let mut generation = 0u64;
         let mut inflight = 0usize;
-        let mut running: HashMap<PathBuf, u64> = HashMap::new();
+        let mut running = HashMap::new();
         let mut observed_files = polling::Stamps::new();
         let mut observed_directories = polling::Stamps::new();
         let mut polling = polling::Polling::new();
@@ -1061,6 +1089,7 @@ impl Coordinator {
                         }
                         overlays.insert(path.clone(), (revision, text.clone()));
                         prepared.insert(path.clone(), analysis);
+                        retire(&running, &path);
                         generation += 1;
                         desired.insert(path.clone(), generation);
                         pending.insert(
@@ -1082,6 +1111,7 @@ impl Coordinator {
                         }
                         prepared.remove(&path);
                         overlays.insert(path.clone(), (revision, text.clone()));
+                        retire(&running, &path);
                         generation += 1;
                         desired.insert(path.clone(), generation);
                         pending.insert(
@@ -1097,6 +1127,7 @@ impl Coordinator {
                         let path = aliases.primary(&path).to_owned();
                         overlays.remove(&path);
                         prepared.remove(&path);
+                        retire(&running, &path);
                         generation += 1;
                         desired.insert(path.clone(), generation);
                         pending.insert(path, (Instant::now(), generation, None));
@@ -1152,6 +1183,7 @@ impl Coordinator {
                             *stamp = Stamp::read(parent).ok();
                         }
                         if self.excluded(&path) || ignores.lock().unwrap().pruned(&path, false) {
+                            retire(&running, &path);
                             generation += 1;
                             desired.insert(path.clone(), generation);
                             pending.remove(&path);
@@ -1167,6 +1199,7 @@ impl Coordinator {
                         if overlays.contains_key(&path) {
                             continue;
                         }
+                        retire(&running, &path);
                         generation += 1;
                         desired.insert(path.clone(), generation);
                         pending.insert(
@@ -1369,6 +1402,7 @@ impl Coordinator {
                         self.status.lock().unwrap().cached_files += 1;
                         continue;
                     }
+                    retire(&running, path);
                     generation += 1;
                     desired.insert(path.clone(), generation);
                     pending.insert(path.clone(), (Instant::now(), generation, None));
@@ -1384,6 +1418,7 @@ impl Coordinator {
                     .cloned()
                     .collect::<HashSet<_>>()
                 {
+                    retire(&running, &path);
                     desired.remove(&path);
                     pending.remove(&path);
                     observed_files.remove(&path);
@@ -1395,7 +1430,10 @@ impl Coordinator {
             }
             for result in result_rx.try_iter() {
                 inflight = inflight.saturating_sub(1);
-                if running.get(&result.path) == Some(&result.generation) {
+                if running
+                    .get(&result.path)
+                    .is_some_and(|task| task.generation == result.generation)
+                {
                     running.remove(&result.path);
                 }
                 if desired.get(&result.path) != Some(&result.generation) {
@@ -1423,7 +1461,11 @@ impl Coordinator {
                             pending.insert(result.path, (Instant::now(), generation, None));
                             continue;
                         }
-                        if let Some(analysis) = analysis {
+                        if let Some(AnalyzedFile {
+                            analysis,
+                            skipped_symbols,
+                        }) = analysis
+                        {
                             if result.disk {
                                 if let Err(e) = journal.append(
                                     result.path.clone(),
@@ -1440,7 +1482,9 @@ impl Coordinator {
                                 .write()
                                 .unwrap()
                                 .replace_file(result.path, analysis);
-                            self.status.lock().unwrap().indexed_files += 1;
+                            let mut status = self.status.lock().unwrap();
+                            status.indexed_files += 1;
+                            status.skipped_symbols_minified += usize::from(skipped_symbols);
                         } else {
                             self.index.write().unwrap().remove_file(&result.path);
                             self.status.lock().unwrap().skipped_files += 1;
@@ -1450,6 +1494,18 @@ impl Coordinator {
                                     self.log(format!("persist: {e}"));
                                 }
                             }
+                        }
+                    }
+                    Err(Error::Cancelled) => {
+                        // A worker may notice a disk change before the watcher or poller.
+                        // Superseded generations have already been rejected above.
+                        if result.disk {
+                            generation += 1;
+                            desired.insert(result.path.clone(), generation);
+                            pending.insert(
+                                result.path,
+                                (Instant::now() + self.options.debounce, generation, None),
+                            );
                         }
                     }
                     Err(e) => self.log(format!("{}: {e}", result.path.display())),
@@ -1466,18 +1522,26 @@ impl Coordinator {
                 let (_, generation, overlay) = pending.remove(&path).unwrap();
                 let task_path = path.clone();
                 let analysis = prepared.remove(&path);
+                let cancelled = Arc::new(AtomicBool::new(false));
                 match pool.tasks.try_send((
                     Task {
                         path,
                         generation,
                         overlay,
                         prepared: analysis,
+                        cancelled: cancelled.clone(),
                     },
                     resources.clone(),
                 )) {
                     Ok(()) => {
                         inflight += 1;
-                        running.insert(task_path, generation);
+                        running.insert(
+                            task_path,
+                            Running {
+                                generation,
+                                cancelled,
+                            },
+                        );
                     }
                     Err(mpsc::TrySendError::Full((task, _))) => {
                         if let Some(analysis) = task.prepared {
@@ -1559,57 +1623,194 @@ struct IdleCounters {
 
 fn analyze_task(
     task: &mut Task,
-    syntaxes: &Arc<SyntaxSet>,
-    metadata: &MetadataSet,
-    options: &IndexOptions,
-) -> Result<(Option<Stamp>, Option<FileAnalysis>), Error> {
-    let (stamp, source) = if let Some(text) = &task.overlay {
-        if text.len_bytes() as u64 > options.max_file_size {
-            return Ok((None, None));
-        }
-        (None, text.to_string())
+    resources: &ParseResources,
+    budget: &budget::Budget,
+) -> Result<(Option<Stamp>, Option<AnalyzedFile>), Error> {
+    let options = &resources.options;
+    let stopped =
+        || resources.cancelled.load(Ordering::Acquire) || task.cancelled.load(Ordering::Acquire);
+    if stopped() {
+        return Err(Error::Cancelled);
+    }
+    let (stamp, bytes) = if let Some(text) = &task.overlay {
+        (None, text.len_bytes() as u64)
     } else {
         let stamp = match Stamp::read(&task.path) {
             Ok(stamp) => stamp,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((None, None)),
             Err(e) => return Err(e.into()),
         };
-        if stamp.len > options.max_file_size {
-            return Ok((Some(stamp), None));
-        }
-        use std::io::Read;
-        let mut bytes = Vec::new();
-        vel_fileio::regular::read(&task.path)
-            .map_err(Error::Analysis)?
-            .take(options.max_file_size.saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > options.max_file_size || bytes.contains(&0) {
-            return Ok((Some(stamp), None));
-        }
-        let source = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(_) => return Ok((Some(stamp), None)),
-        };
-        (Some(stamp), source)
+        (Some(stamp), stamp.len)
     };
-    if source.contains('\0')
-        || options.index_skip_unknown_extensions
-            && vel_highlight::detect_syntax(
-                syntaxes,
-                &task.path.to_string_lossy(),
-                source.lines().next().unwrap_or(""),
-                None,
-            )
-            .is_none()
-    {
+    if bytes > options.max_file_size {
         return Ok((stamp, None));
     }
-    let analysis = if let Some(prepared) = task.prepared.take() {
+    let _permit = budget.acquire(bytes, stopped).ok_or(Error::Cancelled)?;
+    let polls = Cell::new(0u32);
+    let cancelled = || {
+        if stopped() {
+            return true;
+        }
+        // Explicit revisions set the atomic above. Sample the disk stamp too:
+        // some roots have no watcher, and events can lag a long-running parse.
+        stamp.is_some_and(|stamp| {
+            let n = polls.get().wrapping_add(1);
+            polls.set(n);
+            n.is_multiple_of(2048) && Stamp::read(&task.path).ok() != Some(stamp)
+        })
+    };
+    let mut flags = TextFlags::default();
+    let source = if let Some(text) = &task.overlay {
+        for chunk in text.chunks() {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !flags.inspect(chunk.as_bytes(), options) {
+                return Ok((stamp, None));
+            }
+        }
+        // A prepared overlay still needs the same file/line filtering as a disk
+        // task, but flattening occurs only after admission.
+        text.to_string()
+    } else {
+        let len = usize::try_from(bytes)
+            .map_err(|_| Error::Analysis("file length does not fit in memory".into()))?;
+        let mut file = vel_fileio::regular::read(&task.path).map_err(Error::Analysis)?;
+        // Never grow this allocation past the admitted size, even if the file
+        // grows while we read. The stamp check on publication retries changes.
+        let mut source = vec![0; len];
+        let mut used = 0;
+        while used < len {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let end = used.saturating_add(64 * 1024).min(len);
+            let n = match file.read(&mut source[used..end]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if !flags.inspect(&source[used..used + n], options) {
+                return Ok((stamp, None));
+            }
+            used += n;
+        }
+        source.truncate(used);
+        match String::from_utf8(source) {
+            Ok(text) => text,
+            Err(_) => return Ok((stamp, None)),
+        }
+    };
+    let skipped_symbols = flags.skips_symbols(options);
+    let runtime =
+        (!skipped_symbols && task.prepared.is_none()).then(|| resources.syntaxes.index_runtime());
+    let syntaxes = runtime.as_deref().unwrap_or(&resources.syntaxes);
+    let syntax = vel_highlight::detect_syntax(
+        syntaxes,
+        &task.path.to_string_lossy(),
+        source.lines().next().unwrap_or(""),
+        None,
+    );
+    if options.index_skip_unknown_extensions && syntax.is_none() {
+        return Ok((stamp, None));
+    }
+    let analysis = if let Some(mut prepared) = task.prepared.take() {
+        if skipped_symbols {
+            prepared.symbols.clear();
+        }
         prepared
     } else {
-        analyze(&task.path, &source, syntaxes, metadata)?
+        analyze_source(
+            &source,
+            syntaxes,
+            syntax.filter(|_| !skipped_symbols),
+            &resources.metadata,
+            cancelled,
+        )?
     };
-    Ok((stamp, Some(analysis)))
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok((
+        stamp,
+        Some(AnalyzedFile {
+            analysis,
+            skipped_symbols,
+        }),
+    ))
+}
+
+#[derive(Default)]
+struct TextFlags {
+    minified: bool,
+    line_bytes: u64,
+    last: Option<u8>,
+}
+
+impl TextFlags {
+    fn skips_symbols(&self, options: &IndexOptions) -> bool {
+        self.minified
+            || self.line_bytes > options.max_highlight_line_bytes
+            || (self.line_bytes != 0 && self.line_bytes >= options.long_line_bytes)
+    }
+
+    /// Scan newline and binary sentinels together, carrying the incomplete line
+    /// across reads. Once long, only the binary check is needed.
+    fn inspect(&mut self, bytes: &[u8], options: &IndexOptions) -> bool {
+        if self.minified {
+            return memchr::memchr(0, bytes).is_none();
+        }
+        let mut start = 0;
+        for at in memchr::memchr2_iter(b'\n', 0, bytes) {
+            if bytes[at] == 0 {
+                return false;
+            }
+            let end = if at == 0 {
+                self.last
+            } else {
+                Some(bytes[at - 1])
+            };
+            let len = self.line_bytes + (at - start) as u64;
+            self.minified = len.saturating_sub(u64::from(end == Some(b'\r')))
+                >= options.long_line_bytes
+                || len >= options.max_highlight_line_bytes;
+            if self.minified {
+                return memchr::memchr(0, &bytes[at + 1..]).is_none();
+            }
+            self.line_bytes = 0;
+            start = at + 1;
+        }
+        self.line_bytes += (bytes.len() - start) as u64;
+        self.last = bytes.last().copied().or(self.last);
+        self.minified = self.line_bytes > options.max_highlight_line_bytes
+            || (self.line_bytes != 0
+                && self
+                    .line_bytes
+                    .saturating_sub(u64::from(self.last == Some(b'\r')))
+                    >= options.long_line_bytes);
+        true
+    }
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::*;
+
+    #[test]
+    fn line_length_carries_across_reads_and_excludes_crlf() {
+        let options = IndexOptions {
+            long_line_bytes: 4,
+            ..IndexOptions::default()
+        };
+        let mut flags = TextFlags::default();
+        assert!(flags.inspect(b"abc\r", &options));
+        assert!(flags.inspect(b"\nabc", &options));
+        assert!(!flags.skips_symbols(&options));
+        assert!(flags.inspect(b"d", &options));
+        assert!(flags.skips_symbols(&options));
+        assert!(!flags.inspect(b"null\0byte", &options));
+    }
 }
 
 #[cfg(all(test, unix))]

@@ -2,6 +2,7 @@
 //! Lines include their terminating newline; operation offsets are UTF-8 bytes.
 mod cache;
 pub mod indent;
+mod index_cache;
 pub mod metadata;
 mod operations;
 mod parser;
@@ -13,8 +14,10 @@ pub mod syntest;
 mod tm_language;
 mod yaml_load;
 pub use cache::CacheStatus;
+pub use index_cache::{enable_syntax_idle_trim, trim_syntax_pressure};
 pub use metadata::{
-    Metadata, MetadataError, MetadataSet, ScopedSpan, Symbol, SymbolMetadata, SymbolTransformation,
+    Metadata, MetadataError, MetadataSet, ScopedSpan, Symbol, SymbolCollector, SymbolMetadata,
+    SymbolTransformation,
 };
 pub use operations::SharedScopeOperations;
 pub use parser::{ParsingError, ScopeOperations};

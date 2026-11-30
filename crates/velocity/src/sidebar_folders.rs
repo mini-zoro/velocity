@@ -165,6 +165,7 @@ impl Panels {
                 self.restart_index(workspace);
             }
         }
+        self.refresh_goto_after_last_root_closes(workspace);
         self.side_visible = workspace.window_visible("show_side_bar");
         self.side_focused &= self.side_visible;
         Ok(())

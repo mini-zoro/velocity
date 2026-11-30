@@ -1094,6 +1094,29 @@ impl Panels {
         self.rebuild_side(workspace);
     }
     fn reset_index(&mut self, workspace: &Workspace) {
+        if workspace.folders.is_empty() && self.index.is_some() {
+            let paths = std::mem::take(&mut self.file_paths);
+            let candidates = std::mem::take(&mut self.file_candidates);
+            if self.quick_target == "files" || self.candidates.is_empty() {
+                self.fuzzy_worker.set_items(Arc::default());
+            }
+            let goto = if self.quick_target == "files" {
+                self.quick.set_items(Vec::new());
+                self.quick_ready = false;
+                self.quick_pending = false;
+                Some((
+                    std::mem::take(&mut self.paths),
+                    std::mem::take(&mut self.candidates),
+                ))
+            } else {
+                None
+            };
+            // No new snapshot will replace these arrays once the last root closes.
+            // A large path inventory is expensive to free on the UI thread.
+            if !paths.is_empty() || !candidates.is_empty() || goto.is_some() {
+                std::thread::spawn(move || drop((paths, candidates, goto)));
+            }
+        }
         self.goto_filter = None;
         self.prepared.clear();
         self.recursive_expansion = None;
@@ -1104,6 +1127,14 @@ impl Panels {
         self.directory_pending.clear();
         self.loading.clear();
         self.watched_expanded = false;
+    }
+    fn refresh_goto_after_last_root_closes(&mut self, workspace: &mut Workspace) {
+        if workspace.folders.is_empty()
+            && self.overlay == Some(Overlay::Goto)
+            && self.quick_target == "files"
+        {
+            self.query_quick(workspace);
+        }
     }
     fn reload_expanded(&mut self, workspace: &Workspace) {
         self.directory_pending.extend(self.expanded.iter().cloned());
@@ -6151,6 +6182,7 @@ impl Panels {
         }
         if self.folder_key != workspace.folders {
             self.restart_index(workspace);
+            self.refresh_goto_after_last_root_closes(workspace);
             changed = true;
         }
         if let Some(snapshot) = self.index.as_ref().and_then(Index::poll) {
@@ -10299,6 +10331,36 @@ mod intelligence_tests {
                 && w.editor().text.byte_to_line(w.editor().caret) == 2
         });
     }
+    #[test]
+    fn goto_releases_the_file_snapshot_after_the_last_folder_closes() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("closed.rs"), "fn closed() {}\n").unwrap();
+        let mut workspace = Workspace::new(vel_text::Text::new(), None, None, false).unwrap();
+        let mut panels = Panels::new(&workspace, false);
+        panels
+            .add_folder(&mut workspace, root.path().canonicalize().unwrap())
+            .unwrap();
+        wait(&mut workspace, &mut panels, |_, panels| {
+            panels.file_paths.len() == 1
+        });
+        let files = Arc::downgrade(&panels.file_paths);
+        let candidates = Arc::downgrade(&panels.file_candidates);
+        panels
+            .action(
+                &mut workspace,
+                "show_overlay",
+                &json!({"overlay":"goto","text":"match nothing"}),
+                0..10,
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&panels.paths, &panels.file_paths));
+        panels.close_folder_list(&mut workspace).unwrap();
+        assert!(panels.file_paths.is_empty() && panels.paths.is_empty());
+        wait(&mut workspace, &mut panels, |_, _| {
+            files.upgrade().is_none() && candidates.upgrade().is_none()
+        });
+    }
+
     #[test]
     fn file_at_symbol_previews_the_first_local_picker_result() {
         let root = tempfile::tempdir().unwrap();

@@ -20,12 +20,10 @@ use std::{
 };
 static NEXT_SET: AtomicUsize = AtomicUsize::new(1);
 
-/// Idle machines whose forward and reverse NFAs together have at most this many states
-/// are evicted; larger ones keep their automata and give back only their search cache.
-/// Every machine the twelve-file memory gate project compiles from the bundled
-/// grammars is below it (the largest has 3,935); the bound keeps a pathological user
-/// grammar from being rebuilt after every pause.
+/// Keep unusually expensive NFAs warm longer than the common small ones.
 const EVICT_STATES: usize = 8192;
+/// At the app's five-second cadence, 12 full idle periods is one minute.
+const LARGE_IDLE_PERIODS: u8 = 12;
 /// Every live backend, so one pass can trim them all.
 static BACKENDS: LazyLock<Mutex<Vec<Weak<Shared>>>> = LazyLock::new(Mutex::default);
 /// The background trimmer, when the process enabled one.
@@ -74,7 +72,7 @@ pub struct MultiDfaStats {
     pub evictions: usize,
     /// Search caches handed back by idle trims (the machine stays compiled).
     pub idle_cache_releases: usize,
-    /// Cheap machines removed by idle trims; they compile again on their next use.
+    /// Machines removed by idle trims; they compile again on their next use.
     pub idle_evictions: usize,
     /// ASCII line/context classifications performed.
     pub classifications: u64,
@@ -109,6 +107,17 @@ impl Shared {
             },
         }
     }
+
+    fn trim_pressure(&self) {
+        // A search owns the pool lock for its whole query. Move the table out
+        // under that lock and free it outside the lock so new queries can run.
+        let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let machines = std::mem::take(&mut pool.machines);
+        pool.stats.resident_bytes = 0;
+        pool.prune_sets();
+        drop(pool);
+        drop(machines);
+    }
 }
 type Key = Vec<(String, bool, usize)>;
 #[derive(Debug, Default)]
@@ -125,50 +134,59 @@ struct Pool {
 }
 impl Pool {
     /// One idle pass. A machine unused for one trim period hands back its search
-    /// cache; a small one unused for two is evicted.
+    /// cache; a small one unused for two is evicted, a large one after twelve.
     fn trim_idle(&mut self) -> IdleTrim {
         let since = self.trimmed_at;
         self.trimmed_at = self.clock;
         let mut pending = false;
         let mut freed = 0;
-        let mut evict = Vec::new();
-        for (&id, resident) in &mut self.machines {
+        self.machines.retain(|_, resident| {
             let Some(machine) = &mut resident.machine else {
-                continue;
+                return false;
             };
             if resident.last_used > since {
                 resident.idle_periods = 0;
                 pending = true;
-                continue;
+                return true;
             }
             resident.idle_periods = resident.idle_periods.saturating_add(1);
-            let small = machine.nfa_states() <= EVICT_STATES;
+            let periods = if machine.nfa_states() <= EVICT_STATES {
+                2
+            } else {
+                LARGE_IDLE_PERIODS
+            };
             if resident.idle_periods == 1 {
                 let before = machine.bytes();
                 machine.cache = None;
                 freed += before.saturating_sub(machine.bytes());
                 self.stats.idle_cache_releases += 1;
-                pending |= small;
-            } else if small {
-                evict.push(id);
             }
-        }
-        for id in evict {
-            if let Some(resident) = self.machines.remove(&id) {
-                freed += resident.machine.as_ref().map_or(0, Machine::bytes);
+            if resident.idle_periods >= periods {
+                freed += machine.bytes();
                 self.stats.idle_evictions += 1;
+                false
+            } else {
+                pending = true;
+                true
             }
-        }
+        });
         // Residents are stored inline (2.4 KiB each), so the table of a pool that
         // once held a few hundred machines stays at 0.6 MiB after they all leave.
         if self.machines.capacity() > 4 * self.machines.len().max(16) {
             self.machines.shrink_to_fit();
         }
+        self.prune_sets();
         self.stats.resident_bytes = self.stats.resident_bytes.saturating_sub(freed);
         self.armed = pending;
         IdleTrim {
             pending,
             freed_bytes: freed,
+        }
+    }
+    fn prune_sets(&mut self) {
+        self.sets.retain(|_, set| set.strong_count() != 0);
+        if self.sets.capacity() > 4 * self.sets.len().max(16) {
+            self.sets.shrink_to_fit();
         }
     }
     fn evict_to(&mut self, target: usize) {
@@ -415,14 +433,8 @@ pub struct IdleTrim {
 /// Runs one idle pass over every live backend (see [`enable_idle_trim`]). A backend
 /// busy searching is skipped and counts as pending.
 pub fn trim_idle_machines() -> IdleTrim {
-    let backends: Vec<_> = BACKENDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(Weak::upgrade)
-        .collect();
     let mut total = IdleTrim::default();
-    for backend in backends {
+    for backend in live_backends() {
         let pass = backend.trim_idle();
         total.pending |= pass.pending;
         total.freed_bytes += pass.freed_bytes;
@@ -430,14 +442,37 @@ pub fn trim_idle_machines() -> IdleTrim {
     total
 }
 
+/// Evicts compiled candidate machines regardless of size or last use. Takes
+/// each pool's lock so an in-progress query finishes before its machine leaves.
+pub fn trim_pressure_machines() {
+    for backend in live_backends() {
+        backend.trim_pressure();
+    }
+}
+
+fn live_backends() -> Vec<Arc<Shared>> {
+    BACKENDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect()
+}
+
 /// Starts a background thread that trims idle machines every `period` while any
 /// machine is in use, and calls `after` when a pass freed memory (for example to
 /// return free pages to the system). It sleeps without waking once everything idle is
 /// trimmed, until a search runs again. Machines in use stay warm. A machine unused for
 /// a whole period gives back its search cache, which refills as it searches again; one
-/// unused for two periods is evicted (unless its NFAs exceed 8,192 states) and compiles
-/// again on its next use.
+/// unused for two periods (twelve if its NFAs exceed 8,192 states) is evicted and
+/// compiles again on its next use.
 pub fn enable_idle_trim(period: Duration, after: fn()) {
+    enable_idle_trim_with(period, after, || (false, false));
+}
+
+/// Uses the same parked trimmer for an owner's additional idle caches. Its pass
+/// returns `(pending, freed)`: whether to run again and whether it released memory.
+pub fn enable_idle_trim_with(period: Duration, after: fn(), extra: fn() -> (bool, bool)) {
     TRIMMER.get_or_init(|| {
         std::thread::Builder::new()
             .name("regex-idle-trim".into())
@@ -446,11 +481,12 @@ pub fn enable_idle_trim(period: Duration, after: fn()) {
                     std::thread::park();
                     loop {
                         std::thread::sleep(period);
+                        let (pending, freed) = extra();
                         let pass = trim_idle_machines();
-                        if pass.freed_bytes != 0 {
+                        if freed || pass.freed_bytes != 0 {
                             after();
                         }
-                        if !pass.pending {
+                        if !pending && !pass.pending {
                             break;
                         }
                     }
@@ -460,6 +496,15 @@ pub fn enable_idle_trim(period: Duration, after: fn()) {
             .thread()
             .clone()
     });
+    // Include any caches populated before the app enabled the trimmer.
+    wake_idle_trim();
+}
+
+/// Wakes the existing trimmer after an additional cache becomes resident.
+pub fn wake_idle_trim() {
+    if let Some(trimmer) = TRIMMER.get() {
+        trimmer.unpark();
+    }
 }
 impl MultiDfa {
     /// Creates an independent bounded pool; clones share its machines and limits.
@@ -476,6 +521,10 @@ impl MultiDfa {
     /// One idle pass over this backend alone; see [`trim_idle_machines`].
     pub fn trim_idle(&self) -> IdleTrim {
         self.0.trim_idle()
+    }
+    /// Evicts this backend's machines immediately after any current search finishes.
+    pub fn trim_pressure(&self) {
+        self.0.trim_pressure();
     }
     /// Returns a consistent snapshot of compilation and resident-memory counters.
     pub fn stats(&self) -> MultiDfaStats {
@@ -901,6 +950,48 @@ impl PatternMatcher for MultiSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_machines_expire_after_twelve_idle_periods_and_at_once_on_pressure() {
+        let backend = MultiDfa::new(MultiDfaConfig {
+            minimum_patterns: 1,
+            context_cache_limit: 4 * 1024 * 1024,
+            ..MultiDfaConfig::default()
+        });
+        let set = backend.build(vec![PatternSpec {
+            regex: crate::Regex::new("a[bc]{5000}z".into()),
+            allow_empty: false,
+        }]);
+        let line = format!("a{}z", "b".repeat(5000));
+        let run = || set.find_earliest(&line, 0, &mut SearchCache::default());
+        let expected = run().unwrap();
+        {
+            let pool = backend.0.pool.lock().unwrap();
+            let machine = pool
+                .machines
+                .values()
+                .next()
+                .unwrap()
+                .machine
+                .as_ref()
+                .unwrap();
+            assert!(machine.nfa_states() > EVICT_STATES);
+        }
+        assert!(backend.trim_idle().pending); // Used since the last pass.
+        for i in 1..LARGE_IDLE_PERIODS {
+            assert!(backend.trim_idle().pending, "pass {i}");
+            assert!(backend.stats().resident_bytes > 0);
+        }
+        assert!(!backend.trim_idle().pending);
+        assert_eq!(backend.stats().resident_bytes, 0);
+        assert_eq!(backend.stats().idle_evictions, 1);
+
+        assert_eq!(run().unwrap(), expected);
+        backend.trim_pressure();
+        assert_eq!(backend.stats().resident_bytes, 0);
+        assert_eq!(run().unwrap(), expected);
+        assert_eq!(backend.stats().compilations, 3);
+    }
 
     #[test]
     fn anchored_candidates_preserve_priority_and_exclusions() {

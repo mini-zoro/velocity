@@ -305,7 +305,7 @@ impl SymbolKind {
     }
 }
 /// Metadata-selected name and its original position in one file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedSymbol {
     /// Transformed index name.
     pub name: String,
@@ -335,32 +335,46 @@ pub struct WordStatistics {
 impl WordStatistics {
     /// Tokenizes UTF-8 words, retaining word sequences and trailing punctuation.
     pub fn from_text(text: &str) -> Self {
+        Self::from_text_cancellable(text, &|| false).expect("word scan is not cancellable")
+    }
+
+    pub(crate) fn from_text_cancellable(text: &str, cancelled: &dyn Fn() -> bool) -> Option<Self> {
         let mut out = Self::default();
         for line in text.lines() {
-            let mut words = Vec::new();
+            let mut check_at = 0;
             let mut start = None;
-            for (at, c) in line
+            let (mut previous, mut before_previous) = (None::<&str>, None::<&str>);
+            for (b, c) in line
                 .char_indices()
                 .chain(std::iter::once((line.len(), ' ')))
             {
-                if c.is_alphanumeric() || c == '_' {
-                    start.get_or_insert(at);
-                } else if let Some(start) = start.take() {
-                    words.push((start, at));
+                if b >= check_at {
+                    if cancelled() {
+                        return None;
+                    }
+                    check_at = b.saturating_add(4096);
                 }
-            }
-            for (i, &(a, b)) in words.iter().enumerate() {
+                if c.is_alphanumeric() || c == '_' {
+                    start.get_or_insert(b);
+                    continue;
+                }
+                let Some(a) = start.take() else {
+                    continue;
+                };
                 let word = &line[a..b];
                 *out.words.entry(word.into()).or_default() += 1;
-                for n in [2, 3] {
-                    if i + 1 >= n {
-                        let sequence = words[i + 1 - n..=i]
-                            .iter()
-                            .map(|&(a, b)| line[a..b].into())
-                            .collect();
-                        *out.sequences.entry(sequence).or_default() += 1;
+                if let Some(previous) = previous {
+                    *out.sequences
+                        .entry(vec![previous.into(), word.into()])
+                        .or_default() += 1;
+                    if let Some(before) = before_previous {
+                        *out.sequences
+                            .entry(vec![before.into(), previous.into(), word.into()])
+                            .or_default() += 1;
                     }
                 }
+                before_previous = previous;
+                previous = Some(word);
                 let end = line[b..]
                     .char_indices()
                     .find(|(_, c)| c.is_whitespace() || c.is_alphanumeric() || *c == '_')
@@ -372,7 +386,7 @@ impl WordStatistics {
                 }
             }
         }
-        out
+        Some(out)
     }
 }
 /// Analysis payload accepted by the in-memory index and stored in the journal.
