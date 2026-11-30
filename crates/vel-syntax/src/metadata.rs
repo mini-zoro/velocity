@@ -660,46 +660,94 @@ pub struct Symbol {
 impl MetadataSet {
     /// Extracts contiguous symbol regions, including nested scopes and multiline names.
     pub fn symbols(&self, text: &str, spans: &[ScopedSpan]) -> Result<Vec<Symbol>, MetadataError> {
-        let mut groups: Vec<(Range<usize>, Arc<Metadata>)> = Vec::new();
+        let mut groups = self.symbol_collector();
         for span in spans {
-            let m = self.shared_for(&span.scopes);
-            let flags = |m: &Metadata| {
-                [
-                    m.boolean("showInSymbolList").unwrap_or(false),
-                    m.boolean("showInIndexedSymbolList").unwrap_or(false),
-                    m.boolean("showInIndexedReferenceList").unwrap_or(false),
-                ]
-            };
-            if !flags(&m).iter().any(|b| *b) {
-                continue;
-            }
-            if let Some((range, old)) = groups.last_mut()
-                && range.end == span.range.start
-                && flags(old) == flags(&m)
-                && old.string("symbolTransformation") == m.string("symbolTransformation")
-                && old.string("symbolIndexTransformation") == m.string("symbolIndexTransformation")
-            {
-                range.end = span.range.end;
-                continue;
-            }
-            groups.push((span.range.clone(), m));
+            groups.push(span.range.clone(), &span.scopes, |_| ());
         }
         groups
-            .into_iter()
-            .map(|(range, m)| {
-                let source = text
-                    .get(range.clone())
-                    .ok_or_else(|| MetadataError("symbol range outside UTF-8 text".into()))?;
-                Ok(Symbol {
-                    name: self.transform(&m, false, source)?,
-                    index_name: self.transform(&m, true, source)?,
-                    range,
-                    local: m.boolean("showInSymbolList").unwrap_or(false),
-                    indexed: m.boolean("showInIndexedSymbolList").unwrap_or(false),
-                    reference: m.boolean("showInIndexedReferenceList").unwrap_or(false),
-                })
-            })
+            .finish(text)
+            .map(|symbol| symbol.map(|(s, ())| s))
             .collect()
+    }
+
+    /// Collects only symbol candidates from a stream of finalized, ordered spans.
+    pub fn symbol_collector<T>(&self) -> SymbolCollector<'_, T> {
+        SymbolCollector {
+            metadata: self,
+            groups: Vec::new(),
+        }
+    }
+}
+
+/// Coalesces contiguous spans with the same symbol metadata, without retaining their scopes.
+#[derive(Debug)]
+pub struct SymbolCollector<'a, T> {
+    metadata: &'a MetadataSet,
+    groups: Vec<(Range<usize>, Arc<Metadata>, T)>,
+}
+
+fn symbol_flags(metadata: &Metadata) -> [bool; 3] {
+    [
+        metadata.boolean("showInSymbolList").unwrap_or(false),
+        metadata.boolean("showInIndexedSymbolList").unwrap_or(false),
+        metadata
+            .boolean("showInIndexedReferenceList")
+            .unwrap_or(false),
+    ]
+}
+
+impl<T> SymbolCollector<'_, T> {
+    /// Adds a finalized span. Captures caller data only at the start of a new symbol.
+    pub fn push(
+        &mut self,
+        span: Range<usize>,
+        scopes: &[Scope],
+        start: impl FnOnce(&[Scope]) -> T,
+    ) {
+        let m = self.metadata.shared_for(scopes);
+        let flags = symbol_flags(&m);
+        if !flags.iter().any(|b| *b) {
+            return;
+        }
+        if let Some((range, old, _)) = self.groups.last_mut()
+            && range.end == span.start
+            && (Arc::ptr_eq(old, &m)
+                || (symbol_flags(old) == flags
+                    && old.string("symbolTransformation") == m.string("symbolTransformation")
+                    && old.string("symbolIndexTransformation")
+                        == m.string("symbolIndexTransformation")))
+        {
+            range.end = span.end;
+            return;
+        }
+        self.groups.push((span, m, start(scopes)));
+    }
+
+    /// Transforms the final symbol names and yields them with their starting-span data.
+    pub fn finish<'a>(
+        self,
+        text: &'a str,
+    ) -> impl Iterator<Item = Result<(Symbol, T), MetadataError>>
+    where
+        Self: 'a,
+    {
+        self.groups.into_iter().map(move |(range, m, start)| {
+            let source = text
+                .get(range.clone())
+                .ok_or_else(|| MetadataError("symbol range outside UTF-8 text".into()))?;
+            let [local, indexed, reference] = symbol_flags(&m);
+            Ok((
+                Symbol {
+                    name: self.metadata.transform(&m, false, source)?,
+                    index_name: self.metadata.transform(&m, true, source)?,
+                    range,
+                    local,
+                    indexed,
+                    reference,
+                },
+                start,
+            ))
+        })
     }
 }
 

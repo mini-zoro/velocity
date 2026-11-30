@@ -881,6 +881,11 @@ impl InterpreterState {
         !self.branch_points.is_empty()
     }
 
+    /// The earliest zero-based line a subsequent parse can still revise.
+    pub(crate) fn first_speculative_line(&self) -> Option<usize> {
+        self.branch_points.iter().map(|bp| bp.line_number).min()
+    }
+
     pub(crate) fn relocate(&mut self, next_line: usize) -> bool {
         if self.is_speculative() && self.line_number != next_line {
             return false;

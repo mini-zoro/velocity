@@ -771,6 +771,7 @@
     "Preparing project index…": "正在准备项目索引…",
     "No project index. Open a folder and enable index_files.": "没有项目索引。请打开文件夹并启用 index_files。",
     "{percent}%  {files} files, {cached} cached, {pending} pending, {skipped} skipped": "{percent}%  {files} 个文件，{cached} 个已缓存，{pending} 个待处理，{skipped} 个已跳过",
+    "Skipped symbols (minified or long lines): {files} files": "因压缩或长行跳过符号索引：{files} 个文件",
     "Indexing {percent}%": "正在建立索引 {percent}%",
     "Input": "输入",
     "Ignored": "已忽略",

@@ -353,7 +353,7 @@ impl Intelligence {
         let settings = &workspace.settings;
         // View-local changes do not restart indexing. Only index settings, roots and resource identities do.
         let key = format!(
-            "{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{:?}:{:?}",
+            "{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{:?}:{:?}:{:?}:{:?}",
             workspace.folders,
             settings.bool("index_files", true),
             settings.usize("index_workers", 0),
@@ -363,6 +363,8 @@ impl Intelligence {
             settings.get("index_include_patterns"),
             workspace.resource_revision,
             settings.usize("index_max_file_size", 2 * 1024 * 1024),
+            settings.get("large_file.long_line_bytes"),
+            settings.get("large_file.max_highlight_line_bytes"),
             Arc::as_ptr(&workspace.catalog),
             Arc::as_ptr(&workspace.assets)
         );
@@ -737,6 +739,7 @@ impl Intelligence {
     }
 }
 pub(crate) fn index_options(settings: &vel_config::settings::Settings) -> IndexOptions {
+    let large = crate::large::rules(settings);
     IndexOptions {
         index_workers: settings.usize("index_workers", 0),
         index_exclude_patterns: patterns(settings, "index_exclude_patterns"),
@@ -744,6 +747,8 @@ pub(crate) fn index_options(settings: &vel_config::settings::Settings) -> IndexO
         index_exclude_gitignore: settings.bool("index_exclude_gitignore", true),
         index_skip_unknown_extensions: settings.bool("index_skip_unknown_extensions", true),
         max_file_size: settings.usize("index_max_file_size", 2 * 1024 * 1024) as u64,
+        long_line_bytes: large.long_line_bytes,
+        max_highlight_line_bytes: large.max_highlight_line_bytes,
         ..IndexOptions::default()
     }
 }
@@ -1157,6 +1162,13 @@ pub fn status_text_localized(
             ],
         ));
         output.push('\n');
+        if status.skipped_symbols_minified != 0 {
+            output.push_str(&vel_i18n::format_named(
+                &labels.minified,
+                &[("files", status.skipped_symbols_minified.to_string())],
+            ));
+            output.push('\n');
+        }
         for line in &status.logs {
             output.push_str(line);
             output.push('\n');

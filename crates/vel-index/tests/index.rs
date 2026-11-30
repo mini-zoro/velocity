@@ -61,6 +61,33 @@ fn options(cache: &Path) -> IndexOptions {
 }
 
 #[test]
+fn a_long_line_anywhere_in_a_file_keeps_words_but_skips_all_symbols() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let minified = format!("fn omitted\r\n{}last_word", "word+".repeat(15_000));
+    std::fs::write(root.path().join("minified.fix"), minified).unwrap();
+    std::fs::write(root.path().join("regular.fix"), "fn kept\r\n").unwrap();
+    let index = ProjectIndex::open(
+        root.path(),
+        set(),
+        Arc::new(MetadataSet::new()),
+        options(cache.path()),
+    )
+    .unwrap();
+    index.flush().unwrap();
+    let status = index.status();
+    assert_eq!(status.indexed_files, 2);
+    assert_eq!(status.skipped_symbols_minified, 1);
+    assert!(index.lookup_definition("omitted").is_empty());
+    assert_eq!(index.lookup_definition("kept").len(), 1);
+    let shared = index.shared_index();
+    let words = shared.read().unwrap();
+    assert_eq!(words.word_count("word"), 15_000);
+    assert_eq!(words.word_count("last_word"), 1);
+    assert_eq!(words.word_count("omitted"), 1);
+}
+
+#[test]
 fn repository_parent_ignores_and_index_directory_names_apply_in_root_and_subproject() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");

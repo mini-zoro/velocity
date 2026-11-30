@@ -15,7 +15,7 @@ pub use service::{IndexOptions, IndexStatus, ProjectIndex};
 mod temporary;
 use std::{path::Path, sync::Arc};
 pub use temporary::sweep_stale;
-use vel_syntax::{MetadataSet, SyntaxSet};
+use vel_syntax::{MetadataSet, ParsingError, SyntaxReference, SyntaxSet, indent::ScopeVisitError};
 /// Indexing, cache, resource or syntax error.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -25,6 +25,9 @@ pub enum Error {
     /// Invalid exclusion pattern or parse/metadata error.
     #[error("index analysis: {0}")]
     Analysis(String),
+    /// A project or a newer file revision superseded this task.
+    #[error("index analysis cancelled")]
+    Cancelled,
 }
 /// Extracts corrected definitions/references and context-aware statistics from UTF-8 source.
 /// Unknown syntaxes yield words only. Disk size/binary filtering is the service's responsibility.
@@ -34,40 +37,63 @@ pub fn analyze(
     syntaxes: &Arc<SyntaxSet>,
     metadata: &MetadataSet,
 ) -> Result<FileAnalysis, Error> {
-    let mut result = FileAnalysis {
-        words: WordStatistics::from_text(source),
-        ..FileAnalysis::default()
-    };
-    let Some(syntax) = vel_highlight::detect_syntax(
+    let syntax = vel_highlight::detect_syntax(
         syntaxes,
         &path.to_string_lossy(),
         source.lines().next().unwrap_or(""),
         None,
-    ) else {
+    );
+    analyze_source(source, syntaxes, syntax, metadata, || false)
+}
+
+fn analyze_source(
+    source: &str,
+    syntaxes: &SyntaxSet,
+    syntax: Option<&SyntaxReference>,
+    metadata: &MetadataSet,
+    cancelled: impl Fn() -> bool,
+) -> Result<FileAnalysis, Error> {
+    let mut result = FileAnalysis {
+        words: WordStatistics::from_text_cancellable(source, &cancelled).ok_or(Error::Cancelled)?,
+        ..FileAnalysis::default()
+    };
+    let Some(syntax) = syntax else {
         return Ok(result);
     };
-    let spans =
-        vel_syntax::indent::scoped_spans(syntaxes, syntax, source).map_err(Error::Analysis)?;
-    let symbols = metadata
-        .symbols(source, &spans)
-        .map_err(|e| Error::Analysis(e.to_string()))?;
-    let mut line_starts = vec![0];
-    line_starts.extend(source.match_indices('\n').map(|(i, _)| i + 1));
-    for symbol in symbols {
+    let mut symbols = metadata.symbol_collector();
+    vel_syntax::indent::visit_scopes(
+        syntaxes,
+        syntax,
+        source,
+        Some(&cancelled),
+        |row, line_start, range, scopes| {
+            let column = range.start - line_start;
+            symbols.push(range, scopes, |scopes| {
+                (row, column, SymbolKind::from_scopes(scopes))
+            });
+        },
+    )
+    .map_err(|error| match error {
+        ScopeVisitError::Parse(ParsingError::Cancelled) => Error::Cancelled,
+        _ => Error::Analysis(error.to_string()),
+    })?;
+    for symbol in symbols.finish(source) {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let (symbol, (row, column, kind)) = symbol.map_err(|e| Error::Analysis(e.to_string()))?;
         if !symbol.indexed && !symbol.reference {
             continue;
         }
-        let row = line_starts.partition_point(|&at| at <= symbol.range.start) - 1;
-        let span = spans.get(spans.partition_point(|span| span.range.end <= symbol.range.start));
         let n = |n: usize| {
             u32::try_from(n).map_err(|_| Error::Analysis("file coordinates exceed 4 GiB".into()))
         };
         result.symbols.push(IndexedSymbol {
             name: symbol.index_name,
             row: n(row)?,
-            column: n(symbol.range.start - line_starts[row])?,
+            column: n(column)?,
             range: n(symbol.range.start)?..n(symbol.range.end)?,
-            kind: span.map_or(SymbolKind::Other, |s| SymbolKind::from_scopes(&s.scopes)),
+            kind,
             definition: symbol.indexed,
             reference: symbol.reference,
         });

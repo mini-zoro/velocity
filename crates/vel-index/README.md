@@ -50,14 +50,20 @@ When watching is enabled, 500 ms metadata checks supplement notify, including si
 registrations, file changes, directory changes and ignore-file updates. Absolute buffer paths
 under the original root alias map to its canonical root without UI-thread file I/O.
 
-`index_workers == 0` chooses up to eight available cores. Workers use macOS utility QoS. Paths are
-walked with ignore, without following symlinks; exclusions match project-relative paths,
+`index_workers == 0` chooses up to eight available cores. Workers use macOS utility QoS. All
+workers and project roots share a 16 MiB budget for in-flight source buffers. A larger allowed
+file runs alone; waiting tasks hold no source buffer. The budget does not limit the finished index.
+Paths are walked with ignore, without following symlinks; exclusions match project-relative paths,
 basenames and ancestors. `.gitignore`/global git excludes obey `index_exclude_gitignore`;
 `.ignore` stays active. Unknown syntaxes, NUL/invalid UTF-8 and files above `max_file_size`
-(default 2 MiB) are skipped. Detection includes first-line matches. Explicit buffer updates use
-the same exclusions and limits. Cancellation invalidates the service immediately and workers
-stop between files; a current parser/regex call is cooperative. Cache replay checks cancellation between records
-and preserves the untouched journal when cancelled. Drop never joins a slow parser.
+(default 2 MiB) are skipped. Detection includes first-line matches. Files with a line at or above
+`large_file.long_line_bytes` (16 KiB by default), or beyond `large_file.max_highlight_line_bytes`,
+still contribute words, sequences and punctuation, but not symbols. The Indexing Status window
+counts these words-only analyses separately. Explicit buffer updates use the same limits.
+Workers check for project closure and superseded file revisions during reads, word extraction and
+parsing. A regex call already running finishes before the parser can stop. Cache replay checks
+cancellation between records and preserves the untouched journal when cancelled. Drop never joins
+a slow parser.
 
 The cache defaults to the platform user's cache directory (`Library/Caches/velocity/index` on
 macOS), with an override in `IndexOptions::cache_dir`. Its key includes the canonical project,
@@ -70,8 +76,9 @@ Journal space and interned retired names/sequence keys are reclaimed on cache re
 than on every edit. Changes that preserve both file length and modification timestamp require
 an explicit `reindex_file`; this is also the fallback when notify is unavailable.
 
-`Index` is the device-free in-memory API. `analyze()` applies all branch corrections before
-metadata extraction, honoring `showInIndexedSymbolList`, `symbolIndexTransformation` and
+`Index` is the device-free in-memory API. `analyze()` streams finalized scopes into the symbol
+collector, buffering only the lines a speculative branch can still revise. It honors
+`showInIndexedSymbolList`, `symbolIndexTransformation` and
 `showInIndexedReferenceList`. `replace_file()` accepts an owned analysis and removes prior file
 contributions. Exact queries follow interned name postings. Fuzzy queries use bounded top-K
 heaps, safe character masks, query-local common-prefix scoring, and up to eight scoring threads

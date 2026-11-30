@@ -1,7 +1,9 @@
 //! Metadata-driven reindentation. Coordinates and output are UTF-8; tab stops are explicit.
 use crate::{
-    MetadataSet, ScopeStack, ScopedSpan, SyntaxReference, SyntaxSet, parser::InterpreterState,
+    MetadataSet, ParsingError, Scope, ScopeOperations, ScopeStack, ScopedSpan, SyntaxReference,
+    SyntaxSet, parser::InterpreterState,
 };
+use std::{collections::VecDeque, ops::Range};
 
 /// Indentation style used by the reindent command.
 #[derive(Debug, Clone, Copy)]
@@ -46,42 +48,91 @@ pub fn scoped_spans(
     syntax: &SyntaxReference,
     text: &str,
 ) -> Result<Vec<ScopedSpan>, String> {
-    let lines: Vec<_> = text.split_inclusive('\n').collect();
-    let mut ops = vec![Vec::new(); lines.len()];
-    let mut state = InterpreterState::new(syntax);
-    for (row, line) in lines.iter().enumerate() {
-        let output = state.parse_line(line, set).map_err(|e| e.to_string())?;
-        ops[row] = output.ops;
-        for (n, corrected) in output.replayed {
-            if let Some(old) = n.checked_sub(1).and_then(|n| ops.get_mut(n)) {
-                *old = corrected;
-            }
-        }
-    }
-    let mut stack = ScopeStack::new();
     let mut out = Vec::new();
+    visit_scopes(set, syntax, text, None, |_, _, range, scopes| {
+        out.push(ScopedSpan {
+            range,
+            scopes: scopes.to_vec(),
+        });
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// An error walking finalized syntax scopes.
+#[derive(Debug, thiserror::Error)]
+pub enum ScopeVisitError {
+    /// Parser error or cancellation.
+    #[error(transparent)]
+    Parse(#[from] ParsingError),
+    /// A scope operation could not be applied to the stack.
+    #[error(transparent)]
+    Scope(#[from] vel_scope::ScopeError),
+}
+
+/// Visits finalized spans in byte order without copying their stacks. The callback receives the
+/// zero-based row, its starting byte, the span range and its borrowed stack. Only lines that
+/// can still be revised by a branch (bounded by the interpreter's rewind limit) are buffered.
+pub fn visit_scopes(
+    set: &SyntaxSet,
+    syntax: &SyntaxReference,
+    text: &str,
+    cancelled: Option<&dyn Fn() -> bool>,
+    mut visit: impl FnMut(usize, usize, Range<usize>, &[Scope]),
+) -> Result<(), ScopeVisitError> {
+    let mut state = InterpreterState::new(syntax);
+    let mut pending: VecDeque<ScopeOperations> = VecDeque::new();
+    let mut lines = text.split_inclusive('\n');
+    let mut first = 0;
+    let mut stack = ScopeStack::new();
     let mut offset = 0;
-    for (line, ops) in lines.iter().zip(ops) {
+    let mut scratch = Vec::new();
+    let mut emit = |row, ops: &mut ScopeOperations| -> Result<(), ScopeVisitError> {
+        if cancelled.is_some_and(|check| check()) {
+            return Err(ParsingError::Cancelled.into());
+        }
+        let line = lines.next().expect("parsed line");
         let mut at = 0;
-        for (byte, op) in ops {
+        for (byte, op) in ops.drain(..) {
             if byte > at {
-                out.push(ScopedSpan {
-                    range: offset + at..offset + byte,
-                    scopes: stack.as_slice().to_vec(),
-                });
+                visit(row, offset, offset + at..offset + byte, stack.as_slice());
             }
-            stack.apply(&op).map_err(|e| e.to_string())?;
+            stack.apply(&op)?;
             at = byte;
         }
         if at < line.len() {
-            out.push(ScopedSpan {
-                range: offset + at..offset + line.len(),
-                scopes: stack.as_slice().to_vec(),
-            });
+            visit(
+                row,
+                offset,
+                offset + at..offset + line.len(),
+                stack.as_slice(),
+            );
         }
         offset += line.len();
+        Ok(())
+    };
+    for (row, line) in text.split_inclusive('\n').enumerate() {
+        let output = state.parse_line_reusing(line, set, scratch, cancelled)?;
+        pending.push_back(output.ops);
+        for (n, corrected) in output.replayed {
+            // A line can be replayed more than once. As in a whole-file parse,
+            // the last correction for it is the one we keep.
+            pending[n - 1 - first] = corrected;
+        }
+        scratch = Vec::new();
+        let stable_end = state.first_speculative_line().unwrap_or(row + 1);
+        while first < stable_end {
+            let mut ops = pending.pop_front().expect("finalized line");
+            emit(first, &mut ops)?;
+            scratch = ops;
+            first += 1;
+        }
     }
-    Ok(out)
+    // At EOF there won't be another fail, even if a branch is still open.
+    for (row, mut ops) in (first..).zip(pending) {
+        emit(row, &mut ops)?;
+    }
+    Ok(())
 }
 /// Reindents complete lines using scope-selected patterns and lexical bracket balancing.
 /// Literal leading whitespace is kept byte-for-byte. Otherwise existing whitespace is used by

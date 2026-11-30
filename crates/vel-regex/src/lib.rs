@@ -16,7 +16,8 @@ mod identifier_guard;
 mod multi;
 mod perl;
 pub use multi::{
-    IdleTrim, MultiDfa, MultiDfaConfig, MultiDfaStats, enable_idle_trim, trim_idle_machines,
+    IdleTrim, MultiDfa, MultiDfaConfig, MultiDfaStats, enable_idle_trim, enable_idle_trim_with,
+    trim_idle_machines, trim_pressure_machines, wake_idle_trim,
 };
 pub use perl::{PerlMatcher, PerlRegex};
 #[cfg(feature = "profile")]

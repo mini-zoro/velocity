@@ -6,7 +6,7 @@
 //! A workload runs once to warm bounded caches, then many times; the steady state may
 //! not grow by more than a small slack, whatever the per-iteration peak was.
 use super::*;
-use crate::alloc_count::{allocation_calls, live_bytes};
+use crate::alloc_count::{allocation_calls, live_bytes, peak_bytes, reset_peak};
 use vel_text::Text;
 
 pub(super) const MIB: isize = 1024 * 1024;
@@ -537,6 +537,91 @@ fn wait_until(a: &mut App, what: &str, ready: impl Fn(&App) -> bool) {
 /// Every project folder has an index that is neither loading nor scanning.
 fn index_idle(a: &App) -> bool {
     a.panels.intel.projects.len() == a.workspace.folders.len() && !a.panels.intel.busy()
+}
+
+#[test]
+#[ignore = "memory soak: run alone with --ignored --test-threads=1"]
+fn memory_soak_project_bundle_add_close_returns_to_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("Fixture.app");
+    let resources = root.join("Contents/Resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    for i in 0..300 {
+        let (ext, content) = match i % 4 {
+            0 => (
+                "js",
+                format!("export function bundleItem{i}(value) {{\n  return value?.name ?? 'alpha';\n}}\n"),
+            ),
+            1 => ("json", "{\n  \"name\": \"asset\",\n  \"ids\": [1, 2, 3]\n}\n".into()),
+            2 => (
+                "html",
+                "<!doctype html>\n<style>.asset { display: none; }</style>\n<script>function page() { return 'asset'; }</script>\n<h1>Asset</h1>\n".into(),
+            ),
+            _ => ("css", ".asset:hover {\n  color: #123abc;\n  display: grid;\n}\n".into()),
+        };
+        std::fs::write(resources.join(format!("asset{i}.{ext}")), content).unwrap();
+    }
+    {
+        let item = "\"alpha bravo charlie delta echo foxtrot golf hotel\",17,0,true,null,";
+        let line = format!(
+            "function minifiedBundleItem(){{return [{}0];}}",
+            item.repeat(1_500_000 / item.len())
+        );
+        for i in 0..4 {
+            std::fs::write(resources.join(format!("min{i}.js")), &line).unwrap();
+        }
+    }
+    std::fs::write(resources.join("blob.bin"), vec![0; 512 * 1024]).unwrap();
+
+    let mut a = app();
+    a.trim_memory(memory::Trim::Pressure);
+    let base = settled(&mut a);
+    let mut first_close = None;
+    for round in 1..=5 {
+        reset_peak();
+        named(&mut a, "add_folder", json!({"dir": root}));
+        wait_until(&mut a, "bundle indexed", |a| {
+            a.panels.intel.projects.len() == 1 && index_idle(a)
+        });
+        let index = &a.panels.intel.projects[0].index;
+        let status = index.status();
+        assert_eq!(status.indexed_files, 304, "{status:?}");
+        assert_eq!(status.skipped_files, 1, "{status:?}");
+        assert_eq!(status.skipped_symbols_minified, 4, "{status:?}");
+        assert_eq!(index.lookup_definition("bundleItem0").len(), 1);
+        assert!(index.lookup_definition("minifiedBundleItem").is_empty());
+        assert_eq!(
+            index
+                .shared_index()
+                .read()
+                .unwrap()
+                .word_count("minifiedBundleItem"),
+            4
+        );
+        let peak = peak_bytes() - base;
+        eprintln!(
+            "bundle cycle {round}: peak +{:.2} MiB",
+            peak as f64 / MIB as f64
+        );
+        // About twice the measured 12.5 MiB peak on macOS. Before streaming
+        // and the words-only guard the same fixture peaked above 100 MiB.
+        assert!(peak <= 26 * MIB, "bundle heap peak too high: {peak} bytes");
+
+        named(&mut a, "close_folder_list", json!({}));
+        wait_until(&mut a, "bundle closed", |a| {
+            a.workspace.folders.is_empty() && index_idle(a)
+        });
+        settled(&mut a);
+        a.trim_memory(memory::Trim::Pressure);
+        let after = settled(&mut a);
+        assert_flat("bundle closed under pressure", base, after, 3 * MIB);
+        assert_flat(
+            "bundle close growth",
+            *first_close.get_or_insert(after),
+            after,
+            MIB,
+        );
+    }
 }
 
 /// A project directory with a `.sublime-project` and `files` Rust and Markdown files,

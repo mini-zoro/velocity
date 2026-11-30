@@ -215,6 +215,7 @@ pub(crate) struct IndexLabels {
     pub inactive: Cow<'static, str>,
     pub enable: Cow<'static, str>,
     pub progress: Cow<'static, str>,
+    pub minified: Cow<'static, str>,
 }
 
 impl IndexLabels {
@@ -228,6 +229,7 @@ impl IndexLabels {
             progress: tr.tr(
                 "{percent}%  {files} files, {cached} cached, {pending} pending, {skipped} skipped",
             ),
+            minified: tr.tr("Skipped symbols (minified or long lines): {files} files"),
         }
     }
 }

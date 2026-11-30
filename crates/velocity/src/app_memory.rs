@@ -59,7 +59,7 @@ impl App {
         sizes.images += self.workspace.themes.ui.borrow_mut().trim_caches() as u64;
         sizes.find = self.panels.trim_find_caches(&self.workspace, pressure) as u64;
         if pressure {
-            vel_syntax::trim_regex_caches();
+            vel_syntax::trim_syntax_pressure();
         }
         sizes
     }
