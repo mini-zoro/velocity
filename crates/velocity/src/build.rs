@@ -369,6 +369,11 @@ impl Builds {
             }
         }
     }
+    #[cfg(test)]
+    pub(crate) fn append_stdout_for_test(&mut self, panels: &mut Panels, text: &str) {
+        self.append_output(panels, Stream::Stdout, text);
+        self.retain_output(panels);
+    }
     fn append_output(&mut self, panels: &mut Panels, stream: Stream, text: &str) {
         self.received_lines += text.matches('\n').count();
         let displayed = if self.discard_partial_line {

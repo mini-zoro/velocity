@@ -647,6 +647,12 @@ impl Editor {
                 self.buffer.change_id(),
                 changes.clone(),
                 self.preferences.tab_size,
+                self.buffer
+                    .view(self.id)
+                    .sel()
+                    .primary()
+                    .expect("selection")
+                    .b,
             );
             if let Some((overview, guides)) = overview {
                 language.minimap = overview;

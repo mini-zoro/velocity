@@ -1148,6 +1148,7 @@ impl Panels {
     ) {
         self.show_console = false;
         let mut editor = crate::editor::Editor::new(vel_text::Text::new());
+        editor.use_output_policy();
         editor.theme = workspace.themes.ui.clone();
         editor.settings = workspace.editor().settings.clone();
         for (key, value) in [
@@ -1160,15 +1161,9 @@ impl Panels {
             ("rulers", json!([])),
             ("draw_centered", json!(false)),
             ("scroll_past_end", json!(false)),
-            // Output grows by megabytes. Pin the large-document policy (it would change the
-            // minimap sampling every 10,000 lines and the highlighting mode at long lines),
-            // because each policy change rebuilds the language and re-wraps every retained
-            // line; nothing here is spell checked, diffed or shown in a minimap anyway.
-            ("spell_check", json!(false)),
+            // No minimap is shown. Keep policy identity stable as retention moves the
+            // window through different line counts, without resetting the highlighter.
             ("large_file.enable_minimap", json!(true)),
-            ("large_file.enable_highlighting", json!(true)),
-            ("large_file.enable_spell_check", json!(true)),
-            ("large_file.enable_diff", json!(true)),
         ] {
             editor
                 .settings
@@ -1214,6 +1209,7 @@ impl Panels {
     }
     pub(crate) fn clear_output(&mut self) {
         self.output.clear();
+        self.shrink_output();
         self.build_input_echo.clear();
         self.output_ui.clear();
         self.indexing_output = false;
@@ -1263,9 +1259,16 @@ impl Panels {
             !text.is_empty()
         });
         self.output.replace_range(..removed, &message);
+        self.shrink_output();
         self.trim_output_prefix(removed, message.len());
         self.output_ui.insert(0, (0, message));
         self.output_ui_revision = None;
+    }
+    fn shrink_output(&mut self) {
+        let len = self.output.len();
+        if self.output.capacity() > 2 * len + (1 << 20) {
+            self.output.shrink_to(len + len / 4);
+        }
     }
     pub(super) fn refresh_output_locale(&mut self, tr: &vel_i18n::Translator) {
         if self.index_labels_revision != Some(tr.revision()) {
@@ -1328,6 +1331,9 @@ impl Panels {
         let Some(editor) = self.output_editor.as_mut() else {
             return false;
         };
+        if self.panel != Some(Panel::Output) || self.show_console {
+            editor.layout.borrow_mut().discard_wrap_geometry();
+        }
         let changed = editor.poll_language();
         if !pending {
             return changed;
@@ -4285,7 +4291,13 @@ impl Panels {
         self.extra_candidates = Arc::new(
             self.extra_paths
                 .iter()
-                .map(|path| fuzzy::Candidate::new(vel_config::paths::display(path)))
+                .map(|path| {
+                    if workspace.folders.iter().any(|f| path.starts_with(&f.path)) {
+                        vel_search::project::file_candidate(&workspace.folders, path)
+                    } else {
+                        fuzzy::Candidate::new(vel_config::paths::display(path))
+                    }
+                })
                 .collect(),
         );
         self.file_recency = workspace
@@ -4317,6 +4329,11 @@ impl Panels {
         self.paths
             .get(index)
             .or_else(|| self.extra_paths.get(index.saturating_sub(self.paths.len())))
+    }
+    pub(crate) fn goto_has_indexed_file(&self, path: &Path) -> bool {
+        self.file_paths
+            .binary_search_by(|p| p.as_path().cmp(path))
+            .is_ok()
     }
     fn goto_path_detail(path: &Path, folders: &[Folder], home: Option<&Path>) -> String {
         if let Some((folder, relative)) = folders
@@ -8042,10 +8059,7 @@ impl Panels {
                 vel_config::settings::Layer::DistractionFree,
             ] {
                 if editor.settings.layer(source) != settings.layer(source) {
-                    editor
-                        .settings
-                        .replace(source, Value::Object(settings.layer(source).clone()))
-                        .expect("settings object");
+                    editor.settings.share_layer_from(source, settings);
                 }
             }
             editor.sync();
@@ -10359,6 +10373,16 @@ mod intelligence_tests {
         wait(&mut workspace, &mut panels, |_, _| {
             files.upgrade().is_none() && candidates.upgrade().is_none()
         });
+        panels
+            .action(
+                &mut workspace,
+                "show_overlay",
+                &json!({"overlay":"goto","text":"closed.rs"}),
+                0..10,
+            )
+            .unwrap();
+        wait(&mut workspace, &mut panels, |_, p| !p.ranking_pending());
+        assert!(panels.quick.items.is_empty());
     }
 
     #[test]

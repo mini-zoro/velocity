@@ -235,6 +235,7 @@ struct Word {
 }
 #[derive(Debug, Clone)]
 enum Positions {
+    One(usize),
     Narrow(Vec<u32>),
     Wide(Vec<usize>),
 }
@@ -246,6 +247,13 @@ impl Default for Positions {
 impl Positions {
     fn push(&mut self, offset: usize) {
         match self {
+            Self::One(first) => {
+                *self = match (u32::try_from(*first), u32::try_from(offset)) {
+                    (Ok(a), Ok(b)) => Self::Narrow(vec![a, b]),
+                    _ => Self::Wide(vec![*first, offset]),
+                };
+            }
+            Self::Narrow(positions) if positions.is_empty() => *self = Self::One(offset),
             Self::Narrow(positions) => {
                 if let Ok(offset) = u32::try_from(offset) {
                     positions.push(offset);
@@ -262,6 +270,7 @@ impl Positions {
 
     fn len(&self) -> usize {
         match self {
+            Self::One(_) => 1,
             Self::Narrow(positions) => positions.len(),
             Self::Wide(positions) => positions.len(),
         }
@@ -269,6 +278,7 @@ impl Positions {
 
     fn bytes(&self) -> usize {
         match self {
+            Self::One(_) => 0,
             Self::Narrow(positions) => positions.capacity() * size_of::<u32>(),
             Self::Wide(positions) => positions.capacity() * size_of::<usize>(),
         }
@@ -286,6 +296,7 @@ impl Positions {
                 .unwrap_or(usize::MAX)
         }
         match self {
+            Self::One(offset) => offset.abs_diff(point),
             Self::Narrow(positions) => nearest(positions, point, |&p| p as usize),
             Self::Wide(positions) => nearest(positions, point, |&p| p),
         }
@@ -313,56 +324,177 @@ mod positions_tests {
         assert_eq!(positions.distance(boundary + 3), 1);
     }
 }
-/// Prepared current/other-buffer word source. Build on a snapshot publisher/worker, then reuse
-/// it across queries. Position lists support logarithmic nearest-caret scoring.
-#[derive(Debug, Clone, Default)]
-pub struct BufferWords {
+#[derive(Debug, Default)]
+struct WordIndex {
+    indexed: Option<(ChangeId, Range<usize>)>,
     words: BTreeMap<String, Word>,
 }
+
+/// Prepared current/other-buffer word source. Readers share the document's one index;
+/// the worker replaces its contents in place, after dropping the previous payload.
+#[derive(Debug, Default)]
+pub struct BufferWords {
+    live: bool,
+    index: RwLock<WordIndex>,
+}
 impl BufferWords {
+    /// At this size, complete from the caret's neighborhood instead of the entire document.
+    pub const WINDOW_THRESHOLD: usize = 8 * 1024 * 1024;
+    const RADIUS: usize = 128 * 1024;
+
+    /// An initially empty, replaceable source shared across a document's versions and views.
+    pub fn for_document() -> Self {
+        Self {
+            live: true,
+            ..Self::default()
+        }
+    }
+
     /// Prepared vocabulary and occurrence payload, excluding B-tree node overhead.
     pub fn estimated_storage_bytes(&self) -> usize {
-        self.words
+        self.index
+            .read()
+            .unwrap()
+            .words
             .iter()
             .map(|(key, word)| {
                 size_of::<(String, Word)>() + key.capacity() + word.positions.bytes()
             })
             .sum()
     }
-    /// Tokenizes complete rope lines without flattening the buffer.
+    /// Tokenizes an immutable snapshot, without flattening its lines.
     pub fn new(text: &Text) -> Self {
-        let mut words: BTreeMap<String, Word> = BTreeMap::new();
-        let mut offset = 0;
-        for line in text.lines() {
-            let line = line.to_string();
+        let mut source = Self::default();
+        let index = source.index.get_mut().unwrap();
+        Self::tokenize(&mut index.words, text, 0..text.len_bytes(), || false);
+        source
+    }
+
+    /// A UI-side readiness check that never waits for a rebuild. Typing may use
+    /// a stale source; explicit completion in a normal file can wait for exact words.
+    pub fn ready(&self, exact: Option<ChangeId>) -> bool {
+        self.index.try_read().is_ok_and(|index| {
+            index
+                .indexed
+                .as_ref()
+                .is_some_and(|(v, _)| exact.is_none_or(|e| *v == e))
+        })
+    }
+
+    /// Updates the live word source on a worker. Newer snapshots cannot be overwritten by
+    /// an old query, and readers never hold a detached copy while we build a replacement.
+    pub fn refresh(
+        &self,
+        text: &Text,
+        version: ChangeId,
+        caret: usize,
+        cancel: impl Fn() -> bool,
+    ) -> bool {
+        debug_assert!(self.live);
+        let len = text.len_bytes();
+        let caret = caret.min(len);
+        let range = if len < Self::WINDOW_THRESHOLD {
+            0..len
+        } else {
+            text.floor_char_boundary(caret.saturating_sub(Self::RADIUS))
+                ..text.floor_char_boundary(caret.saturating_add(Self::RADIUS).min(len))
+        };
+        let usable = |index: &WordIndex| {
+            index.indexed.as_ref().is_some_and(|(old, covered)| {
+                *old > version
+                    || (*old == version
+                        && (covered.start == 0 || caret >= covered.start + Self::RADIUS / 2)
+                        && (covered.end == len
+                            || caret <= covered.end.saturating_sub(Self::RADIUS / 2)))
+            })
+        };
+        if cancel() {
+            return false;
+        }
+        if usable(&self.index.read().unwrap()) {
+            return !cancel();
+        }
+        let mut index = self.index.write().unwrap();
+        if cancel() {
+            return false;
+        }
+        if usable(&index) {
+            return true;
+        }
+        *index = WordIndex::default();
+        if !Self::tokenize(&mut index.words, text, range.clone(), &cancel) {
+            index.words.clear();
+            return false;
+        }
+        index.indexed = Some((version, range));
+        true
+    }
+
+    fn tokenize(
+        words: &mut BTreeMap<String, Word>,
+        text: &Text,
+        range: Range<usize>,
+        cancel: impl Fn() -> bool,
+    ) -> bool {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut add = |key: &str, at, next| {
+            let word = match words.get_mut(key) {
+                Some(word) => word,
+                None => words.entry(key.into()).or_default(),
+            };
+            word.positions.push(at);
+            word.followed_by_space += usize::from(next == ' ');
+        };
+        let mut offset = range.start;
+        let mut spanning = String::new();
+        // A bounded window may start or end inside an identifier. Do not invent
+        // completions from those fragments; keep real words crossing rope leaves.
+        let mut skip = offset > 0 && is_word(text.char_at(text.floor_char_boundary(offset - 1)));
+        for chunk in text.slice(range.clone()).chunks() {
+            if cancel() {
+                return false;
+            }
             let mut start = None;
-            for (at, c) in line
-                .char_indices()
-                .chain(std::iter::once((line.len(), ' ')))
-            {
-                if c.is_alphanumeric() || c == '_' {
-                    start.get_or_insert(at);
-                } else if let Some(start) = start.take() {
-                    let key = &line[start..at];
-                    let word = match words.get_mut(key) {
-                        Some(word) => word,
-                        None => words.entry(key.into()).or_default(),
-                    };
-                    word.positions.push(offset + start);
-                    word.followed_by_space += usize::from(line[at..].starts_with(' '));
+            for (at, c) in chunk.char_indices() {
+                if is_word(c) {
+                    if !skip {
+                        start.get_or_insert(at);
+                    }
+                } else {
+                    skip = false;
+                    if !spanning.is_empty() {
+                        let position = offset - spanning.len();
+                        spanning.push_str(&chunk[..at]);
+                        add(&spanning, position, c);
+                        spanning.clear();
+                        start = None;
+                    } else if let Some(start) = start.take() {
+                        add(&chunk[start..at], offset + start, c);
+                    }
                 }
             }
-            offset += line.len() + 1;
+            if let Some(start) = start {
+                spanning.push_str(&chunk[start..]);
+            }
+            offset += chunk.len();
         }
-        Self { words }
+        let next = if offset < text.len_bytes() {
+            text.char_at(offset)
+        } else {
+            '\n'
+        };
+        if !spanning.is_empty() && !is_word(next) {
+            add(&spanning, offset - spanning.len(), next);
+        }
+        !cancel()
     }
     /// Number of distinct prepared words.
     pub fn len(&self) -> usize {
-        self.words.len()
+        self.index.read().unwrap().words.len()
     }
     /// Whether this source contains no words.
     pub fn is_empty(&self) -> bool {
-        self.words.is_empty()
+        self.index.read().unwrap().words.is_empty()
     }
 }
 /// Immutable view inputs. Reuse an `Arc<BufferWords>` when only the caret changes; refresh it after
@@ -375,7 +507,7 @@ pub struct ViewSnapshot {
     pub version: ChangeId,
     /// O(1) rope snapshot.
     pub text: Text,
-    /// Prepared words belonging to this exact text snapshot.
+    /// Shared word source; buffer words may lag the exact text and scopes of the query.
     pub words: Arc<BufferWords>,
     /// Effective editor settings.
     pub settings: CompletionSettings,
@@ -934,8 +1066,18 @@ impl CompletionEngine {
                 );
             }
         }
+        if view.words.live
+            && view.text.len_bytes() >= BufferWords::WINDOW_THRESHOLD
+            && !view
+                .words
+                .refresh(&view.text, view.version, carets[0], &cancel)
+        {
+            list.cancelled = true;
+            return list;
+        }
         let mut add_words = |words: &BufferWords, current: bool| {
-            for (i, (word, info)) in words.words.iter().enumerate() {
+            let index = words.index.read().unwrap();
+            for (i, (word, info)) in index.words.iter().enumerate() {
                 if i % 256 == 0 && cancel() {
                     return false;
                 }

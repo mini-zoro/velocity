@@ -113,7 +113,7 @@ use vel_render::scene::Layer as SceneLayer;
 use vel_render::{FrameTimes, Renderer, font::Fonts};
 
 type CommandState = (u64, vel_buffer::ChangeId, vel_buffer::Selection);
-const WINDOW_COMMANDS: &[&str] = &[
+pub(crate) const WINDOW_COMMANDS: &[&str] = &[
     "refresh_folder_list",
     "close_folder_list",
     "toggle_show_open_files",
@@ -144,15 +144,6 @@ fn image_open_as(name: &str) -> crate::open_requests::OpenAs {
         crate::open_requests::OpenAs::Image
     } else {
         crate::open_requests::OpenAs::Text
-    }
-}
-fn register_window_commands(editor: &mut crate::editor::Editor) {
-    for &name in WINDOW_COMMANDS {
-        if editor.registry.kind(name).is_none() {
-            editor
-                .registry
-                .register(name, vel_commands::Kind::WindowCommand, None);
-        }
     }
 }
 enum CommandStates {
@@ -456,7 +447,6 @@ impl App {
             crate::install_carets(workspace.editor_mut(), options.carets);
         }
         for tab in &mut workspace.tabs {
-            register_window_commands(&mut tab.editor);
             if tab.path.is_some() {
                 tab.open_as_choices = Some(workspace.open_as_choices.clone());
             }
@@ -4310,7 +4300,6 @@ impl App {
             {
                 self.panels.message.clear();
             }
-            register_window_commands(self.workspace.editor_mut());
             if let Some(old) = self.view_buffer {
                 let replacement = View::new(
                     self.view.size,
@@ -5033,13 +5022,13 @@ impl App {
                         continue;
                     }
                     rect.x = self.sliding_tab_x(*sheet, group_index, rect.x, now);
+                    if rect.x + rect.width <= bar.x || rect.x >= bar.x + bar.width {
+                        continue;
+                    }
                     let Some(index) = self.workspace.sheet_index(*sheet) else {
                         continue;
                     };
                     let tab = &self.workspace.tabs[index];
-                    if rect.x + rect.width <= bar.x || rect.x >= bar.x + bar.width {
-                        continue;
-                    }
                     let hit = Rect {
                         x: rect.x.max(bar.x),
                         width: (rect.x + rect.width).min(bar.x + bar.width) - rect.x.max(bar.x),

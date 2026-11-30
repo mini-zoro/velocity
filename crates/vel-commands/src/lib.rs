@@ -6,6 +6,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     rc::Rc,
+    sync::{Arc, OnceLock},
 };
 use vel_buffer::{
     Buffer, Edit, EditKind, MonospaceLayout, Region, Selection, VerticalLayout, ViewId,
@@ -88,9 +89,18 @@ struct Entry {
 /// Registry, repeat state and optional macro recorder.
 #[derive(Debug, Default)]
 pub struct Registry {
-    entries: BTreeMap<String, Entry>,
+    commands: CommandSet,
     shared: Rc<RefCell<MacroState>>,
     last: Option<(String, Value)>,
+}
+/// Immutable command metadata, shared by registries with independent repeat state.
+#[derive(Clone, Debug)]
+pub struct CommandSet(Arc<BTreeMap<String, Entry>>);
+impl Default for CommandSet {
+    fn default() -> Self {
+        static EMPTY: OnceLock<Arc<BTreeMap<String, Entry>>> = OnceLock::new();
+        Self(EMPTY.get_or_init(Arc::default).clone())
+    }
 }
 /// Application macro buffer and kill ring, shared by editor registries on the UI thread.
 #[derive(Debug, Default)]
@@ -347,7 +357,7 @@ impl Registry {
     /// The temporary empty registry shares the recorder/kill ring until dispatch restores it.
     pub fn take_for_dispatch(&mut self) -> Self {
         let empty = Self {
-            entries: BTreeMap::new(),
+            commands: CommandSet::default(),
             shared: Rc::clone(&self.shared),
             last: None,
         };
@@ -355,6 +365,18 @@ impl Registry {
     }
     /// Installs our implemented command set; no bundled Default code is used.
     pub fn standard() -> Self {
+        static STANDARD: OnceLock<CommandSet> = OnceLock::new();
+        Self::cached(&STANDARD, Self::build_standard)
+    }
+    /// Builds a command table once while keeping each registry's mutable state local.
+    pub fn cached(cache: &OnceLock<CommandSet>, build: impl FnOnce() -> Self) -> Self {
+        Self {
+            commands: cache.get_or_init(|| build().commands).clone(),
+            shared: Rc::default(),
+            last: None,
+        }
+    }
+    fn build_standard() -> Self {
         let mut registry = Self::default();
         for name in TEXT {
             registry.register(name, Kind::TextCommand, None);
@@ -386,15 +408,15 @@ impl Registry {
     }
     /// Adds/replaces an extension command.
     pub fn register(&mut self, name: &str, kind: Kind, handler: Option<Handler>) {
-        self.entries.insert(name.into(), Entry { kind, handler });
+        Arc::make_mut(&mut self.commands.0).insert(name.into(), Entry { kind, handler });
     }
     /// Execution domain of a registered command.
     pub fn kind(&self, name: &str) -> Option<Kind> {
-        self.entries.get(name).map(|e| e.kind)
+        self.commands.0.get(name).map(|e| e.kind)
     }
     /// Whether a command is available in the current host.
     pub fn is_enabled(&self, name: &str, args: &Value, host: &dyn Host) -> bool {
-        self.entries.contains_key(name) && host.action_enabled(name, args)
+        self.commands.0.contains_key(name) && host.action_enabled(name, args)
     }
     /// Whether commands are being recorded into the current macro.
     pub fn is_recording(&self) -> bool {
@@ -455,7 +477,8 @@ impl Registry {
             return Err("command recursion exceeds 32".into());
         }
         let entry = self
-            .entries
+            .commands
+            .0
             .get(name)
             .cloned()
             .ok_or_else(|| format!("unknown command {name}"))?;

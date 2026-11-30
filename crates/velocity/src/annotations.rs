@@ -356,6 +356,17 @@ impl Annotations {
         }
     }
     pub fn sync(&mut self, buffer: &Buffer, settings: &Settings) {
+        // An untouched new document has neither a diff nor any words to check.
+        // Leave configuration pending so the first actual edit still enables both.
+        if self.tx.is_none()
+            && !self.navigation_dictionary
+            && self.base.is_empty()
+            && buffer.text().is_empty()
+        {
+            self.staged = Jobs::default();
+            self.pending = 0;
+            return;
+        }
         let identity = (buffer.id(), buffer.change_id());
         let reconfigure = self.settings_revision != settings.revision()
             || self.config.as_ref().is_none_or(|c| c.epoch != self.epoch)

@@ -376,17 +376,10 @@ fn cjk_brackets_and_minimap_use_measured_columns() {
             assert!(Instant::now() < deadline, "syntax analysis did not settle");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let marker = [0.11, 0.22, 0.33, 1.];
+        let token = crate::language::MiniToken::new(columns + 1, 1, [28, 56, 84, 255]);
+        let marker = token.color();
         e.language.borrow_mut().as_mut().unwrap().minimap =
-            Arc::from([crate::language::MiniLine {
-                row: 0,
-                tokens: vec![crate::language::MiniToken {
-                    column: columns + 1,
-                    width: 1,
-                    color: marker,
-                }],
-                non_ascii: true,
-            }]);
+            Arc::new(crate::language::MiniMap::single_for_test(token));
         let scene = v.scene(&e);
         let x = v.rect_at(&e, open).x;
         assert!(

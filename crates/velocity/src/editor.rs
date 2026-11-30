@@ -104,6 +104,7 @@ pub struct Editor {
     pub features: vel_largefile::FeaturePolicy,
     pub document_metrics: vel_largefile::DocumentMetrics,
     pub source_bytes: u64,
+    output_panel: bool,
     policy_config: crate::large::FeatureConfig,
     metric_job: Option<
         mpsc::Receiver<(
@@ -187,6 +188,10 @@ pub(crate) const DISPATCHED_WINDOW_COMMANDS: &[&str] =
 
 impl Editor {
     pub(crate) fn command_registry() -> Registry {
+        static COMMANDS: std::sync::OnceLock<vel_commands::CommandSet> = std::sync::OnceLock::new();
+        Registry::cached(&COMMANDS, Self::build_command_registry)
+    }
+    fn build_command_registry() -> Registry {
         let mut registry = Registry::standard();
         for name in crate::context_menu::COMMANDS {
             registry.register(name, vel_commands::Kind::WindowCommand, None);
@@ -222,6 +227,14 @@ impl Editor {
         }
         crate::workbench::register_commands(&mut registry);
         for name in DISPATCHED_WINDOW_COMMANDS {
+            if registry.kind(name).is_none() {
+                registry.register(name, vel_commands::Kind::WindowCommand, None);
+            }
+        }
+        // The window commands live with the app, which a Windows unit-test build
+        // does not compile (main.rs gates `mod app` the same way).
+        #[cfg(any(target_os = "macos", all(windows, not(test))))]
+        for &name in crate::app::WINDOW_COMMANDS {
             if registry.kind(name).is_none() {
                 registry.register(name, vel_commands::Kind::WindowCommand, None);
             }
@@ -274,6 +287,7 @@ impl Editor {
             policy_config,
             document_metrics,
             source_bytes: 0,
+            output_panel: false,
             policy_identity: None,
             metric_job: None,
             vintage: None,
@@ -403,16 +417,22 @@ impl Editor {
         };
         self.document_metrics = metrics;
         self.features = self.policy_config.evaluate(metrics);
-        if self.source_bytes > 0 {
+        if self.source_bytes > 0 || self.output_panel {
             self.features.highlighting = vel_largefile::HighlightMode::Viewport;
             self.features.indexing = false;
-            self.features.word_wrap = false;
+            if self.source_bytes > 0 {
+                self.features.word_wrap = false;
+            }
             self.features.spell_check = false;
             self.features.diff_against_disk = false;
         }
         self.annotations
             .borrow_mut()
             .set_policy(self.features.diff_against_disk, self.features.spell_check);
+    }
+    pub(crate) fn use_output_policy(&mut self) {
+        self.output_panel = true;
+        self.policy_identity = None;
     }
     pub fn sync(&mut self) {
         self.rebase_navigation(false);
@@ -470,9 +490,13 @@ impl Editor {
                     || self.language_buffer != Some(self.buffer.id())
             });
         if reset {
-            self.fields = None;
-            self.completion.hide();
             let mut previous = self.language.borrow_mut().take().expect("language");
+            let same_buffer = self.language_buffer == Some(self.buffer.id());
+            // Starting workers on the first edit is not a document or syntax change.
+            if !same_buffer || !previous.dormant || previous.policy != self.features {
+                self.fields = None;
+                self.completion.hide();
+            }
             if let Some(snapshot) = &previous.scopes {
                 let mut cache = self.selector_snapshots.borrow_mut();
                 crate::language::retire(std::mem::take(&mut *cache));
@@ -491,10 +515,17 @@ impl Editor {
                 self.preferences.tab_size,
                 self.features,
                 &self.settings,
+                same_buffer.then(|| previous.words.clone()),
+                self.buffer
+                    .view(self.id)
+                    .sel()
+                    .primary()
+                    .expect("selection")
+                    .b,
             );
             match result {
                 Ok(mut language) => {
-                    if self.language_buffer == Some(self.buffer.id()) {
+                    if same_buffer {
                         let changes = self.buffer.changes_since(previous.version);
                         language.inherit_guides(&mut previous, changes.as_deref());
                     }
@@ -561,6 +592,12 @@ impl Editor {
     ) -> Result<(), String> {
         self.completion.hide();
         self.refresh_policy();
+        let previous_words = self
+            .language
+            .borrow()
+            .as_ref()
+            .filter(|_| self.language_buffer == Some(self.buffer.id()))
+            .map(|language| language.words.clone());
         let language = crate::language::Language::with_policy(
             assets,
             syntax,
@@ -570,6 +607,13 @@ impl Editor {
             self.preferences.tab_size,
             self.features,
             &self.settings,
+            previous_words,
+            self.buffer
+                .view(self.id)
+                .sel()
+                .primary()
+                .expect("selection")
+                .b,
         )?;
         *self.language.borrow_mut() = Some(language);
         self.automatic_indents = None;

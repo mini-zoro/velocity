@@ -4418,8 +4418,7 @@ impl Workspace {
                             Layer::Window,
                             Layer::Project,
                         ] {
-                            let values = self.settings.layer(layer).clone();
-                            let _ = tab.editor.settings.replace(layer, Value::Object(values));
+                            tab.editor.settings.share_layer_from(layer, &self.settings);
                         }
                         tab.editor.sync();
                         tab.language_settings_revision = u64::MAX;
@@ -4441,9 +4440,14 @@ impl Workspace {
                 || self.tabs[index].language_settings_revision
                     != self.tabs[index].editor.settings.revision()
             {
-                if let Err(e) =
-                    self.configure_language(index, None, self.tabs[index].needs_detection)
-                {
+                let detect = self.tabs[index].needs_detection
+                    || self.tabs[index]
+                        .editor
+                        .language
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|l| l.dormant && l.name == "Plain Text");
+                if let Err(e) = self.configure_language(index, None, detect) {
                     self.messages.push(e);
                     self.tabs[index].language_settings_revision =
                         self.tabs[index].editor.settings.revision();
@@ -4456,7 +4460,9 @@ impl Workspace {
                     .language
                     .borrow()
                     .as_ref()
-                    .is_some_and(|l| l.name == "Plain Text")
+                    // For empty tabs there is no first line to re-detect. Filename
+                    // and resource changes go through configure_language above.
+                    .is_some_and(|l| !l.dormant && l.name == "Plain Text")
                 && self.tabs[index].path.as_ref().is_some_and(|p| {
                     vel_highlight::detect_syntax(
                         &self.assets.syntaxes,
@@ -4489,8 +4495,7 @@ impl Workspace {
             Layer::Syntax,
             Layer::DistractionFree,
         ] {
-            let values = self.settings.layer(layer).clone();
-            let _ = tab.editor.settings.replace(layer, Value::Object(values));
+            tab.editor.settings.share_layer_from(layer, &self.settings);
         }
         tab.editor.theme = self.themes.ui.clone();
         tab.editor.keymap = self.keymap.clone();

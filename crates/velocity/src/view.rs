@@ -4325,16 +4325,14 @@ impl View {
                 }
                 let (row, subrow) = layout.locate(visual);
                 let y = map.y(visual as f64);
-                let styled = language
-                    .and_then(|l| l.minimap.get(l.minimap.partition_point(|l| l.row < row)))
-                    .filter(|l| l.row == row);
+                let styled = language.and_then(|l| l.minimap.line(row));
                 if styled.is_none() && !fallback {
                     continue;
                 }
                 let segment = layout.segment(&e.text, row, subrow);
                 let segment_column = segment.source_column;
                 let segment_columns = segment.columns;
-                if let Some(line) = styled {
+                if let Some((line, tokens)) = styled {
                     let mut wide = WideColumns::default();
                     if line.non_ascii {
                         let advances = layout.advances_for(e.text.line_len_bytes(row));
@@ -4362,9 +4360,9 @@ impl View {
                             );
                         }
                     }
-                    for token in &line.tokens {
-                        let from = token.column.max(segment_column);
-                        let to = (token.column + token.width)
+                    for token in tokens {
+                        let from = token.column().max(segment_column);
+                        let to = (token.column() + token.width())
                             .min(segment_column.saturating_add(segment_columns));
                         if to <= from {
                             continue;
@@ -4387,7 +4385,7 @@ impl View {
                                 height: map.pitch.min(1.5),
                             },
                             bounds,
-                            token.color,
+                            token.color(),
                         );
                     }
                 } else {

@@ -229,6 +229,12 @@ impl FromIterator<ScopedLine> for ScopeLines {
     }
 }
 impl ScopeLines {
+    pub(crate) fn from_records(records: Vec<ScopedLine>, inexact: usize) -> Self {
+        Self {
+            records,
+            inexact: OnceLock::from(inexact),
+        }
+    }
     /// Mutable iteration for legacy snapshot consumers. Invalidates completeness;
     /// the first query after mutation scans once, then caches its result again.
     /// Prefer collecting new records so their count is accumulated during construction.
@@ -279,6 +285,17 @@ pub struct ScopeSnapshot {
     pub stacks: ScopeStacks,
 }
 impl ScopeSnapshot {
+    /// The sole caret position in an empty document carries the syntax's root scope.
+    pub fn empty_document(text: Text, version: ChangeId, root: Scope) -> Self {
+        assert!(text.is_empty());
+        Self {
+            version,
+            text,
+            range: 0..1,
+            lines: [ScopedLine::empty(ScopeStackId(0))].into_iter().collect(),
+            stacks: ScopeStacks(Arc::new(vec![Arc::from([root])])),
+        }
+    }
     /// Line table bytes, excluding the shared rope, scope runs and interned stacks.
     pub fn line_table_bytes(&self) -> usize {
         self.lines.records.capacity() * size_of::<ScopedLine>()

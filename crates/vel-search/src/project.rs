@@ -774,7 +774,9 @@ fn walk(folder: &Folder, start: &Path, stop: &AtomicBool) -> Walked {
     });
     out.into_inner().expect("walk")
 }
-fn label(folders: &[Folder], path: &Path) -> crate::fuzzy::Candidate {
+/// Uses the project-relative label for a Goto candidate, including open files
+/// that the folder scan has not published yet.
+pub fn file_candidate(folders: &[Folder], path: &Path) -> crate::fuzzy::Candidate {
     crate::fuzzy::Candidate::new(
         folders
             .iter()
@@ -832,7 +834,7 @@ impl Tree {
         }
         files.sort();
         files.dedup();
-        tree.candidates = Arc::new(files.iter().map(|p| label(folders, p)).collect());
+        tree.candidates = Arc::new(files.iter().map(|p| file_candidate(folders, p)).collect());
         tree.files = Arc::new(files);
         tree
     }
@@ -933,7 +935,10 @@ impl Tree {
         if self.files[start..end] == fresh[..] {
             return false;
         }
-        let candidates: Vec<_> = fresh.iter().map(|p| label(&self.folders, p)).collect();
+        let candidates: Vec<_> = fresh
+            .iter()
+            .map(|p| file_candidate(&self.folders, p))
+            .collect();
         Arc::make_mut(&mut self.candidates).splice(start..end, candidates);
         Arc::make_mut(&mut self.files).splice(start..end, fresh);
         true
