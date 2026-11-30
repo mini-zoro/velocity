@@ -1178,23 +1178,23 @@ impl CompletionEngine {
             })
         });
         let mut seen = std::collections::HashSet::new();
-        list.items = ranked
-            .into_iter()
-            .filter_map(|(_, _, _, mut item, space)| {
-                // Only ranked rows considered for display reach this point; right-side
-                // eligibility was computed once above. Deduplicate the final contents.
-                if append_space && space {
-                    item.completion.push(' ');
+        // Keep the bounded popup separate from the ranking buffer. Collecting
+        // from ranked.into_iter() can reuse its much larger allocation in place.
+        for (_, _, _, mut item, space) in ranked {
+            if append_space && space {
+                item.completion.push(' ');
+            }
+            if seen.insert((
+                item.trigger.clone(),
+                item.completion.clone(),
+                item.completion_format as u8,
+            )) {
+                list.items.push(item);
+                if list.items.len() == settings.max_results {
+                    break;
                 }
-                seen.insert((
-                    item.trigger.clone(),
-                    item.completion.clone(),
-                    item.completion_format as u8,
-                ))
-                .then_some(item)
-            })
-            .take(settings.max_results)
-            .collect();
+            }
+        }
         if cancel() {
             list.items.clear();
             list.cancelled = true;

@@ -2,6 +2,9 @@
 use std::{ops::Range, sync::Arc};
 use vel_platform::Rect;
 
+mod solid_rects;
+pub use solid_rects::SolidRects;
+
 /// Straight-alpha linear RGBA.
 pub type Color = [f32; 4];
 /// Face traits requested by a token. Glyph/layout caches include both flags.
@@ -154,7 +157,7 @@ pub struct Layer {
     /// Shadows behind other primitives.
     pub shadows: Vec<Shadow>,
     /// Selection, gutter, caret and rounded panels.
-    pub rects: Vec<SolidRect>,
+    pub rects: SolidRects,
     /// Baseline text runs.
     pub text: Vec<TextRun>,
     /// Preedit and diagnostic decorations.

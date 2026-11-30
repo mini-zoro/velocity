@@ -55,7 +55,11 @@ fn ceiling(documents: u64) -> u64 {
 pub(crate) enum Request {
     Idle,
     Pressure(MemoryPressure),
-    Watchdog { before: u64, documents: u64 },
+    Watchdog {
+        before: u64,
+        live: u64,
+        documents: u64,
+    },
 }
 
 impl Request {
@@ -93,12 +97,17 @@ impl Watchdog {
         self.pending.is_some() || self.next_tick.is_none_or(|next| now >= next)
     }
 
+    fn quiet(&self, now: Instant) -> bool {
+        self.input.is_none_or(|at| now - at >= QUIET)
+    }
+
     fn tick(
         &mut self,
         now: Instant,
         foreground: bool,
         footprint: impl FnOnce() -> Option<u64>,
         loaded_bytes: impl FnOnce() -> Option<u64>,
+        confirm_usage: impl FnOnce(u64) -> Option<u64>,
     ) -> Option<Request> {
         // A busy editor may already poll every 8 ms. No extra wakes, and cheap
         // housekeeping only once a second unless a system event is queued.
@@ -116,7 +125,7 @@ impl Watchdog {
             self.next_sample = Some(now + SAMPLE);
             return Some(Request::Pressure(level));
         }
-        if self.input.is_some_and(|at| now - at < QUIET) {
+        if !self.quiet(now) {
             return None;
         }
         if self.next_sample.is_none_or(|next| now >= next)
@@ -126,10 +135,16 @@ impl Watchdog {
             if let Some(before) = footprint().filter(|&bytes| bytes > GIB)
                 && let Some(documents) = loaded_bytes()
                 && before > ceiling(documents)
+                && let Some(live) = confirm_usage(before)
+                && live > ceiling(documents)
             {
                 self.last_trim = Some(now);
                 self.background_trimmed |= idle_trim;
-                return Some(Request::Watchdog { before, documents });
+                return Some(Request::Watchdog {
+                    before,
+                    live,
+                    documents,
+                });
             }
         }
         if idle_trim {
@@ -191,11 +206,27 @@ pub(crate) fn service(
         return;
     }
     let (foreground, dragging) = foreground_and_dragging();
+    #[cfg(target_os = "macos")]
+    if !dragging && WATCHDOG.with_borrow(|wd| wd.quiet(now)) {
+        crate::memory_pressure::request_idle();
+    }
+    // Zone statistics can be more expensive than a footprint read. Only ask
+    // when the footprint itself already crossed the document-adjusted ceiling.
+    #[cfg(target_os = "macos")]
+    let confirm_usage = |_| Some(macos::live_memory_bytes());
+    #[cfg(windows)]
+    let confirm_usage = Some;
     let request = WATCHDOG.with_borrow_mut(|wd| {
         if dragging {
             wd.input = Some(now);
         }
-        wd.tick(now, foreground, Platform::memory_footprint, loaded_bytes)
+        wd.tick(
+            now,
+            foreground,
+            Platform::memory_footprint,
+            loaded_bytes,
+            confirm_usage,
+        )
     });
     if let Some(request) = request {
         let log = LOG_PATH.get();
@@ -228,14 +259,22 @@ pub(crate) fn service(
                 ),
             );
         }
-        if let (Request::Watchdog { before, documents }, Some(sizes)) = (request, sizes) {
+        if let (
+            Request::Watchdog {
+                before,
+                live,
+                documents,
+            },
+            Some(sizes),
+        ) = (request, sizes)
+        {
             // This diagnostic read is paired with the triggering sample; it
-            // doesn't schedule or trigger another watchdog decision.
+            // doesn't wait for asynchronous allocator relief or trigger another trim.
             let after = Platform::memory_footprint()
                 .map_or_else(|| "unavailable".into(), |n| n.to_string());
             let _ = writeln!(
                 std::io::stderr().lock(),
-                "velocity memory guard: before={before} after={after} document_bytes={documents} ceiling={} atlas_bytes={} instance_bytes={} font_bytes={} image_bytes={} find_bytes={}",
+                "velocity memory guard: before={before} after={after} live_bytes={live} document_bytes={documents} ceiling={} atlas_bytes={} instance_bytes={} font_bytes={} image_bytes={} find_bytes={}",
                 ceiling(documents),
                 sizes.atlas,
                 sizes.instances,
@@ -294,14 +333,46 @@ mod tests {
                 true,
                 || bytes,
                 || Some(documents),
+                Some,
             )
         };
         assert_eq!(check(&mut guard, 0, Some(before - 1)), None);
         assert_eq!(check(&mut guard, 29, Some(before)), None);
-        let trim = Some(Request::Watchdog { before, documents });
+        let trim = Some(Request::Watchdog {
+            before,
+            live: before,
+            documents,
+        });
         assert_eq!(check(&mut guard, 30, Some(before)), trim);
         assert_eq!(check(&mut guard, 329, Some(before)), None);
         assert_eq!(check(&mut guard, 330, Some(before)), trim);
+    }
+
+    #[test]
+    fn watchdog_does_not_trim_for_free_malloc_pages() {
+        let start = Instant::now();
+        let mut guard = Watchdog::default();
+        let before = 2 * GIB;
+        assert_eq!(
+            guard.tick(start, true, || Some(before), || Some(0), |_| Some(123)),
+            None
+        );
+        // A false alarm doesn't use the trim cooldown. The next due sample
+        // still delivers pressure if live usage really is over the ceiling.
+        assert_eq!(
+            guard.tick(
+                start + SAMPLE,
+                true,
+                || Some(before),
+                || Some(0),
+                |_| Some(GIB + 1)
+            ),
+            Some(Request::Watchdog {
+                before,
+                live: GIB + 1,
+                documents: 0
+            }),
+        );
     }
 
     #[test]
@@ -313,21 +384,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            guard.tick(start, true, || panic!("while typing"), || Some(0)),
+            guard.tick(start, true, || panic!("while typing"), || Some(0), Some),
             None
         );
         assert!(guard.due(secs(1)));
-        assert_eq!(guard.tick(secs(1), false, || None, || Some(0)), None);
-        assert_eq!(guard.tick(secs(60), false, || None, || Some(0)), None);
+        assert_eq!(guard.tick(secs(1), false, || None, || Some(0), Some), None);
+        assert_eq!(guard.tick(secs(60), false, || None, || Some(0), Some), None);
         assert_eq!(
-            guard.tick(secs(61), false, || None, || Some(0)),
+            guard.tick(secs(61), false, || None, || Some(0), Some),
             Some(Request::Idle)
         );
-        assert_eq!(guard.tick(secs(121), false, || None, || Some(0)), None);
-        guard.foreground(); // including a brief activation between polls
-        assert_eq!(guard.tick(secs(122), false, || None, || Some(0)), None);
         assert_eq!(
-            guard.tick(secs(182), false, || None, || Some(0)),
+            guard.tick(secs(121), false, || None, || Some(0), Some),
+            None
+        );
+        guard.foreground(); // including a brief activation between polls
+        assert_eq!(
+            guard.tick(secs(122), false, || None, || Some(0), Some),
+            None
+        );
+        assert_eq!(
+            guard.tick(secs(182), false, || None, || Some(0), Some),
             Some(Request::Idle)
         );
     }
@@ -355,7 +432,7 @@ mod tests {
         guard.pressure(MemoryPressure::Critical);
         assert!(apps.iter().all(|app| app.0.is_none()));
         let request = guard
-            .tick(now, true, || panic!("not the watchdog"), || None)
+            .tick(now, true, || panic!("not the watchdog"), || None, Some)
             .unwrap();
         for app in &mut apps {
             request.deliver(app).unwrap();

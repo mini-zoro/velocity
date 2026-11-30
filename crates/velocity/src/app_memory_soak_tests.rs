@@ -105,6 +105,90 @@ pub(super) fn discard(a: &mut App) {
     a.close_decisions.clear();
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "process-wide footprint: run the memory soaks serially"]
+fn memory_soak_long_lines_release_physical_footprint_on_close() {
+    use std::io::Write;
+
+    // The magazine allocator before macOS 26 keeps large blocks itself; this
+    // measures the mappings used under xzone malloc.
+    if !vel_platform::allocator::maps_large_blocks() {
+        eprintln!("skipped: this allocator keeps large blocks in malloc");
+        return;
+    }
+
+    const LINE_BYTES: usize = 3 * MIB as usize;
+    const SLACK: u64 = 40 * MIB as u64;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("long-lines.txt");
+    {
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+        let pattern = b"function example(a,b){return a+b;} ";
+        for _ in 0..5 {
+            for _ in 0..(LINE_BYTES - 1) / pattern.len() {
+                file.write_all(pattern).unwrap();
+            }
+            file.write_all(&pattern[..(LINE_BYTES - 1) % pattern.len()])
+                .unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        file.flush().unwrap();
+    }
+
+    let footprint = || vel_platform::metrics::phys_footprint_bytes().unwrap();
+    let mut a = app();
+    settled(&mut a);
+    let before = footprint();
+    named(&mut a, "open_file", json!({ "file": path }));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        a.poll_workspace_model();
+        a.sync_active_view();
+        let _ = a.scene();
+        let tab = &a.workspace.tabs[a.workspace.active];
+        let language = tab.editor.language.borrow();
+        if tab.loading.is_none() && !language.as_ref().is_some_and(|l| l.busy()) {
+            assert_eq!(tab.editor.text.len_bytes(), 5 * LINE_BYTES);
+            break;
+        }
+        assert!(Instant::now() < deadline, "file did not finish opening");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Fixed narrow wrap stresses the segment buffers even with streamed long
+    // lines. The default wrap width can keep this fixture below the budget.
+    let editor = a.workspace.editor_mut();
+    editor.settings.set(Layer::View, "word_wrap", json!(true));
+    editor.settings.set(Layer::View, "wrap_width", json!(16));
+    editor
+        .settings
+        .set(Layer::View, "wrap_width_style", json!("fixed"));
+    editor.refresh_policy();
+    a.sync_active_view();
+    let _ = a.scene();
+    assert!(a.workspace.editor().layout.borrow().wrapped());
+    let open = footprint();
+    discard(&mut a);
+    let closed = Instant::now();
+    assert!(a.workspace.editor().text.is_empty());
+    loop {
+        let after = footprint();
+        let elapsed = closed.elapsed();
+        if after <= before + SLACK || elapsed >= Duration::from_secs(5) {
+            eprintln!("long lines: {before} before, {open} open, {after} after {elapsed:?}");
+            assert!(
+                after <= before + SLACK,
+                "physical footprint stayed above baseline +40 MiB for 5 seconds"
+            );
+            break;
+        }
+        a.poll_workspace_model();
+        a.panels.poll(&mut a.workspace, 0..0);
+        a.sync_active_view();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[track_caller]
 fn assert_flat(label: &str, base: isize, after: isize, slack: isize) {
     let grown = after - base;

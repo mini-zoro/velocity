@@ -4006,6 +4006,7 @@ impl App {
                 }
                 self.switch_workspace(|app| app.workspace.close_project())?;
                 self.panels.reset(&self.workspace);
+                vel_platform::memory_pressure::request();
                 return Ok(());
             }
             "edit_project" => {

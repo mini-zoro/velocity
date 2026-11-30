@@ -39,13 +39,39 @@ pub fn enabled() -> bool {
 /// Queues best-effort relief after the caller's large temporary work settles.
 pub fn request() {
     #[cfg(target_os = "macos")]
-    if enabled()
-        && let Some(worker) = WORKER.get_or_init(Worker::start)
-    {
+    if let Some(worker) = worker() {
         worker
             .schedule
             .due
             .fetch_max(worker.schedule.now() + QUIET_MS, Ordering::AcqRel);
+        worker.thread.unpark();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn worker() -> Option<&'static Worker> {
+    enabled()
+        .then(|| WORKER.get_or_init(Worker::start).as_ref())
+        .flatten()
+}
+
+/// Let an idle editor drain spare VM blocks even after work too small to request relief.
+#[cfg(target_os = "macos")]
+pub(crate) fn request_idle() {
+    if crate::allocator::has_cached_vm()
+        && let Some(worker) = worker()
+        && worker
+            .schedule
+            .due
+            .compare_exchange(
+                0,
+                worker.schedule.now() + QUIET_MS,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        // Unlike a large-work request, polling idle must not postpone a pending pass.
         worker.thread.unpark();
     }
 }
@@ -136,16 +162,17 @@ impl Worker {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn release_free_pages() -> usize {
+fn release_free_pages() -> usize {
     unsafe extern "C" {
         fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: usize) -> usize;
     }
-    // SAFETY: NULL visits all malloc zones; a zero goal asks for all eligible
-    // free pages. libmalloc synchronizes this with concurrent allocations.
-    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) }
+    let vm = crate::allocator::flush_cached_vm();
+    // SAFETY: NULL visits all malloc zones under libmalloc's own registry lock;
+    // a zero goal asks for all eligible pages. Zones can decline (e.g. xzone).
+    vm.saturating_add(unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) })
 }
 
-/// Runs one allocator pass on a worker and returns Darwin's reported byte count.
+/// Runs one allocator pass on a worker and returns VM plus malloc bytes released.
 /// For offline memory measurement only, never for interactive callers.
 pub fn measure_relief() -> std::io::Result<usize> {
     #[cfg(target_os = "macos")]

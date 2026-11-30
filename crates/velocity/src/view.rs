@@ -4279,6 +4279,7 @@ impl View {
         if width == 0. {
             return;
         }
+        layer.rects = vel_render::scene::SolidRects::minimap();
         let map = self.minimap_geometry(e);
         let bounds = map.bounds;
         fill(
