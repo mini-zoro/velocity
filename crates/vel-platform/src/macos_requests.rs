@@ -270,6 +270,11 @@ pub(super) fn drain() {
             let Some(host) = current.iter().find(|host| host.id == id) else {
                 break;
             };
+            // An open request focuses the window it lands in (or orders in the new
+            // window it opens), so only bring the app forward: focusing the window
+            // that received it covered a folder's new window. Finder's New Text File
+            // creates its document in this window and still needs it in front.
+            let focus = matches!(request, NativeOpenRequest::FinderNewTextFile(_));
             host.dispatch(match request {
                 NativeOpenRequest::Paths(paths) => Event::OpenPaths(paths),
                 NativeOpenRequest::FinderNewTextFile(directory) => {
@@ -277,7 +282,11 @@ pub(super) fn drain() {
                 }
             });
             if !host.stopped.get() {
-                host.handle().focus();
+                if focus {
+                    host.handle().focus();
+                } else {
+                    host.handle().activate_app();
+                }
                 host.flush();
             }
         }

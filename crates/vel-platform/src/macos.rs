@@ -331,6 +331,14 @@ impl WindowHandle {
         #[allow(deprecated)]
         nsapp.activateIgnoringOtherApps(true);
     }
+    /// Brings Velocity in front of other apps without changing the order of its
+    /// windows, for a request that focuses its own destination window.
+    pub fn activate_app(&self) {
+        let nsapp = NSApplication::sharedApplication(self.0.mtm);
+        promote_to_regular(&nsapp);
+        #[allow(deprecated)]
+        nsapp.activateIgnoringOtherApps(true);
+    }
     /// Reads native full-screen state, including changes from the green window control.
     pub fn is_full_screen(&self) -> bool {
         self.0.simple_fullscreen.borrow().is_some()
@@ -1989,8 +1997,13 @@ impl EditorView {
         if let Some(host) = self.ivars().host.upgrade()
             && !host.stopped.get()
         {
+            // The drop comes from another app (usually Finder), so bring Velocity
+            // forward, but leave the window order to the open request: files that
+            // open here focus this window, a folder opens and orders in its own new
+            // window, and files already open elsewhere focus that window. Ordering
+            // this window front after the dispatch covered a new window it opened.
             host.dispatch(Event::OpenPaths(paths));
-            host.handle().focus();
+            host.handle().activate_app();
             host.flush();
             true
         } else {
