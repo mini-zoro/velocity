@@ -218,16 +218,26 @@ impl ParseState {
     /// state is preserved, but a multi-MB string is not cached after a stable parse.
     /// Speculative branch replay may still retain its required source history.
     pub fn parse_line_uncached(&mut self, line: &str) -> Result<LineOps, ParsingError> {
+        self.parse_line_uncached_cancellable(line, None)
+    }
+    /// Uncached parse with a cooperative stop check. On cancellation discard the
+    /// state: it can contain a partially processed line or branch replay.
+    pub fn parse_line_uncached_cancellable(
+        &mut self,
+        line: &str,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<LineOps, ParsingError> {
         let enabled = self.cache_enabled;
         self.cache_enabled = false;
-        let result = self.parse_line(line);
+        let mut out = LineOps::default();
+        let result = self.parse_into::<false>(line, &mut out, cancelled);
         self.cache_enabled = enabled;
-        result
+        result.map(|_| out)
     }
     /// Parses a line while retaining the operation and correction vector capacities.
     /// Use this for streaming parsing; ordinary, non-speculative lines reuse storage.
     pub fn parse_line_into(&mut self, line: &str, out: &mut LineOps) -> Result<(), ParsingError> {
-        self.parse_into::<false>(line, out).map(|_| ())
+        self.parse_into::<false>(line, out, None).map(|_| ())
     }
     /// Parses a line without copying the operations on a memoized hit. Use this
     /// when the same immutable operations will be kept by a downstream cache.
@@ -236,9 +246,26 @@ impl ParseState {
         line: &str,
         out: &mut SharedLineOps,
     ) -> Result<(), ParsingError> {
-        out.ops = self
-            .parse_into::<true>(line, &mut out.scratch)?
-            .expect("shared parse returns shared operations");
+        self.parse_line_shared_cancellable(line, out, true, None)
+    }
+    /// Shared parse with optional transition caching and cooperative cancellation.
+    /// Discard this state on cancellation, just as for the uncached variant.
+    pub fn parse_line_shared_cancellable(
+        &mut self,
+        line: &str,
+        out: &mut SharedLineOps,
+        cache: bool,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), ParsingError> {
+        let enabled = self.cache_enabled;
+        self.cache_enabled &= cache;
+        let result = self.parse_into::<true>(line, &mut out.scratch, cancelled);
+        self.cache_enabled = enabled;
+        out.ops = result?.expect("shared parse returns shared operations");
+        // We retain the packed operations, not a huge reusable wide vector.
+        if out.scratch.ops.capacity() > (1024 * 1024) / size_of::<(usize, crate::ScopeStackOp)>() {
+            out.scratch.ops = Vec::new();
+        }
         Ok(())
     }
     fn fingerprint(&self) -> u64 {
@@ -249,6 +276,7 @@ impl ParseState {
         &mut self,
         line: &str,
         out: &mut LineOps,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<Option<SharedScopeOperations>, ParsingError> {
         let stable = !self.engine.is_speculative();
         let key = if stable && self.cache_enabled {
@@ -288,7 +316,8 @@ impl ParseState {
         if stable {
             engine.relocate(self.next_line);
         }
-        let output = engine.parse_line_reusing(line, &self.set, std::mem::take(&mut out.ops));
+        let output =
+            engine.parse_line_reusing(line, &self.set, std::mem::take(&mut out.ops), cancelled);
         self.fingerprint =
             (self.cache_enabled && !engine.is_speculative()).then(|| engine.fingerprint());
         let output = output?;

@@ -13,6 +13,19 @@ use vel_text::Text;
 /// bound; the test checks the condition it waits for.
 const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(120);
 
+#[test]
+fn geometry_index_can_stop_inside_one_grapheme() {
+    use std::cell::Cell;
+    let text = Text::from(format!("a{}", "\u{0301}".repeat(200_000)));
+    let checks = Cell::new(0);
+    let result = LongLineIndex::new_cancellable(text, 0, 4, || {
+        checks.set(checks.get() + 1);
+        checks.get() == 8
+    });
+    assert!(result.is_none());
+    assert_eq!(checks.get(), 8);
+}
+
 struct Short<'a> {
     bytes: &'a [u8],
     limit: usize,

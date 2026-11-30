@@ -23,6 +23,8 @@ pub enum HighlightMode {
 pub struct FeaturePolicy {
     /// Full-document or viewport syntax work.
     pub highlighting: HighlightMode,
+    /// Maximum syntax prefix in bytes, regardless of the selected mode.
+    pub max_highlight_line_bytes: u64,
     /// Permit project/document symbol indexing.
     pub indexing: bool,
     /// Initial wrapping preference; an explicit user override belongs to the caller.
@@ -44,6 +46,8 @@ pub struct LargeDocumentPolicy {
     pub viewport_lines: u64,
     /// Also switch when a line reaches this byte length.
     pub long_line_bytes: u64,
+    /// Maximum UTF-8 prefix interpreted by syntax highlighting, in either mode.
+    pub max_highlight_line_bytes: u64,
     /// Disable indexing at this decoded size.
     pub indexing_bytes: u64,
     /// Disable wrapping at this decoded size.
@@ -61,6 +65,7 @@ impl Default for LargeDocumentPolicy {
             viewport_bytes: 64 * 1024 * 1024,
             viewport_lines: 1_000_000,
             long_line_bytes: 16 * 1024,
+            max_highlight_line_bytes: 1024 * 1024,
             indexing_bytes: 64 * 1024 * 1024,
             wrap_bytes: 16 * 1024 * 1024,
             spell_bytes: 16 * 1024 * 1024,
@@ -75,6 +80,7 @@ impl LargeDocumentPolicy {
         let huge = m.bytes >= self.viewport_bytes || m.lines >= self.viewport_lines;
         let long = m.longest_line_bytes >= self.long_line_bytes;
         FeaturePolicy {
+            max_highlight_line_bytes: self.max_highlight_line_bytes,
             highlighting: if huge || long {
                 HighlightMode::Viewport
             } else {

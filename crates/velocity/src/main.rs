@@ -838,6 +838,11 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
             if app.accept_startup_requests() {
                 window.title = app.window_title();
             }
+            if options.mode == Mode::Interactive
+                && let Some(path) = report::memory_guard_log_path()
+            {
+                Platform::set_memory_guard_log_path(path);
+            }
             Platform::run_with_options(window, app)?;
             if options.mode == Mode::Interactive {
                 done.store(true, Ordering::Release);

@@ -239,13 +239,14 @@ in this path. Skipping keeps the incoming state and marks dependent results appr
 
 On a worker, call `advance(budget)` for exact background slices. Its progress reports the exact
 prefix and `long_line` when it stops before an oversized line. Schedule `repair_long_line()` on
-that worker, then continue advancing. This explicit repair is uncapped and may block in a regex;
-never perform it while holding a UI/render lock. A general grammar cannot derive the state after
-arbitrary skipped text without inspecting it. The repair uses real complete-line parsing, including
-branch corrections, and bypasses transition memoization for oversized lines so stable multi-MB
-strings do not remain cached. Speculative parser history can still retain text required for replay.
-A line over the compact scope-run limit (4 GiB) still returns an explicit error during exact repair;
-viewport fallback for it remains available.
+that worker, then continue advancing. An individual regex call is not preemptible; never
+perform repair while holding a UI/render lock. Repair bypasses transition memoization for
+deferred lines. The dense and sparse engines both enforce a separate hard prefix limit
+(`max_highlight_line_bytes`, default 1 MiB). Both run normal parsing and branch corrections
+on the UTF-8-aligned prefix, including any LF that fits. The skipped suffix is plain and
+has no scope runs. Later rows use the state after the prefix, so delimiters in the skipped
+tail cannot affect them. Exactness means exact under this policy. A cancelled engine is
+discarded rather than publishing or resuming a partial parse.
 
 Call request_lines again after background progress/rewinds to redraw the watched viewport from
 corrected records. If its exact checkpoint was evicted or is outside the foreground lookback,

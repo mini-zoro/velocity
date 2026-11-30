@@ -1,7 +1,7 @@
 //! Memory probes: print where the heap goes in a replayed session. Not assertions and
 //! not part of the soak run (`memory_soak`); run one at a time:
 //! `cargo test --release -p velocity --bin velocity -- --ignored --nocapture memory_probe_`.
-use super::memory_soak_tests::{MIB, app, named, settled};
+use super::memory_soak_tests::{MIB, app, discard, named, settled};
 use super::*;
 use vel_text::Text;
 
@@ -456,4 +456,142 @@ fn memory_probe_gpu_device() {
             "no adapter"
         }
     );
+}
+
+/// Local probe: peak and settled heap for large files of different shapes.
+/// PROBE_MB (default 100) sets the size; PROBE_SHAPES filters (log,json,csv,short,bin).
+/// Run each shape in a fresh test process so background work cannot contaminate another sample.
+#[test]
+#[ignore = "memory probe: run alone"]
+fn memory_probe_large_files() {
+    use std::io::Write;
+    let mb: usize = std::env::var("PROBE_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let only = std::env::var("PROBE_SHAPES").unwrap_or_default();
+    let dir = tempfile::tempdir().unwrap();
+    let size = mb * 1024 * 1024;
+    let write = |name: &str, f: &dyn Fn(&mut std::io::BufWriter<std::fs::File>) -> usize| {
+        let p = dir.path().join(name);
+        let mut w = std::io::BufWriter::new(std::fs::File::create(&p).unwrap());
+        let mut n = 0;
+        while n < size {
+            n += f(&mut w);
+        }
+        w.flush().unwrap();
+        p
+    };
+    let mut shapes: Vec<(&str, std::path::PathBuf)> = Vec::new();
+    let want = |s: &str| only.is_empty() || only.split(',').any(|x| x == s);
+    if want("log") {
+        shapes.push(("log", write("app.log", &|w| { let l = b"2026-11-30T12:00:00.123Z INFO  worker[42] request id=7f3a9c handled in 12 ms path=/api/v1/items?page=3\n"; w.write_all(l).unwrap(); l.len() })));
+    }
+    if want("json") {
+        shapes.push(("json", write("min.json", &|w| { let l = br#"{"id":123456,"name":"alpha","tags":["x","y","z"],"value":3.14159,"ok":true},"#; w.write_all(l).unwrap(); l.len() })));
+    }
+    if want("csv") {
+        shapes.push((
+            "csv",
+            write("data.csv", &|w| {
+                let l = b"123456,alpha,bravo,charlie,3.14159,2026-11-30,true,42\n";
+                w.write_all(l).unwrap();
+                l.len()
+            }),
+        ));
+    }
+    if want("short") {
+        shapes.push((
+            "short",
+            write("short.txt", &|w| {
+                let l = b"abc\n";
+                w.write_all(l).unwrap();
+                l.len()
+            }),
+        ));
+    }
+    if want("bin") {
+        shapes.push((
+            "bin",
+            write("blob.bin", &|w| {
+                let mut b = [0u8; 4096];
+                for (i, x) in b.iter_mut().enumerate() {
+                    *x = (i * 131 % 251) as u8;
+                }
+                w.write_all(&b).unwrap();
+                b.len()
+            }),
+        ));
+    }
+    for (shape, path) in shapes {
+        let mut a = app();
+        let base = settled(&mut a);
+        crate::alloc_count::reset_peak();
+        let sites = std::env::var("PROBE_SITES").is_ok();
+        if sites {
+            crate::alloc_count::sites::TRACK.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let started = Instant::now();
+        named(&mut a, "open_file", json!({"file": path}));
+        let deadline = Instant::now() + Duration::from_secs(300);
+        while Instant::now() < deadline
+            && a.workspace
+                .tabs
+                .iter()
+                .any(|t| t.loading.is_some() || t.binary_loading.is_some())
+        {
+            a.poll_workspace_model();
+            let _ = a.scene();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let loaded_in = started.elapsed();
+        let opened = settled(&mut a);
+        let peak_open = crate::alloc_count::peak_bytes();
+        named(&mut a, "move_to", json!({"to": "eof"}));
+        let _ = a.scene();
+        let at_end = settled(&mut a);
+        let peak_end = crate::alloc_count::peak_bytes();
+        let after_close = std::env::var("PROBE_AFTER_CLOSE").is_ok();
+        if after_close {
+            crate::alloc_count::sites::TRACK.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        discard(&mut a);
+        if after_close {
+            let mut reported = false;
+            for i in 0..12 {
+                std::thread::sleep(Duration::from_secs(2));
+                if !reported && crate::alloc_count::live_bytes() - base > 300 * MIB {
+                    reported = true;
+                    eprintln!(
+                        "BURST live +{:.0} MiB",
+                        (crate::alloc_count::live_bytes() - base) as f64 / MIB as f64
+                    );
+                    crate::alloc_count::sites::report(22, 5);
+                }
+                a.poll_workspace_model();
+                let _ = a.scene();
+                eprintln!(
+                    "AFTER close +{}s: live +{:.0} MiB",
+                    2 * (i + 1),
+                    (crate::alloc_count::live_bytes() - base) as f64 / MIB as f64
+                );
+            }
+            crate::alloc_count::sites::report(18, 5);
+        }
+        let closed = settled(&mut a);
+        if sites {
+            crate::alloc_count::sites::report(16, 6);
+        }
+        let m = |v: isize| (v - base) as f64 / MIB as f64;
+        eprintln!(
+            "PROBE {shape} {mb} MiB file: loaded {:.1}s; peak +{:.0} MiB ({:.1}x); open +{:.0}; at eof +{:.0} (peak +{:.0}); closed +{:.1} MiB",
+            loaded_in.as_secs_f64(),
+            m(peak_open),
+            m(peak_open) / mb as f64,
+            m(opened),
+            m(at_end),
+            m(peak_end),
+            m(closed)
+        );
+    }
 }

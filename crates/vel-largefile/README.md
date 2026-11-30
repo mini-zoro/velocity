@@ -71,6 +71,7 @@ integration setting names/defaults; lane A maps its effective settings into the 
 | `large_file.viewport_bytes` | 67,108,864 | viewport highlighting; indexing/wrap/spelling/disk diff off |
 | `large_file.viewport_lines` | 1,000,000 | same |
 | `large_file.long_line_bytes` | 16,384 | same, even in a small file |
+| `large_file.max_highlight_line_bytes` | 1,048,576 | hard syntax prefix limit in both full and viewport modes |
 | `large_file.indexing_bytes` | 67,108,864 | indexing off |
 | `large_file.wrap_bytes` | 16,777,216 | wrapping off by default |
 | `large_file.spell_bytes` | 16,777,216 | spelling off |
@@ -81,10 +82,14 @@ Viewport parser settings are `ViewportOptions` in vel-highlight: `max_line_bytes
 (complete bytes including LF), `max_viewport_lines=512`, `max_lookback_lines=256`,
 `checkpoint_interval=1024`, `max_checkpoints=128`. These limits describe explicit degradation,
 not approximate results silently presented as exact. See its README for worker repair APIs.
+The hard limit is separate from the foreground time budget. Syntax parses through the last
+UTF-8 character boundary at or before the limit (the LF counts if present). The remaining
+bytes have default styling, and the next row starts from the parser state at the prefix end.
+This does not truncate the text or change geometry, find, selection or editing.
 
 ## Lane A: long horizontal lines
 
-Build `LongLineIndex::new(buffer.text().clone(), row, tab_size)` on the analysis worker. Retain
+Build `LongLineIndex::new_cancellable` on the analysis worker with a view-owned stop flag. Retain
 its matching buffer ChangeId at the integration boundary; an index from another version is
 unavailable, not reusable. Until it arrives, lay out just a bounded prefix around the current
 caret; do not flatten the entire line for layout. The index keeps ~4 KiB grapheme-aligned blocks,

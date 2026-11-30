@@ -97,7 +97,7 @@ pub(super) fn settled(a: &mut App) -> isize {
 }
 
 /// Closes the active sheet without a save prompt.
-fn discard(a: &mut App) {
+pub(super) fn discard(a: &mut App) {
     a.close_decisions
         .push_back(tab_adapter::CloseDecision::Discard);
     named(a, "close_file", json!({}));
@@ -764,4 +764,95 @@ fn memory_soak_idle_regex_trims_and_recompiles_return_to_baseline() {
     assert!(later.idle_evictions > stats.idle_evictions);
     assert!(later.compilations > stats.compilations);
     assert_flat("idle regex trims", base, after, MIB);
+}
+
+#[test]
+#[ignore = "memory soak: run alone with --ignored --test-threads=1"]
+fn memory_soak_single_line_json_close_does_not_allocate_in_the_background() {
+    use std::io::{BufWriter, Write};
+    const BYTES: usize = 8 * 1024 * 1024;
+    const ITEM: &[u8] =
+        br#"{"id":123456,"name":"alpha","tags":["x","y","z"],"value":3.14159,"ok":true}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("min.json");
+    {
+        let mut out = BufWriter::new(std::fs::File::create(&path).unwrap());
+        out.write_all(b"[").unwrap();
+        for _ in 0..BYTES / (ITEM.len() + 1) {
+            out.write_all(ITEM).unwrap();
+            out.write_all(b",").unwrap();
+        }
+        out.write_all(b"null]").unwrap();
+        out.flush().unwrap();
+    }
+    let bytes = std::fs::metadata(&path).unwrap().len() as isize;
+    let mut a = app();
+    let base = settled(&mut a);
+    crate::alloc_count::reset_peak();
+    named(&mut a, "open_file", json!({"file": path}));
+    wait_until(&mut a, "single-line JSON open", |a| {
+        let tab = &a.workspace.tabs[a.workspace.active];
+        tab.path.as_ref() == Some(&path) && tab.loading.is_none()
+    });
+    named(&mut a, "move_to", json!({"to": "eof"}));
+    let _ = a.scene();
+    let editor = a.workspace.editor();
+    assert_eq!(
+        editor.buffer.view(editor.id).sel().primary().unwrap().b,
+        bytes as usize
+    );
+    let before = settled(&mut a);
+    let peak = crate::alloc_count::peak_bytes() - base;
+    assert!(peak <= 12 * bytes + 64 * MIB, "JSON peak: {peak} bytes");
+
+    discard(&mut a);
+    let mut after_peak = isize::MIN;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(100));
+        let live = live_bytes();
+        after_peak = after_peak.max(live);
+        assert!(
+            live <= before + 16 * MIB,
+            "JSON allocated {} bytes after close",
+            live - before
+        );
+        a.poll_workspace_model();
+        let _ = a.scene();
+    }
+    eprintln!(
+        "single-line JSON: open/EOF peak {:+.1} MiB, largest post-close sample {:+.1} MiB over baseline",
+        peak as f64 / MIB as f64,
+        (after_peak - base) as f64 / MIB as f64,
+    );
+    assert_flat("single-line JSON close", base, settled(&mut a), MIB);
+}
+
+#[test]
+fn long_line_worker_stops_when_app_closes_during_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("mid-repair.json");
+    std::fs::write(&path, format!("[{}null]", r#"{"x":true},"#.repeat(50_000))).unwrap();
+    let (entered, started) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let (exited, stopped) = std::sync::mpsc::channel();
+    let mut a = app();
+    crate::language::PAUSE_NEXT_REPAIR.with(|slot| {
+        slot.replace(Some(crate::language::RepairPause {
+            entered,
+            resume: paused,
+            exited,
+        }));
+    });
+    named(&mut a, "open_file", json!({"file": path}));
+    wait_until(&mut a, "open repair fixture", |a| {
+        let tab = &a.workspace.tabs[a.workspace.active];
+        tab.path.as_ref() == Some(&path) && tab.loading.is_none()
+    });
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    discard(&mut a);
+    assert!(a.workspace.empty);
+    resume.send(()).unwrap();
+    // A generous timeout is a scheduler hang guard; the asserted bool comes
+    // from the in-progress repair bailing out at its paused token checkpoint.
+    assert!(stopped.recv_timeout(Duration::from_secs(2)).unwrap());
 }

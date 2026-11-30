@@ -665,6 +665,12 @@ impl Platform {
     }
 }
 impl Platform {
+    /// Sets the native watchdog's bounded event log for this interactive process.
+    #[cfg(any(target_os = "macos", windows))]
+    pub fn set_memory_guard_log_path(path: std::path::PathBuf) {
+        memory_guard::set_log_path(path);
+    }
+
     /// Current process footprint in bytes (physical footprint on macOS, private commit on Windows).
     pub fn memory_footprint() -> Option<u64> {
         #[cfg(target_os = "macos")]

@@ -12,6 +12,12 @@ pub(crate) struct Counting;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 static CALLS: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicIsize = AtomicIsize::new(0);
+
+fn grew(by: isize) {
+    let now = LIVE.fetch_add(by, Ordering::Relaxed) + by;
+    PEAK.fetch_max(now, Ordering::Relaxed);
+}
 
 // SAFETY: every method forwards to `System` with the caller's layout unchanged and
 // only adjusts a counter afterwards, so `System`'s guarantees carry over.
@@ -21,7 +27,7 @@ unsafe impl GlobalAlloc for Counting {
         let pointer = unsafe { System.alloc(layout) };
         CALLS.fetch_add(1, Ordering::Relaxed);
         if !pointer.is_null() {
-            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            grew(layout.size() as isize);
             sites::on_alloc(pointer as usize, layout.size());
         }
         pointer
@@ -31,7 +37,7 @@ unsafe impl GlobalAlloc for Counting {
         let pointer = unsafe { System.alloc_zeroed(layout) };
         CALLS.fetch_add(1, Ordering::Relaxed);
         if !pointer.is_null() {
-            LIVE.fetch_add(layout.size() as isize, Ordering::Relaxed);
+            grew(layout.size() as isize);
             sites::on_alloc(pointer as usize, layout.size());
         }
         pointer
@@ -48,7 +54,7 @@ unsafe impl GlobalAlloc for Counting {
         let moved = unsafe { System.realloc(pointer, layout, size) };
         CALLS.fetch_add(1, Ordering::Relaxed);
         if !moved.is_null() {
-            LIVE.fetch_add(size as isize - layout.size() as isize, Ordering::Relaxed);
+            grew(size as isize - layout.size() as isize);
             sites::on_free(pointer as usize);
             sites::on_alloc(moved as usize, size);
         }
@@ -59,6 +65,15 @@ unsafe impl GlobalAlloc for Counting {
 /// Heap bytes currently allocated by the whole test process.
 pub(crate) fn live_bytes() -> isize {
     LIVE.load(Ordering::Relaxed)
+}
+
+/// Highest live heap since the last `reset_peak`.
+pub(crate) fn peak_bytes() -> isize {
+    PEAK.load(Ordering::Relaxed)
+}
+
+pub(crate) fn reset_peak() {
+    PEAK.store(LIVE.load(Ordering::Relaxed), Ordering::Relaxed);
 }
 
 /// Allocation and reallocation calls made by the whole test process so far.

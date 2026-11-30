@@ -2540,7 +2540,14 @@ impl View {
         if e.marked.is_none() {
             let ranges = document_rows(e, first..last);
             if let Some(l) = e.language.borrow_mut().as_mut() {
-                l.poll();
+                // Capped viewport repairs are applied by the model poll, not by
+                // drawing. A full wrap rebuild must paint the same highlight
+                // snapshot as a quick draw using cached row geometry.
+                if l.policy.highlighting != vel_largefile::HighlightMode::Viewport
+                    || e.document_metrics.longest_line_bytes < l.policy.max_highlight_line_bytes
+                {
+                    l.poll();
+                }
                 l.request_view(e.id, ranges.clone());
                 if !ranges.is_empty() {
                     let visible = ranges.first().unwrap().start..ranges.last().unwrap().end;
