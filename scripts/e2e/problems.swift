@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-private func problemsBundle(_ environment: Environment) throws -> (Environment, URL) {
+func disposableBundle(_ environment: Environment) throws -> (Environment, URL) {
     let bundle = environment.work.appendingPathComponent("Velocity-\(UUID().uuidString).app")
     let contents = bundle.appendingPathComponent("Contents")
     let launcher = contents.appendingPathComponent("MacOS/velocity")
@@ -82,7 +82,7 @@ func scenarioProblems(_ options: ArraySlice<String>) -> Never {
     let fixture: Environment
     let bundle: URL
     do {
-        (fixture, bundle) = try problemsBundle(environment)
+        (fixture, bundle) = try disposableBundle(environment)
     } catch {
         report.check(false, "create a disposable app bundle", detail: "\(error)")
         finish()
