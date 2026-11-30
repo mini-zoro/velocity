@@ -235,6 +235,24 @@ fn cloned_keymaps_keep_chords_and_appended_overrides_independent() {
 }
 
 #[test]
+fn shared_settings_layers_keep_local_overrides_and_copy_on_write() {
+    use vel_config::settings::{Layer, Settings};
+    let mut workspace = Settings::default();
+    workspace.set(Layer::User, "tab_size", json!(4));
+    let mut sheet = Settings::default();
+    sheet.set(Layer::View, "tab_size", json!(2));
+    sheet.share_layer_from(Layer::User, &workspace);
+    assert!(std::ptr::eq(
+        sheet.layer(Layer::User),
+        workspace.layer(Layer::User)
+    ));
+    workspace.set(Layer::User, "tab_size", json!(8));
+    assert_eq!(sheet.layer(Layer::User)["tab_size"], json!(4));
+    assert_eq!(sheet.usize("tab_size", 0), 2);
+    assert_eq!(workspace.usize("tab_size", 0), 8);
+}
+
+#[test]
 fn projected_settings_keep_values_and_revisions_distinguish_independent_configs() {
     use vel_config::settings::{Layer, Settings};
     let mut first = Settings::default();

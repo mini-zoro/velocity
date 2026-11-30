@@ -964,14 +964,17 @@ impl Workspace {
         for index in promote {
             self.make_permanent(index);
         }
-        let owners: Vec<_> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.editor.buffer.id() == t.document && t.lazy.is_none())
-            .map(|(i, _)| i)
-            .collect();
-        for owner in owners {
+        let mut shadows = std::collections::HashMap::<_, Vec<usize>>::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if tab.editor.buffer.id() != tab.document || tab.lazy.is_some() {
+                shadows.entry(tab.document).or_default().push(i);
+            }
+        }
+        for owner in 0..self.tabs.len() {
+            let tab = &self.tabs[owner];
+            if tab.editor.buffer.id() != tab.document || tab.lazy.is_some() {
+                continue;
+            }
             if let Err(error) = self.ensure_shared_view(owner, owner) {
                 if let Err(repair) = self.fail_shared_document(owner) {
                     self.resource_reports.push(repair);
@@ -980,17 +983,10 @@ impl Workspace {
                 continue;
             }
             let doc = self.tabs[owner].document;
-            let others: Vec<_> = self
-                .tabs
-                .iter()
-                .enumerate()
-                .filter(|(i, t)| *i != owner && t.document == doc)
-                .map(|(i, _)| i)
-                .collect();
-            if others.is_empty() {
+            let Some(others) = shadows.remove(&doc) else {
                 self.tabs[owner].shared_dirty = false;
                 continue;
-            }
+            };
             let dirty = self.tabs[owner].editor.buffer.is_dirty();
             for index in others {
                 if let Err(error) = self.ensure_shared_view(owner, index) {

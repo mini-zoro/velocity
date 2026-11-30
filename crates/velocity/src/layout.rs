@@ -1,11 +1,11 @@
 //! Incremental grapheme wrapping and fold projection with logarithmic row lookup.
 use std::{cell::RefCell, ops::Range, sync::Arc};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 use unicode_width::UnicodeWidthStr;
 use vel_buffer::{BufferId, ChangeId, ChangeSet, Region, VerticalLayout};
 use vel_render::invisibles::Invisible;
 use vel_render::typography::{WideAdvances, WideColumns};
-use vel_text::Text;
+use vel_text::{Text, TextSlice};
 
 #[path = "cjk_break_data.rs"]
 mod cjk_break_data;
@@ -330,6 +330,18 @@ impl Layout {
             self.geometry_revision = self.geometry_revision.wrapping_add(1);
         }
     }
+    pub(crate) fn discard_wrap_geometry(&mut self) {
+        if self.wrapped() {
+            let old = std::mem::replace(
+                self,
+                Self {
+                    geometry_revision: self.geometry_revision.wrapping_add(1),
+                    ..Self::default()
+                },
+            );
+            crate::language::retire(old);
+        }
+    }
     fn project_folds(&mut self, text: &Text) {
         fn plain_boundary(text: &Text, at: usize) -> bool {
             if at == 0 || at == text.len_bytes() {
@@ -417,6 +429,7 @@ impl Layout {
         if self.options.width == 0 && self.folds.is_empty() {
             self.lines.clear();
             self.heights.tree.clear();
+            self.shrink_rows();
             return;
         }
         if changes.changes().windows(2).any(|pair| {
@@ -525,7 +538,22 @@ impl Layout {
             }
             self.heights = Heights::build(&self.lines);
             self.rebuild_byte_rows();
+            if new_end - start < end - start {
+                self.shrink_rows();
+            }
         }
+    }
+    fn shrink_rows(&mut self) {
+        fn shrink<T>(rows: &mut Vec<T>) {
+            let len = rows.len();
+            if rows.capacity() > 2 * len + (1 << 20) / size_of::<T>() {
+                rows.shrink_to(len + len / 4);
+            }
+        }
+        shrink(&mut self.lines);
+        shrink(&mut self.wrap);
+        shrink(&mut self.heights.tree);
+        shrink(&mut self.byte_rows.tree);
     }
     fn rebuild_byte_rows(&mut self) {
         self.byte_rows = if self.options.width > 0 && self.folds.is_empty() {
@@ -996,12 +1024,119 @@ impl Layout {
     }
     fn make_line(&self, text: &Text, row: usize) -> (Line, WrapCache) {
         if self.options.width == 0 {
-            (self.make_unwrapped_line(text, row), WrapCache::default())
-        } else if self.invisible.is_some() {
-            self.make_line_impl::<true>(text, row)
-        } else {
-            self.make_line_impl::<false>(text, row)
+            return (self.make_unwrapped_line(text, row), WrapCache::default());
         }
+        let start = text.line_to_byte(row);
+        let line = text.line(row);
+        if line.len_bytes() >= crate::large::LONG_LINE {
+            self.make_streamed_line(text, row, start, line)
+        } else if self.invisible.is_some() {
+            self.make_line_impl::<true>(row, start, line)
+        } else {
+            self.make_line_impl::<false>(row, start, line)
+        }
+    }
+    fn make_streamed_line(
+        &self,
+        text: &Text,
+        row: usize,
+        start: usize,
+        line: TextSlice<'_>,
+    ) -> (Line, WrapCache) {
+        let len = line.len_bytes();
+        let Some((visible_start, hidden)) = self.fold_projection(row, start, len) else {
+            return (Line::default(), WrapCache::default());
+        };
+        // Long lines already use grid advances and omit invisible gaps. The unit
+        // reader can revisit lookahead after a word break without retaining it.
+        let cjk = line.chunks().any(|chunk| !chunk.is_ascii());
+        let indent = self.line_indent(&ByteReader::new(text, 0), start, len);
+        let mut source = WrapSource::new(line, &hidden, self.options.tab);
+        let mut point = WrapPoint {
+            byte: visible_start,
+            column: 0,
+            fold: hidden.partition_point(|f| f.start < visible_start),
+        };
+        let mut segments = Vec::new();
+        let mut dependencies = Vec::new();
+        let mut inspected = 0;
+        while let Some(first) = source.unit(point) {
+            let left = if segments.is_empty() { 0 } else { indent };
+            let mut col = left;
+            let mut cut = (point, first.start);
+            let mut legal = None;
+            let mut word = None;
+            let mut last_content = BreakKind::Space;
+            let mut prev = BreakKind::Space;
+            let mut lookahead = first.end;
+            let mut candidate = Some(first);
+            while let Some(unit) = candidate {
+                let from = cut.0;
+                let kind = match unit.kind {
+                    BreakKind::Inseparable if last_content.cjk() => BreakKind::NoStart,
+                    kind => kind,
+                };
+                lookahead = unit.end;
+                let not_first = from.column != point.column;
+                if cjk && not_first && last_content != BreakKind::Open && kind != BreakKind::NoStart
+                {
+                    legal = Some(cut);
+                    if prev == BreakKind::Space
+                        || prev.cjk()
+                        || (kind.cjk() && last_content != BreakKind::Space)
+                    {
+                        word = Some(cut);
+                    }
+                }
+                let width = unit.next.column - from.column + self.phantom_gap(start + unit.start);
+                if not_first && col + width > self.options.width {
+                    cut = word.or(legal).unwrap_or(cut);
+                    break;
+                }
+                cut = (unit.next, unit.end);
+                col += width;
+                if !cjk && kind == BreakKind::Space {
+                    word = Some(cut);
+                }
+                prev = kind;
+                if kind != BreakKind::Space {
+                    last_content = kind;
+                }
+                candidate = source.unit(unit.next);
+            }
+            let (next, end) = cut;
+            segments.push(Segment {
+                bytes: first.start..end,
+                indent: left,
+                source_column: point.column,
+                columns: next.column - point.column,
+            });
+            inspected = inspected.max(lookahead);
+            dependencies.push(Dependency {
+                end: lookahead,
+                inspected_until: inspected,
+            });
+            point = next;
+        }
+        if segments.is_empty() {
+            segments.push(Segment {
+                bytes: visible_start..len,
+                indent: 0,
+                source_column: 0,
+                columns: 0,
+            });
+            dependencies.push(Dependency::default());
+        }
+        (
+            Line {
+                segments: segments.into(),
+                hidden,
+            },
+            WrapCache {
+                dependencies: dependencies.into(),
+                ..WrapCache::default()
+            },
+        )
     }
     fn fold_projection(
         &self,
@@ -1089,9 +1224,13 @@ impl Layout {
             hidden,
         }
     }
-    fn make_line_impl<const GAPS: bool>(&self, text: &Text, row: usize) -> (Line, WrapCache) {
-        let start = text.line_to_byte(row);
-        let content = text.line(row).to_string();
+    fn make_line_impl<const GAPS: bool>(
+        &self,
+        row: usize,
+        start: usize,
+        line: TextSlice<'_>,
+    ) -> (Line, WrapCache) {
+        let content = line.to_string();
         let len = content.len();
         let Some((visible_start, hidden)) = self.fold_projection(row, start, len) else {
             return (Line::default(), WrapCache::default());
@@ -2133,6 +2272,138 @@ fn break_kinds(units: &[Unit<'_>], measured: bool) -> Vec<BreakKind> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct WrapPoint {
+    byte: usize,
+    column: usize,
+    fold: usize,
+}
+#[derive(Clone, Copy)]
+struct WrapUnit {
+    start: usize,
+    end: usize,
+    kind: BreakKind,
+    next: WrapPoint,
+}
+struct WrapSource<'a> {
+    line: TextSlice<'a>,
+    hidden: &'a [Range<usize>],
+    tab: usize,
+    chunk: &'a str,
+    base: usize,
+    cluster: String,
+}
+impl<'a> WrapSource<'a> {
+    fn new(line: TextSlice<'a>, hidden: &'a [Range<usize>], tab: usize) -> Self {
+        Self {
+            line,
+            hidden,
+            tab: tab.max(1),
+            chunk: "",
+            base: 0,
+            cluster: String::new(),
+        }
+    }
+    fn unit(&mut self, mut point: WrapPoint) -> Option<WrapUnit> {
+        let at = point.byte;
+        let len = self.line.len_bytes();
+        if let Some(fold) = self.hidden.get(point.fold)
+            && ((at < len && at >= fold.start) || fold.start == len)
+            && at >= fold.start
+        {
+            point.byte = self.line.ceil_char_boundary(fold.end.min(len));
+            point.column += 1;
+            point.fold += 1;
+            return Some(WrapUnit {
+                start: fold.start,
+                end: fold.end,
+                kind: BreakKind::Inseparable,
+                next: point,
+            });
+        }
+        if at >= len {
+            return None;
+        }
+        if at < self.base || at >= self.base + self.chunk.len() {
+            (self.chunk, self.base) = self.line.chunk_at_byte(at);
+        }
+        let tail = &self.chunk[at - self.base..];
+        let tab = self.tab;
+        let bytes = tail.as_bytes();
+        let byte = bytes[0];
+        let next = bytes.get(1);
+        let grapheme = if byte.is_ascii()
+            && next.is_some_and(u8::is_ascii)
+            && !(byte == b'\r' && next == Some(&b'\n'))
+        {
+            &tail[..1]
+        } else if basic_han(bytes)
+            && (bytes.get(3).is_some_and(u8::is_ascii) || basic_han(&bytes[3..]))
+        {
+            &tail[..3]
+        } else {
+            let g = tail.graphemes(true).next().expect("grapheme");
+            if g.len() < tail.len() || self.base + self.chunk.len() == len {
+                g
+            } else {
+                self.cross_chunk_grapheme(at, tail)
+            }
+        };
+        let width = match grapheme {
+            "\t" => tab - point.column % tab,
+            g if g.len() == 1 && byte.is_ascii() => 1,
+            g if g.len() == 3 && basic_han(g.as_bytes()) => 2,
+            g => g.width().max(1),
+        };
+        let kind = if grapheme.chars().all(char::is_whitespace) {
+            BreakKind::Space
+        } else if byte.is_ascii() {
+            BreakKind::Other
+        } else {
+            BreakKind::for_char(grapheme.chars().next().expect("grapheme"))
+        };
+        point.byte += grapheme.len();
+        point.column += width;
+        Some(WrapUnit {
+            start: at,
+            end: point.byte,
+            kind,
+            next: point,
+        })
+    }
+    fn cross_chunk_grapheme(&mut self, at: usize, tail: &'a str) -> &str {
+        let mut cursor = GraphemeCursor::new(0, self.line.len_bytes() - at, true);
+        let mut chunk = tail;
+        let mut base = 0;
+        self.cluster.clear();
+        loop {
+            match cursor.next_boundary(chunk, base) {
+                Ok(Some(end)) if base == 0 => return &tail[..end],
+                Ok(Some(end)) => {
+                    self.cluster.push_str(&chunk[..end - base]);
+                    return &self.cluster;
+                }
+                Err(GraphemeIncomplete::NextChunk) => {
+                    self.cluster.push_str(chunk);
+                    base += chunk.len();
+                    let next = self.line.chunk_at_byte(at + base);
+                    chunk = next.0;
+                    debug_assert_eq!(next.1, at + base);
+                }
+                Err(GraphemeIncomplete::PreContext(end)) => {
+                    let (context, context_base) = self.line.chunk_at_byte(at + end - 1);
+                    let start = context_base.max(at);
+                    cursor.provide_context(
+                        &context[start - context_base..at + end - context_base],
+                        start - at,
+                    );
+                }
+                _ => unreachable!("forward cursor within a nonempty line"),
+            }
+        }
+    }
+}
+
 // UAX #14's East Asian subset (LB13/14/21/22, with CJ treated as NS).
 // Prefer a legal word/CJK boundary within the budget; if punctuation doesn't
 // fit, take the preceding legal boundary. Impossible narrow rows still progress.
@@ -2307,6 +2578,53 @@ fn units_from<'a>(
 #[inline]
 fn basic_han(bytes: &[u8]) -> bool {
     matches!(bytes, [0xe4, 0xb8..=0xbf, ..] | [0xe5..=0xe9, ..])
+}
+
+#[cfg(test)]
+#[test]
+fn long_wrap_stream_matches_the_legacy_units_and_dependencies() {
+    let unit = "中文（标点）、잘😊… e\u{301}\t👩\u{200d}🚀🇨🇳 🇩🇪 12345 ";
+    for pad in [0, 1, 2, 3, 7] {
+        let line = format!(
+            "\t\t{}{}{}tail\r",
+            " ".repeat(pad),
+            unit.repeat(400),
+            "x".repeat(32_000)
+        );
+        let text = Text::from(line.as_str());
+        for width in [1, 17, 71, 128, line.len()] {
+            let mut layout = Layout {
+                options: Options {
+                    width,
+                    tab: 4,
+                    indent: true,
+                },
+                count: 1,
+                phantom_inline: vec![(0, 2), (3, 4)],
+                ..Layout::default()
+            };
+            for folded in [false, true] {
+                if folded {
+                    layout.folds = vec![Region::new(9, text.ceil_char_boundary(333))];
+                }
+                let (new, cache) = layout.make_streamed_line(&text, 0, 0, text.line(0));
+                let (old, old_cache) = layout.make_line_impl::<true>(0, 0, text.line(0));
+                assert_eq!(
+                    new.segments.len(),
+                    old.segments.len(),
+                    "pad {pad}, width {width}, folded {folded}"
+                );
+                assert!(
+                    new == old,
+                    "different segments at pad {pad}, width {width}, folded {folded}"
+                );
+                assert!(
+                    cache.dependencies == old_cache.dependencies,
+                    "different lookahead at pad {pad}, width {width}, folded {folded}"
+                );
+            }
+        }
+    }
 }
 
 /// Physical line body length without allocating or scanning its contents.

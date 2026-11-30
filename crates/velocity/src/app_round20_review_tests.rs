@@ -450,11 +450,10 @@ fn r20_pure_insert_minimap_width_is_refreshed_by_next_publication() {
     });
     let language = a.workspace.editor().language.borrow();
     let language = language.as_ref().unwrap();
-    let sample = language.minimap.iter().find(|line| line.row == 0).unwrap();
-    let width = sample
-        .tokens
+    let (_, tokens) = language.minimap.line(0).unwrap();
+    let width = tokens
         .iter()
-        .map(|token| token.column + token.width)
+        .map(|token| token.column() + token.width())
         .max()
         .unwrap_or(0);
     assert_eq!(width, 19);

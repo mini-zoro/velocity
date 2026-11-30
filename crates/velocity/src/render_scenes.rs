@@ -1286,6 +1286,29 @@ fn r5_overlay(fixture: &Fixture, dark: bool, overlay: &str, text: &str) -> Resul
     Ok(app)
 }
 
+fn r5_goto_anything(fixture: &Fixture, dark: bool) -> Result<App, String> {
+    let mut app = r5_editor(fixture, dark)?;
+    let path = fixture
+        .docs("说明.md")
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !app.panels.goto_has_indexed_file(&path) {
+        if Instant::now() >= deadline {
+            return Err("r5_goto_anything: folder scan did not publish the fixture file".into());
+        }
+        let viewport = app.viewport();
+        app.panels.poll(&mut app.workspace, viewport);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    named(
+        &mut app,
+        "show_overlay",
+        json!({"overlay":"goto", "text":"说明"}),
+    );
+    Ok(app)
+}
+
 fn r5_find(fixture: &Fixture, dark: bool, panel: &str) -> Result<App, String> {
     let mut app = r5_editor(fixture, dark)?;
     named(&mut app, "show_panel", json!({"panel": panel}));
@@ -2066,7 +2089,7 @@ const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "r5_goto_anything",
         size: (1200., 800.),
-        build: |f, d| r5_overlay(f, d, "goto", "说明"),
+        build: r5_goto_anything,
     },
     Scenario {
         name: "r5_goto_symbol",

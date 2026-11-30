@@ -7,6 +7,7 @@
 //! not grow by more than a small slack, whatever the per-iteration peak was.
 use super::*;
 use crate::alloc_count::{allocation_calls, live_bytes, peak_bytes, reset_peak};
+use vel_buffer::{Region, Selection};
 use vel_text::Text;
 
 pub(super) const MIB: isize = 1024 * 1024;
@@ -940,4 +941,175 @@ fn long_line_worker_stops_when_app_closes_during_repair() {
     // A generous timeout is a scheduler hang guard; the asserted bool comes
     // from the in-progress repair bailing out at its paused token checkpoint.
     assert!(stopped.recv_timeout(Duration::from_secs(2)).unwrap());
+}
+
+fn write_word_fixture(path: &Path, bytes: usize) {
+    use std::io::Write as _;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+    let mut left = bytes;
+    let mut line = Vec::new();
+    for i in 0.. {
+        line.clear();
+        for word in i * 10..i * 10 + 10 {
+            write!(line, "w{word:05x} ").unwrap();
+        }
+        line.push(b'\n');
+        let n = left.min(line.len());
+        out.write_all(&line[..n]).unwrap();
+        left -= n;
+        if left == 0 {
+            break;
+        }
+    }
+    out.flush().unwrap();
+}
+
+#[test]
+#[ignore = "memory soak: run alone with --ignored --test-threads=1"]
+fn memory_soak_large_edit_keeps_one_word_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("words.txt");
+    write_word_fixture(&path, 8 * MIB as usize);
+    let mut a = app();
+    let base = settled(&mut a);
+    reset_peak();
+    named(&mut a, "open_file", json!({"file": path}));
+    let await_analysis = |a: &mut App| {
+        wait_until(a, "word index", |a| {
+            a.workspace
+                .editor()
+                .language
+                .borrow()
+                .as_ref()
+                .is_some_and(|l| l.analysis.is_some())
+        });
+    };
+    await_analysis(&mut a);
+    let source = a
+        .workspace
+        .editor()
+        .language
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .words
+        .clone();
+    for edit in 0..10 {
+        if edit == 9 {
+            let editor = a.workspace.editor_mut();
+            editor.set_selection(Selection::from_regions(
+                (0..1000).map(|i| Region::caret(editor.text.line_to_byte(i * 100))),
+            ));
+        }
+        a.handle_text_input(
+            None,
+            TextInput::Insert {
+                text: "x".into(),
+                replacement: None,
+            },
+        );
+        let _ = a.scene();
+        await_analysis(&mut a);
+        let language = a.workspace.editor().language.borrow();
+        let language = language.as_ref().unwrap();
+        let analysis = language.analysis.as_ref().unwrap();
+        assert_eq!(analysis.version, a.workspace.editor().buffer.change_id());
+        assert!(Arc::ptr_eq(&source, &analysis.words));
+        assert!(source.estimated_storage_bytes() < 4 * MIB as usize);
+    }
+    assert_flat("large edit settled", base, settled(&mut a), 96 * MIB);
+    assert_flat("large edit peak", base, peak_bytes(), 128 * MIB);
+}
+
+#[test]
+#[ignore = "memory soak: run alone with --ignored --test-threads=1"]
+fn memory_soak_200_small_tabs_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = app();
+    let base = settled(&mut a);
+    for i in 0..200 {
+        let path = dir.path().join(format!("doc{i}.rs"));
+        std::fs::write(
+            &path,
+            format!("fn item_{i}() {{ let value_{i} = {i}; }}\n").repeat(200),
+        )
+        .unwrap();
+        named(&mut a, "open_file", json!({"file": path}));
+    }
+    assert_eq!(a.workspace.tabs.len(), 200);
+    wait_until(&mut a, "small tab analyses", |a| {
+        a.workspace.tabs.iter().all(|t| {
+            t.editor
+                .language
+                .borrow()
+                .as_ref()
+                .is_some_and(|l| l.ready())
+        })
+    });
+    assert_flat("200 small tabs", base, settled(&mut a), 200 * 265 * 1024);
+}
+
+#[test]
+#[ignore = "memory soak: run alone with --ignored --test-threads=1"]
+fn memory_soak_truncated_output_retained_budget() {
+    let mut a = app();
+    let base = settled(&mut a);
+    a.panels.configure_output(&a.workspace, None, true);
+    a.panels.panel = Some(crate::panels::Panel::Output);
+    let chunk = "build output line with some words error: file.rs:12:3 warning\n".repeat(1600);
+    for _ in 0..(20 * MIB as usize).div_ceil(chunk.len()) {
+        a.builds.append_stdout_for_test(&mut a.panels, &chunk);
+        a.panels.poll(&mut a.workspace, 0..0);
+        let _ = a.scene();
+    }
+    assert!(a.panels.output.starts_with("[output truncated]"));
+    named(&mut a, "hide_panel", json!({}));
+    a.trim_memory(super::memory::Trim::Pressure);
+    assert_flat("truncated output", base, settled(&mut a), 32 * MIB);
+}
+
+#[test]
+#[ignore = "memory soak: run alone with --ignored --test-threads=1"]
+fn memory_soak_wrapped_four_megabyte_line_peak() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("line.txt");
+    let line = "abcd ef ".repeat(MIB as usize / 2);
+    std::fs::write(&path, line).unwrap();
+    let mut a = app();
+    let base = settled(&mut a);
+    reset_peak();
+    named(&mut a, "open_file", json!({"file": path}));
+    let _ = a.scene();
+    assert!(a.workspace.editor().layout.borrow().wrapped());
+    assert_flat("wrapped long line peak", base, peak_bytes(), 16 * MIB);
+}
+
+#[test]
+#[ignore = "memory soak: run alone with --ignored --test-threads=1"]
+fn memory_soak_close_during_word_analysis_recovers_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mid-analysis.txt");
+    write_word_fixture(&path, 50 * MIB as usize);
+    let mut a = app();
+    let base = settled(&mut a);
+    let (entered, started) = std::sync::mpsc::channel();
+    crate::language::PAUSE_NEXT_WORD_INDEX.with(|slot| slot.replace(Some(entered)));
+    named(&mut a, "open_file", json!({"file": path}));
+    started
+        .recv_timeout(crate::test_timing::HANG_GUARD)
+        .unwrap();
+    let close = Instant::now();
+    discard(&mut a);
+    let before = live_bytes() - base;
+    while live_bytes() > base + 4 * MIB && close.elapsed() < Duration::from_secs(2) {
+        a.poll_workspace_model();
+        a.panels.poll(&mut a.workspace, 0..0);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!(
+        "close mid-analysis: immediate {:+.1} MiB; recovery {:?}",
+        before as f64 / MIB as f64,
+        close.elapsed()
+    );
+    assert_flat("close mid-analysis", base, live_bytes(), 4 * MIB);
 }

@@ -404,12 +404,20 @@ fn minimap_samples_relocate_after_newlines_and_keep_unmodified_token_colors() {
         .as_ref()
         .unwrap()
         .minimap
-        .iter()
-        .map(|l| l.row)
+        .rows()
         .collect();
-    let original = e.language.borrow().as_ref().unwrap().minimap[20]
-        .tokens
-        .clone();
+    let color = |e: &Editor, row| {
+        e.language
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .minimap
+            .line(row)
+            .unwrap()
+            .1[0]
+            .color()
+    };
+    let original = color(&e, 20);
     e.set_caret(3, false);
     e.run("insert", &json!({"characters":"x"})).unwrap();
     assert_eq!(
@@ -418,23 +426,19 @@ fn minimap_samples_relocate_after_newlines_and_keep_unmodified_token_colors() {
             .as_ref()
             .unwrap()
             .minimap
-            .iter()
-            .map(|l| l.row)
+            .rows()
             .collect::<Vec<_>>(),
         rows
     );
-    assert_eq!(
-        e.language.borrow().as_ref().unwrap().minimap[20].tokens[0].color,
-        original[0].color
-    );
+    assert_eq!(color(&e, 20), original);
     e.set_caret(0, false);
     e.run("insert", &json!({"characters":"// header\n"}))
         .unwrap();
-    assert_eq!(e.language.borrow().as_ref().unwrap().minimap[20].row, 21);
     assert_eq!(
-        e.language.borrow().as_ref().unwrap().minimap[20].tokens[0].color,
-        original[0].color
+        e.language.borrow().as_ref().unwrap().minimap.rows().nth(20),
+        Some(21)
     );
+    assert_eq!(color(&e, 21), original);
 }
 
 #[test]

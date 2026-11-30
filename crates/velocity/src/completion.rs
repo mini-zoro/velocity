@@ -163,8 +163,6 @@ pub struct Completion {
     pub waiting: bool,
     commit_pending: Option<CommitFallback>,
     last_version: Option<ChangeId>,
-    prepared: Option<std::sync::mpsc::Receiver<(ChangeId, Arc<vel_complete::BufferWords>)>>,
-    words: Option<(ChangeId, Arc<vel_complete::BufferWords>)>,
 }
 impl Default for Completion {
     fn default() -> Self {
@@ -182,8 +180,6 @@ impl Default for Completion {
             waiting: false,
             commit_pending: None,
             last_version: None,
-            prepared: None,
-            words: None,
         }
     }
 }
@@ -231,8 +227,6 @@ impl Completion {
         let previous = self.list.take();
         self.hide();
         self.last_version = None;
-        self.prepared = None;
-        self.words = None;
         self.list = previous.filter(|_| character.is_some_and(|c| c.is_alphanumeric() || c == '_'));
         if let Some(character) = character {
             self.request(
@@ -283,45 +277,34 @@ impl Completion {
             {
                 return Ok(changed);
             }
-            let scopes = editor
-                .language
-                .borrow()
-                .as_ref()
-                .and_then(|l| l.scope_snapshot_at(editor.caret));
-            let Some(scopes) = scopes else {
+            if matches!(invocation, Invocation::Typing { .. })
+                && (!settings.auto_complete
+                    || editor.text.len_bytes() > settings.auto_complete_size_limit)
+            {
+                self.hide();
+                return Ok(true);
+            }
+            let language = editor.language.borrow();
+            let Some(language) = language.as_ref() else {
+                return Ok(changed);
+            };
+            let Some(scopes) = language.scope_snapshot_at(editor.caret) else {
                 return Ok(changed);
             };
             if carets.iter().any(|p| scopes.scopes_at(*p).is_none()) {
                 return Ok(changed);
             }
-            if let Some(analysis) = editor
-                .language
-                .borrow()
+            // The language worker updates this same source. Automatic suggestions can
+            // use its previous vocabulary; replacement ranges and scopes are current.
+            let words = language
+                .analysis
                 .as_ref()
-                .and_then(|l| l.analysis.as_ref())
-                .filter(|a| a.version == version)
+                .map_or(&language.words, |a| &a.words);
+            let exact = (!matches!(invocation, Invocation::Typing { .. })).then_some(version);
+            if !editor.text.is_empty()
+                && editor.text.len_bytes() < vel_complete::BufferWords::WINDOW_THRESHOLD
+                && !words.ready(exact)
             {
-                self.words = Some((version, analysis.words.clone()));
-            }
-            if let Some((v, words)) = self.prepared.as_ref().and_then(|rx| rx.try_recv().ok()) {
-                self.prepared = None;
-                if v == version {
-                    self.words = Some((v, words));
-                }
-            }
-            if !self.words.as_ref().is_some_and(|(v, _)| *v == version) {
-                if self.prepared.is_none() {
-                    let text = editor.text.clone();
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::Builder::new()
-                        .name("velocity-completion-words".into())
-                        .spawn(move || {
-                            let _ =
-                                tx.send((version, Arc::new(vel_complete::BufferWords::new(&text))));
-                        })
-                        .map_err(|e| e.to_string())?;
-                    self.prepared = Some(rx);
-                }
                 return Ok(changed);
             }
             if self.service.is_none() {
@@ -332,7 +315,7 @@ impl Completion {
                 view_id: editor.id.0,
                 version,
                 text: editor.text.clone(),
-                words: self.words.as_ref().unwrap().1.clone(),
+                words: words.clone(),
                 settings,
                 invocation: match invocation {
                     Invocation::Typing { character, .. } => Invocation::Typing {
@@ -919,6 +902,12 @@ pub(crate) fn settings(editor: &Editor) -> CompletionSettings {
 }
 impl Editor {
     pub fn poll_completion(&mut self) -> bool {
+        if !self.completion.busy()
+            && self.completion.list.is_none()
+            && self.completion.commit_pending.is_none()
+        {
+            return false;
+        }
         let mut completion = std::mem::take(&mut self.completion);
         let result = completion.poll(self);
         let commit = if completion.busy() {

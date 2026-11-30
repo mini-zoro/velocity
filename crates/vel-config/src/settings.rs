@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     fmt,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -35,13 +35,26 @@ pub enum Layer {
 }
 type Observer = Arc<dyn Fn(&str, Option<&Value>) + Send + Sync>;
 /// Effective settings. Observers fire once per changed effective key.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Settings {
     revision: u64,
     cache_identity: u64,
-    single_layer: Option<usize>,
-    layers: [Map<String, Value>; 8],
+    populated: u8,
+    layers: [Arc<Map<String, Value>>; 8],
     observers: BTreeMap<String, Observer>,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        static EMPTY: OnceLock<Arc<Map<String, Value>>> = OnceLock::new();
+        let empty = EMPTY.get_or_init(Arc::default);
+        Self {
+            revision: 0,
+            cache_identity: 0,
+            populated: 0,
+            layers: std::array::from_fn(|_| empty.clone()),
+            observers: BTreeMap::new(),
+        }
+    }
 }
 impl fmt::Debug for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -69,13 +82,16 @@ impl Settings {
         let mut projected = Self {
             revision: self.revision,
             cache_identity: VALUE_ID.fetch_add(1, Ordering::Relaxed),
-            single_layer: Some(Layer::View as usize),
             ..Default::default()
         };
-        projected.layers[Layer::View as usize] = keys
+        let values: Map<_, _> = keys
             .into_iter()
             .filter_map(|key| self.get(key).map(|value| (key.into(), value.clone())))
             .collect();
+        if !values.is_empty() {
+            projected.layers[Layer::View as usize] = Arc::new(values);
+            projected.populated = 1 << Layer::View as usize;
+        }
         projected
     }
     /// Returns one unmerged source layer.
@@ -85,27 +101,42 @@ impl Settings {
     /// Looks up a value, resolving per-view through default values.
     #[inline]
     pub fn get(&self, key: &str) -> Option<&Value> {
-        if let Some(layer) = self.single_layer {
-            return self.layers[layer].get(key);
+        let mut populated = self.populated;
+        while populated != 0 {
+            let layer = 7 - populated.leading_zeros() as usize;
+            if let Some(value) = self.layers[layer].get(key) {
+                return Some(value);
+            }
+            populated &= !(1 << layer);
         }
-        self.layers.iter().rev().find_map(|m| m.get(key))
+        None
     }
     /// Replaces a whole source, notifying only on effective value changes.
     pub fn replace(&mut self, layer: Layer, values: Value) -> Result<(), String> {
-        let values = values
-            .as_object()
-            .ok_or("settings must be an object")?
-            .clone();
+        let Value::Object(values) = values else {
+            return Err("settings must be an object".into());
+        };
+        self.replace_shared(layer, Arc::new(values));
+        Ok(())
+    }
+    /// Replaces a source with another view's immutable layer; further edits are local.
+    pub fn share_layer_from(&mut self, layer: Layer, other: &Self) {
+        self.replace_shared(layer, other.layers[layer as usize].clone());
+    }
+    fn replace_shared(&mut self, layer: Layer, values: Arc<Map<String, Value>>) {
+        let before = (!self.observers.is_empty()).then(|| self.effective());
+        self.layers[layer as usize] = values;
+        self.layer_changed(layer, before);
+    }
+    fn layer_changed(&mut self, layer: Layer, before: Option<Map<String, Value>>) {
         self.revision += 1;
         self.cache_identity = VALUE_ID.fetch_add(1, Ordering::Relaxed);
-        let before = self.effective();
-        self.layers[layer as usize] = values;
-        let mut nonempty = self
-            .layers
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| (!m.is_empty()).then_some(i));
-        self.single_layer = nonempty.next().filter(|_| nonempty.next().is_none());
+        if self.layer(layer).is_empty() {
+            self.populated &= !(1 << layer as usize);
+        } else {
+            self.populated |= 1 << layer as usize;
+        }
+        let Some(before) = before else { return };
         let after = self.effective();
         let mut keys: Vec<_> = before.keys().chain(after.keys()).collect();
         keys.sort();
@@ -117,13 +148,12 @@ impl Settings {
                 }
             }
         }
-        Ok(())
     }
     /// Changes one setting in a layer.
     pub fn set(&mut self, layer: Layer, key: &str, value: Value) {
-        let mut values = self.layers[layer as usize].clone();
-        values.insert(key.into(), value);
-        self.replace(layer, Value::Object(values)).expect("object");
+        let before = (!self.observers.is_empty()).then(|| self.effective());
+        Arc::make_mut(&mut self.layers[layer as usize]).insert(key.into(), value);
+        self.layer_changed(layer, before);
     }
     /// Registers/replaces a named observer.
     pub fn observe(
@@ -141,7 +171,11 @@ impl Settings {
     pub fn effective(&self) -> Map<String, Value> {
         let mut out = Map::new();
         for layer in &self.layers {
-            out.extend(layer.clone());
+            out.extend(
+                layer
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
         }
         out
     }

@@ -274,20 +274,39 @@ impl DocumentHighlighter {
     }
     /// Scopes for validated lines only, without any parser work.
     pub fn scope_snapshot(&self, lines: Range<usize>) -> ScopeSnapshot {
+        self.scope_snapshot_cancellable(lines, || false)
+            .expect("not cancelled")
+    }
+    fn scope_snapshot_cancellable(
+        &self,
+        lines: Range<usize>,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<ScopeSnapshot> {
+        if cancelled() {
+            return None;
+        }
         let end = lines.end.min(self.text.len_lines());
         let start = lines.start.min(end);
-        ScopeSnapshot {
+        let mut snapshot = Vec::with_capacity(end - start);
+        let mut inexact = 0;
+        for (i, records) in self.records[start..end].chunks(256).enumerate() {
+            if cancelled() {
+                return None;
+            }
+            let validated = self.frontier.saturating_sub(start + i * 256);
+            snapshot.extend(records.iter().enumerate().map(|(row, record)| {
+                let record = record.as_ref().filter(|_| row < validated);
+                inexact += usize::from(record.is_none());
+                ScopedLine::new(record.map(|r| r.runs.clone()))
+            }));
+        }
+        (!cancelled()).then(|| ScopeSnapshot {
             version: self.version,
             text: self.text.clone(),
             range: start..end,
             stacks: self.scope_interner.stacks.clone(),
-            lines: (start..end)
-                .map(|line| {
-                    let record = self.records[line].as_ref().filter(|_| line < self.frontier);
-                    ScopedLine::new(record.map(|r| r.runs.clone()))
-                })
-                .collect(),
-        }
+            lines: ScopeLines::from_records(snapshot, inexact),
+        })
     }
     /// Query one validated line; no synchronous catch-up.
     pub fn scope_at(&self, line: usize, byte: usize) -> Option<ScopeStackId> {
@@ -482,6 +501,14 @@ impl DocumentHighlighter {
         let comparison = self.records[old_end - 1].clone();
         self.records
             .splice(first..old_end, std::iter::repeat_n(None, new_end - first));
+        if new_end - first < old_end - first {
+            let len = self.records.len();
+            if self.records.capacity()
+                > len.saturating_mul(2) + (1 << 20) / size_of::<Option<LineRecord>>()
+            {
+                self.records.shrink_to(len + len / 4);
+            }
+        }
         let reusable = old_frontier.max(old_reusable);
         self.reusable_to = if reusable >= old_end {
             reusable - old_end + new_end
@@ -1356,11 +1383,27 @@ impl HighlightService {
     }
     /// Nonblocking scopes without parser work; None while the worker owns the state or is stale.
     pub fn scope_snapshot(&self, version: ChangeId, lines: Range<usize>) -> Option<ScopeSnapshot> {
+        self.scope_snapshot_cancellable(version, lines, || false)
+    }
+    /// Also checks the dispatcher's latest requested version while copying scopes.
+    pub fn scope_snapshot_cancellable(
+        &self,
+        version: ChangeId,
+        lines: Range<usize>,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<ScopeSnapshot> {
         if version != self.version {
             return None;
         }
         let state = self.shared.try_lock().ok()?;
-        (state.version == version).then(|| state.scope_snapshot(lines))
+        if state.version != version {
+            return None;
+        }
+        state.scope_snapshot_cancellable(lines, || {
+            self.stop.load(Ordering::Acquire)
+                || self.current.load(Ordering::Acquire) != version.0
+                || cancelled()
+        })
     }
     /// Nonblocking single-point query. Resolve the returned ID through a scope snapshot.
     pub fn scope_at(&self, version: ChangeId, line: usize, byte: usize) -> Option<ScopeStackId> {

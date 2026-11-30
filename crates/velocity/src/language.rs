@@ -122,6 +122,19 @@ pub(crate) fn viewport_options(
 }
 
 impl HighlightFrontend {
+    fn idle(version: ChangeId) -> Self {
+        let (tx, _) = vel_mailbox::channel();
+        let (_, rx) = vel_mailbox::channel();
+        let (_, scopes) = vel_mailbox::channel();
+        Self {
+            tx,
+            rx,
+            scopes,
+            complete: Arc::new(AtomicBool::new(true)),
+            latest: Arc::new(AtomicU64::new(version.0)),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
     fn viewport(
         text: Text,
         version: ChangeId,
@@ -408,8 +421,11 @@ impl HighlightFrontend {
                         ready.store(full, Ordering::Release);
                         if full
                             && !published
-                            && let Some(scopes) =
-                                service.scope_snapshot(p.version, 0..text.len_lines())
+                            && let Some(scopes) = service.scope_snapshot_cancellable(
+                                p.version,
+                                0..text.len_lines(),
+                                || current.load(Ordering::Acquire) != p.version.0,
+                            )
                             && scopes.complete()
                             && let Some(symbols) = service.symbols(p.version)
                         {
@@ -709,17 +725,79 @@ pub struct Fold {
     pub level: usize,
     pub attributes: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct MiniToken {
-    pub column: usize,
-    pub width: usize,
-    pub color: vel_render::scene::Color,
+    column: u32,
+    width: u32,
+    color: [u8; 4],
+}
+impl MiniToken {
+    pub(crate) fn new(column: usize, width: usize, color: [u8; 4]) -> Self {
+        // Only the syntax prefix contributes tokens, and the minimap clips their widths.
+        Self {
+            column: u32::try_from(column).unwrap_or(u32::MAX),
+            width: u32::try_from(width).unwrap_or(u32::MAX),
+            color,
+        }
+    }
+    pub fn column(self) -> usize {
+        self.column as usize
+    }
+    pub fn width(self) -> usize {
+        self.width as usize
+    }
+    pub fn color(self) -> vel_render::scene::Color {
+        self.color.map(|c| f32::from(c) / 255.)
+    }
+}
+#[derive(Clone, Debug)]
+enum MiniTokens {
+    Range(Range<usize>),
+    Provisional(MiniToken),
 }
 #[derive(Clone, Debug)]
 pub struct MiniLine {
-    pub row: usize,
-    pub tokens: Vec<MiniToken>,
+    row: usize,
+    tokens: MiniTokens,
     pub non_ascii: bool,
+}
+#[derive(Clone, Debug, Default)]
+pub struct MiniMap {
+    lines: Vec<MiniLine>,
+    // Row coordinates and provisional edits are COW without copying the token payload.
+    tokens: Arc<Vec<MiniToken>>,
+}
+impl MiniMap {
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+    pub fn line(&self, row: usize) -> Option<(&MiniLine, &[MiniToken])> {
+        let line = self
+            .lines
+            .get(self.lines.partition_point(|l| l.row < row))?;
+        (line.row == row).then(|| {
+            let tokens = match &line.tokens {
+                MiniTokens::Range(range) => &self.tokens[range.clone()],
+                MiniTokens::Provisional(token) => std::slice::from_ref(token),
+            };
+            (line, tokens)
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lines.iter().map(|line| line.row)
+    }
+    #[cfg(test)]
+    pub(crate) fn single_for_test(token: MiniToken) -> Self {
+        Self {
+            lines: vec![MiniLine {
+                row: 0,
+                tokens: MiniTokens::Provisional(token),
+                non_ascii: true,
+            }],
+            tokens: Arc::default(),
+        }
+    }
 }
 #[derive(Debug)]
 pub struct Analysis {
@@ -728,7 +806,7 @@ pub struct Analysis {
     pub symbols: Vec<(String, usize)>,
     pub pairs: PairIndex,
     pub folds: Vec<Fold>,
-    pub minimap: Arc<[MiniLine]>,
+    pub minimap: Arc<MiniMap>,
     pub index_symbols: Arc<SymbolList>,
     pub words: Arc<vel_complete::BufferWords>,
     pub guides: Arc<vel_render::guides::GuideIndex>,
@@ -751,12 +829,8 @@ impl Analysis {
         let geometry = self.pairs.storage_bytes()
             + self.folds.capacity() * size_of::<Fold>()
             + self.guides.storage_bytes();
-        let minimap = size_of_val(self.minimap.as_ref())
-            + self
-                .minimap
-                .iter()
-                .map(|l| l.tokens.capacity() * size_of::<MiniToken>())
-                .sum::<usize>();
+        let minimap = self.minimap.lines.capacity() * size_of::<MiniLine>()
+            + self.minimap.tokens.capacity() * size_of::<MiniToken>();
         [
             symbols,
             geometry,
@@ -835,6 +909,7 @@ struct AnalysisTask {
     tx: vel_mailbox::Sender<Job>,
     rx: vel_mailbox::Receiver<Result<Arc<Analysis>, String>>,
     latest: Arc<AtomicU64>,
+    caret: Arc<std::sync::atomic::AtomicUsize>,
     /// Test probe: the version of the last job the worker finished with, whether it
     /// published an analysis or dropped the job as stale.
     #[cfg(test)]
@@ -847,6 +922,9 @@ thread_local! {
     /// finished with that version's job.
     pub(crate) static ANALYSIS_RUNS_AHEAD: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Parks the next word build after it has consumed its first rope chunk.
+    pub(crate) static PAUSE_NEXT_WORD_INDEX: RefCell<Option<mpsc::Sender<()>>> =
+        const { RefCell::new(None) };
 }
 #[derive(Debug)]
 struct Job {
@@ -866,52 +944,71 @@ impl Drop for AnalysisTask {
     }
 }
 impl AnalysisTask {
-    fn new(version: ChangeId) -> Result<Self, String> {
+    fn new(
+        version: ChangeId,
+        words: Arc<vel_complete::BufferWords>,
+        caret: usize,
+        enabled: bool,
+    ) -> Result<Self, String> {
         let (tx, jobs) = vel_mailbox::channel::<Job>();
         let (results, rx) = vel_mailbox::channel();
         let latest = Arc::new(AtomicU64::new(version.0));
         let current = latest.clone();
+        let caret = Arc::new(std::sync::atomic::AtomicUsize::new(caret));
+        let word_center = caret.clone();
         #[cfg(test)]
         let handled = Arc::new(AtomicU64::new(u64::MAX));
         #[cfg(test)]
         let finished = handled.clone();
-        std::thread::Builder::new()
-            .name("velocity-language".into())
-            .spawn(move || {
-                while let Ok(job) = jobs.recv() {
-                    if current.load(Ordering::Acquire) != job.scopes.version.0 {
+        if enabled {
+            #[cfg(test)]
+            let mut pause_words = PAUSE_NEXT_WORD_INDEX.with(|slot| slot.borrow_mut().take());
+            std::thread::Builder::new()
+                .name("velocity-language".into())
+                .spawn(move || {
+                    while let Ok(job) = jobs.recv() {
+                        if current.load(Ordering::Acquire) != job.scopes.version.0 {
+                            #[cfg(test)]
+                            finished.store(job.scopes.version.0, Ordering::Release);
+                            continue;
+                        }
                         #[cfg(test)]
-                        finished.store(job.scopes.version.0, Ordering::Release);
-                        continue;
-                    }
-                    #[cfg(test)]
-                    let version = job.scopes.version;
-                    let large_work = job.scopes.text.len_bytes() >= LARGE_TRANSIENT_BYTES;
-                    let result = analyze(&job, &current);
-                    drop(job);
-                    if large_work {
-                        vel_platform::memory_pressure::request();
-                    }
-                    match result {
-                        Ok(Some(value)) => {
-                            if results.send(Ok(Arc::new(value))).is_err() {
-                                break;
+                        let version = job.scopes.version;
+                        let large_work = job.scopes.text.len_bytes() >= LARGE_TRANSIENT_BYTES;
+                        let result = analyze(
+                            &job,
+                            &current,
+                            &words,
+                            &word_center,
+                            #[cfg(test)]
+                            pause_words.take(),
+                        );
+                        drop(job);
+                        if large_work {
+                            vel_platform::memory_pressure::request();
+                        }
+                        match result {
+                            Ok(Some(value)) => {
+                                if results.send(Ok(Arc::new(value))).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                let _ = results.send(Err(error));
                             }
                         }
-                        Ok(None) => {}
-                        Err(error) => {
-                            let _ = results.send(Err(error));
-                        }
+                        #[cfg(test)]
+                        finished.store(version.0, Ordering::Release);
                     }
-                    #[cfg(test)]
-                    finished.store(version.0, Ordering::Release);
-                }
-            })
-            .map_err(|e| e.to_string())?;
+                })
+                .map_err(|e| e.to_string())?;
+        }
         Ok(Self {
             tx,
             rx,
             latest,
+            caret,
             #[cfg(test)]
             handled,
         })
@@ -940,11 +1037,13 @@ pub struct Language {
     service: HighlightFrontend,
     task: AnalysisTask,
     pub analysis: Option<Arc<Analysis>>,
+    pub words: Arc<vel_complete::BufferWords>,
     pub guides: guide_state::Guides,
     pub styled: BTreeMap<usize, StyledLine>,
     pub errors: Vec<String>,
-    pub minimap: Arc<[MiniLine]>,
+    pub minimap: Arc<MiniMap>,
     pub scopes: Option<Arc<ScopeSnapshot>>,
+    pub(crate) dormant: bool,
     viewport_scopes: BTreeMap<usize, ViewportScopes>,
     repairing: Option<usize>,
     relief_pending: bool,
@@ -973,6 +1072,8 @@ impl Language {
         tab: usize,
         policy: vel_largefile::FeaturePolicy,
         settings: &vel_config::settings::Settings,
+        previous_words: Option<Arc<vel_complete::BufferWords>>,
+        caret: usize,
     ) -> Result<Self, String> {
         let reference = vel_highlight::detect_syntax(&assets.syntaxes, "", "", Some(syntax))
             .ok_or_else(|| format!("unknown syntax {syntax}"))?;
@@ -980,8 +1081,13 @@ impl Language {
         let name = reference.name.clone();
         let root = reference.scope;
         let closes_tags = reference.embeds_markup;
-        let task = AnalysisTask::new(version)?;
-        let service = if policy.highlighting == vel_largefile::HighlightMode::Viewport {
+        let words =
+            previous_words.unwrap_or_else(|| Arc::new(vel_complete::BufferWords::for_document()));
+        let dormant = text.is_empty();
+        let task = AnalysisTask::new(version, words.clone(), caret, policy.indexing && !dormant)?;
+        let service = if dormant {
+            HighlightFrontend::idle(version)
+        } else if policy.highlighting == vel_largefile::HighlightMode::Viewport {
             HighlightFrontend::viewport(
                 text.clone(),
                 version,
@@ -1022,11 +1128,14 @@ impl Language {
             service,
             task,
             analysis: None,
+            words,
             guides: Default::default(),
             styled: BTreeMap::new(),
             errors: Vec::new(),
-            minimap: Arc::from([]),
-            scopes: None,
+            minimap: Arc::default(),
+            scopes: dormant
+                .then(|| Arc::new(ScopeSnapshot::empty_document(text.clone(), version, root))),
+            dormant,
             viewport_scopes: BTreeMap::new(),
             repairing: None,
             relief_pending: text.len_bytes() >= vel_platform::memory_pressure::LARGE_WORK_BYTES,
@@ -1048,7 +1157,18 @@ impl Language {
             self.guides.rebase(&previous.text, &self.text, changes);
         }
     }
-    pub fn change(&mut self, text: Text, version: ChangeId, changes: ChangeSet, tab: usize) {
+    pub fn change(
+        &mut self,
+        text: Text,
+        version: ChangeId,
+        changes: ChangeSet,
+        tab: usize,
+        caret: usize,
+    ) {
+        if self.dormant {
+            // Editor::sync attaches the workers to the first nonempty snapshot.
+            return;
+        }
         if !self.relief_pending && vel_platform::memory_pressure::enabled() {
             let mut bytes = 0usize;
             self.relief_pending = changes.changes().iter().any(|change| {
@@ -1074,7 +1194,7 @@ impl Language {
                         == self.text.byte_to_line(c.old_range.end)
                         && text.byte_to_line(at) == text.byte_to_line(at + c.new_len)
                 });
-            let samples = Arc::make_mut(&mut self.minimap);
+            let samples = &mut Arc::make_mut(&mut self.minimap).lines;
             // Samples and old row ranges are both ordered. Visit each changed
             // range at most once instead of scanning all edits for each sample.
             let mut pending = changed_rows.as_slice();
@@ -1100,17 +1220,18 @@ impl Language {
                 if touched {
                     let line = text.line(sample.row).to_string();
                     sample.non_ascii = !line.is_ascii();
-                    sample.tokens = vec![MiniToken {
-                        column: 0,
-                        width: crate::editor::cells_with_tab(line.trim_end_matches('\n'), tab),
-                        color: rgba(self.scheme.default_style().foreground),
-                    }];
+                    sample.tokens = MiniTokens::Provisional(MiniToken::new(
+                        0,
+                        crate::editor::cells_with_tab(line.trim_end_matches('\n'), tab),
+                        self.scheme.default_style().foreground.rgba8(),
+                    ));
                 }
             }
         }
         // Publish the version to the analysis worker before the highlighter can parse
         // it. The highlighter hands each version's job to the worker exactly once; a job
         // that arrived before this store was dropped as stale and analysis never came.
+        self.task.caret.store(caret, Ordering::Relaxed);
         self.task.latest.store(version.0, Ordering::Release);
         self.service.send(HighlightCommand::Edit(
             text.clone(),
@@ -1144,6 +1265,10 @@ impl Language {
         if Arc::ptr_eq(&scheme, &self.scheme) {
             return;
         }
+        if self.dormant {
+            self.scheme = scheme;
+            return;
+        }
         let viewport = self.requested.as_ref().map(|(_, _, r)| r.clone());
         self.service.send(HighlightCommand::Scheme(
             scheme.clone(),
@@ -1155,7 +1280,7 @@ impl Language {
         self.styled.clear();
         self.repairing = None;
         self.requested = None;
-        self.minimap = Arc::from([]);
+        self.minimap = Arc::default();
         if let Some(analysis) = self.analysis.take() {
             retire(analysis);
         }
@@ -1264,8 +1389,10 @@ impl Language {
             return;
         }
         self.requested = Some(identity);
-        self.service
-            .send(HighlightCommand::Request(self.version, lines));
+        if !self.dormant {
+            self.service
+                .send(HighlightCommand::Request(self.version, lines));
+        }
     }
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
@@ -1308,6 +1435,9 @@ impl Language {
         changed
     }
     pub fn ready(&self) -> bool {
+        if self.dormant {
+            return true;
+        }
         if self.policy.highlighting == vel_largefile::HighlightMode::Viewport {
             return !self.busy();
         }
@@ -1370,6 +1500,9 @@ impl Language {
             })
     }
     pub fn busy(&self) -> bool {
+        if self.dormant {
+            return false;
+        }
         if self.policy.highlighting == vel_largefile::HighlightMode::Viewport {
             return self.requested.as_ref().is_some_and(|(_, _, ranges)| {
                 ranges.iter().any(|r| {
@@ -1393,6 +1526,9 @@ impl Language {
     /// Whether every row of the current view request is styled as a scene would
     /// draw it once highlighting settles (exact, or present for viewport highlighting).
     pub(crate) fn requested_rows_styled(&self) -> bool {
+        if self.dormant {
+            return true;
+        }
         let viewport = self.policy.highlighting == vel_largefile::HighlightMode::Viewport;
         self.requested
             .as_ref()
@@ -1533,7 +1669,13 @@ fn add_indent_fold(
     }
 }
 
-fn analyze(job: &Job, latest: &AtomicU64) -> Result<Option<Analysis>, String> {
+fn analyze(
+    job: &Job,
+    latest: &AtomicU64,
+    words: &Arc<vel_complete::BufferWords>,
+    caret: &std::sync::atomic::AtomicUsize,
+    #[cfg(test)] pause_words: Option<mpsc::Sender<()>>,
+) -> Result<Option<Analysis>, String> {
     let text = &job.scopes.text;
     let mut blocks: BTreeMap<Scope, Range<usize>> = BTreeMap::new();
     let mut block_folds = Vec::new();
@@ -1542,6 +1684,7 @@ fn analyze(job: &Job, latest: &AtomicU64) -> Result<Option<Analysis>, String> {
     let mut pairs = PairIndex::new(text.len_bytes());
     let mut angles = Vec::new();
     let mut minimap = Vec::new();
+    let mut tokens = Vec::new();
     let mut resolver = Highlighter::new(job.scheme.clone());
     // Interned IDs replace per-token scope-name conversion, selector resolution and
     // temporary ScopeStacks. Facts are local to this immutable snapshot and palette.
@@ -1561,7 +1704,7 @@ fn analyze(job: &Job, latest: &AtomicU64) -> Result<Option<Analysis>, String> {
             line
         }
         .to_string();
-        let mut tokens = Vec::new();
+        let first_token = tokens.len();
         let mut col = 0;
         for run in record.runs() {
             let range = run.start as usize..(run.end as usize).min(line.len());
@@ -1584,11 +1727,11 @@ fn analyze(job: &Job, latest: &AtomicU64) -> Result<Option<Analysis>, String> {
                 let width =
                     crate::editor::cells_with_tab_at(part.trim_end_matches('\n'), job.tab, col);
                 if !part.trim().is_empty() {
-                    tokens.push(MiniToken {
-                        column: col,
+                    tokens.push(MiniToken::new(
+                        col,
                         width,
-                        color: rgba(job.scheme.style_for_token(style, part).foreground),
-                    });
+                        job.scheme.style_for_token(style, part).foreground.rgba8(),
+                    ));
                 }
                 col += width;
             }
@@ -1649,7 +1792,7 @@ fn analyze(job: &Job, latest: &AtomicU64) -> Result<Option<Analysis>, String> {
         if row % step == 0 {
             minimap.push(MiniLine {
                 row,
-                tokens,
+                tokens: MiniTokens::Range(first_token..tokens.len()),
                 non_ascii: !line.is_ascii(),
             });
         }
@@ -1828,7 +1971,29 @@ fn analyze(job: &Job, latest: &AtomicU64) -> Result<Option<Analysis>, String> {
         ends.push(fold.range.end);
     }
     pairs.finish();
-    if latest.load(Ordering::Acquire) != job.scopes.version.0 {
+    #[cfg(test)]
+    let checks = std::cell::Cell::new(0);
+    let cancelled = || {
+        #[cfg(test)]
+        if let Some(entered) = &pause_words {
+            checks.set(checks.get() + 1);
+            if checks.get() == 4 && entered.send(()).is_ok() {
+                let deadline = std::time::Instant::now() + crate::test_timing::HANG_GUARD;
+                while latest.load(Ordering::Acquire) == job.scopes.version.0
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+            }
+        }
+        latest.load(Ordering::Acquire) != job.scopes.version.0
+    };
+    if !words.refresh(
+        text,
+        job.scopes.version,
+        caret.load(Ordering::Relaxed),
+        cancelled,
+    ) {
         return Ok(None);
     }
     Ok(Some(Analysis {
@@ -1838,9 +2003,12 @@ fn analyze(job: &Job, latest: &AtomicU64) -> Result<Option<Analysis>, String> {
         pairs,
         folds,
         guides: Arc::new(vel_render::guides::GuideIndex::new(guide_rows)),
-        minimap: minimap.into(),
+        minimap: Arc::new(MiniMap {
+            lines: minimap,
+            tokens: Arc::new(tokens),
+        }),
         index_symbols: job.symbols.clone(),
-        words: Arc::new(vel_complete::BufferWords::new(text)),
+        words: words.clone(),
     }))
 }
 fn add_block_fold(text: &Text, range: Range<usize>, folds: &mut Vec<Fold>) {
