@@ -361,6 +361,7 @@ pub(super) fn idle() {
     if let Some(template) = template() {
         with_template(&template, |app, window| app.on_idle(window));
     }
+    crate::memory_pressure::request_idle();
     schedule();
     update_idle_timer();
 }

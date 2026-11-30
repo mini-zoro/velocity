@@ -158,11 +158,13 @@ impl Panels {
                 workspace.transient_folders.remove(&path);
                 workspace.folders.retain(|folder| folder.path != path);
                 self.restart_index(workspace);
+                vel_platform::memory_pressure::request();
             }
             Edit::Clear => {
                 workspace.transient_folders.clear();
                 workspace.folders.clear();
                 self.restart_index(workspace);
+                vel_platform::memory_pressure::request();
             }
         }
         self.refresh_goto_after_last_root_closes(workspace);

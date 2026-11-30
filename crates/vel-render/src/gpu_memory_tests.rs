@@ -196,7 +196,8 @@ fn small_transparent_readback_preserves_the_framebuffer_extent() {
                 },
                 radius: 2.5,
                 color: [1., 0., 0., 0.5],
-            }],
+            }]
+            .into(),
             ..Default::default()
         }],
     };
@@ -283,7 +284,7 @@ fn huge_scene_instance_bytes_retire_after_sustained_small_frames() {
     };
     let small = Scene {
         layers: vec![Layer {
-            rects: vec![rect.clone()],
+            rects: vec![rect.clone()].into(),
             ..Default::default()
         }],
         ..Default::default()
@@ -294,7 +295,7 @@ fn huge_scene_instance_bytes_retire_after_sustained_small_frames() {
     let baseline_capacity = renderer.capacity;
     let huge = Scene {
         layers: vec![Layer {
-            rects: vec![rect; 60_000],
+            rects: vec![rect; 60_000].into(),
             ..Default::default()
         }],
         ..Default::default()
@@ -345,7 +346,8 @@ fn memory_trim_right_sizes_instances_and_rebuilds_the_atlas_on_draw() {
                     color: [1.; 4]
                 };
                 60_000
-            ],
+            ]
+            .into(),
             ..Default::default()
         }],
         ..Default::default()

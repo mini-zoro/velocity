@@ -1,14 +1,19 @@
 //! Test-only global allocator that counts live heap bytes, for memory soak tests.
 //!
-//! Every allocation in the test binary goes through here; the cost is one relaxed
-//! atomic add per call. The count is process-wide, so soak tests run alone:
+//! Rust allocations in the test binary go through here before reaching the same
+//! allocator as the release build. The counters are process-wide, so soak tests run alone:
 //! `cargo test -p velocity --bin velocity -- --ignored --test-threads=1 memory_soak`.
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
+    alloc::{GlobalAlloc, Layout},
     sync::atomic::{AtomicIsize, AtomicUsize, Ordering},
 };
 
 pub(crate) struct Counting;
+
+#[cfg(target_os = "macos")]
+const INNER: vel_platform::allocator::EditorAllocator = vel_platform::allocator::EditorAllocator;
+#[cfg(not(target_os = "macos"))]
+const INNER: std::alloc::System = std::alloc::System;
 
 static LIVE: AtomicIsize = AtomicIsize::new(0);
 static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -19,12 +24,12 @@ fn grew(by: isize) {
     PEAK.fetch_max(now, Ordering::Relaxed);
 }
 
-// SAFETY: every method forwards to `System` with the caller's layout unchanged and
-// only adjusts a counter afterwards, so `System`'s guarantees carry over.
+// SAFETY: all methods forward to the release allocator with the caller's layout
+// unchanged; tracking does not access or change the allocated memory.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: forwarded unchanged; see the impl comment.
-        let pointer = unsafe { System.alloc(layout) };
+        let pointer = unsafe { INNER.alloc(layout) };
         CALLS.fetch_add(1, Ordering::Relaxed);
         if !pointer.is_null() {
             grew(layout.size() as isize);
@@ -34,7 +39,7 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: forwarded unchanged; see the impl comment.
-        let pointer = unsafe { System.alloc_zeroed(layout) };
+        let pointer = unsafe { INNER.alloc_zeroed(layout) };
         CALLS.fetch_add(1, Ordering::Relaxed);
         if !pointer.is_null() {
             grew(layout.size() as isize);
@@ -46,12 +51,12 @@ unsafe impl GlobalAlloc for Counting {
         // Before the block can be reused by another thread's allocation.
         sites::on_free(pointer as usize);
         // SAFETY: forwarded unchanged; see the impl comment.
-        unsafe { System.dealloc(pointer, layout) };
+        unsafe { INNER.dealloc(pointer, layout) };
         LIVE.fetch_sub(layout.size() as isize, Ordering::Relaxed);
     }
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         // SAFETY: forwarded unchanged; see the impl comment.
-        let moved = unsafe { System.realloc(pointer, layout, size) };
+        let moved = unsafe { INNER.realloc(pointer, layout, size) };
         CALLS.fetch_add(1, Ordering::Relaxed);
         if !moved.is_null() {
             grew(size as isize - layout.size() as isize);

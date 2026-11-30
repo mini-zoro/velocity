@@ -176,6 +176,46 @@ struct TaskVmInfoRev1 {
     phys_footprint: u64,
 }
 
+// The SDK's revision 3 adds the ledger counters. The two graphics footprint
+// counters include the process's charged IOKit/IOSurface graphics memory,
+// which is not covered by malloc's view of the heap.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Default)]
+struct TaskVmInfoRev3 {
+    rev1: TaskVmInfoRev1,
+    _address_bounds: [u64; 2],
+    _ledger_through_media: [i64; 13],
+    graphics_footprint: i64,
+    graphics_footprint_compressed: i64,
+    _ledger_through_neural: [i64; 6],
+}
+
+#[cfg(target_os = "macos")]
+const TASK_VM_INFO_REV3_COUNT: libc::mach_msg_type_number_t =
+    (std::mem::size_of::<TaskVmInfoRev3>() / std::mem::size_of::<libc::natural_t>()) as u32;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn graphics_footprint_bytes() -> Option<u64> {
+    let mut info = TaskVmInfoRev3::default();
+    let mut count = TASK_VM_INFO_REV3_COUNT;
+    // SAFETY: the repr(C) layout matches the SDK's revision-3 prefix, and count
+    // gives the writable extent of info in natural_t units.
+    #[allow(deprecated)]
+    let result = unsafe {
+        libc::task_info(
+            libc::mach_task_self(),
+            TASK_VM_INFO,
+            (&raw mut info).cast(),
+            &mut count,
+        )
+    };
+    (result == libc::KERN_SUCCESS && count == TASK_VM_INFO_REV3_COUNT).then(|| {
+        (info.graphics_footprint.max(0) as u64)
+            .saturating_add(info.graphics_footprint_compressed.max(0) as u64)
+    })
+}
+
 #[cfg(target_os = "macos")]
 const TASK_VM_INFO: libc::task_flavor_t = 22;
 #[cfg(target_os = "macos")]
@@ -257,5 +297,16 @@ mod tests {
         );
         assert!(checked_footprint(libc::KERN_SUCCESS, 36, &info).is_err());
         assert!(checked_footprint(libc::KERN_FAILURE, 38, &info).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vm_info_graphics_ledger_matches_sdk() {
+        assert_eq!(
+            std::mem::offset_of!(TaskVmInfoRev3, graphics_footprint),
+            272
+        );
+        assert_eq!(TASK_VM_INFO_REV3_COUNT, 84);
+        assert!(graphics_footprint_bytes().is_some());
     }
 }

@@ -5,6 +5,8 @@
 //! coordinates. No AppKit or Metal objects are constructed by unit tests.
 
 pub mod accessibility;
+#[cfg(target_os = "macos")]
+pub mod allocator;
 mod display;
 #[cfg(any(target_os = "macos", test))]
 mod drawable_pool;
@@ -681,10 +683,11 @@ impl Platform {
         None
     }
 
-    /// Ask the native allocator to return unused heap pages, without evicting live pages.
+    /// Ask the native allocator to return unused heap pages. On macOS this
+    /// queues a best-effort pass on the quiet, rate-limited relief worker.
     pub fn release_free_heap_pages() {
         #[cfg(target_os = "macos")]
-        memory_pressure::release_free_pages();
+        memory_pressure::request();
         #[cfg(windows)]
         memory_guard::windows::compact_heap();
     }

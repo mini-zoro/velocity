@@ -29,6 +29,10 @@ mod feature_tests;
 #[cfg(test)]
 #[global_allocator]
 static ALLOCATOR: alloc_count::Counting = alloc_count::Counting;
+#[cfg(all(target_os = "macos", not(test)))]
+#[global_allocator]
+static ALLOCATOR: vel_platform::allocator::EditorAllocator =
+    vel_platform::allocator::EditorAllocator;
 #[cfg(any(target_os = "macos", windows))]
 mod field_chrome;
 mod git_ui;

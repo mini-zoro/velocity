@@ -27,6 +27,7 @@ impl App {
 
     pub(super) fn trim_memory(&mut self, level: Trim) -> MemoryCacheBytes {
         let pressure = level != Trim::Idle;
+        vel_render::scene::SolidRects::trim_minimap_spare();
         let mut sizes = MemoryCacheBytes::default();
         if let Some(renderer) = &mut self.renderer {
             (sizes.atlas, sizes.instances) = renderer.trim_memory(pressure);

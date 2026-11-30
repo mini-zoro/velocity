@@ -1,6 +1,20 @@
-//! Minimal libdispatch bindings for the main-queue memory pressure source.
+//! Darwin pressure notifications and live memory accounting for the watchdog.
 use crate::{MemoryPressure, macos};
-use std::{ffi::c_void, ptr::NonNull};
+use std::{ffi::c_void, mem::MaybeUninit, ptr::NonNull};
+
+pub(crate) fn live_memory_bytes() -> u64 {
+    let graphics = crate::metrics::graphics_footprint_bytes().unwrap_or(0);
+    let mut stats = MaybeUninit::<libc::malloc_statistics_t>::zeroed();
+    // SAFETY: stats is a writable malloc_statistics_t; NULL asks libmalloc
+    // to sum the registered zones, including the active default allocator.
+    let malloc_live = unsafe {
+        libc::malloc_zone_statistics(std::ptr::null_mut(), stats.as_mut_ptr());
+        stats.assume_init().size_in_use as u64
+    };
+    malloc_live
+        .saturating_add(crate::allocator::mapped_vm_bytes())
+        .saturating_add(graphics)
+}
 
 const WARN: libc::c_ulong = 0x02;
 const CRITICAL: libc::c_ulong = 0x04;
