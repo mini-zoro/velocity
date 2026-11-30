@@ -6277,7 +6277,11 @@ impl AppHandler for App {
             if self.settings_window {
                 self.poll_settings_window(w);
             } else {
-                let _ = self.poll_workspace_model();
+                // A hidden window repaints when it is shown again; only a visible
+                // one needs a frame for a result applied here.
+                if self.poll_workspace_model() && w.is_visible() {
+                    w.request_frame();
+                }
                 if let Err(error) = self.poll_workbench(w) {
                     self.named_error(Some(w), &error);
                 }

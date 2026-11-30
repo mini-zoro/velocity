@@ -38,25 +38,44 @@ struct HighlightCommands {
 }
 #[derive(Debug, Default)]
 struct HighlightResults {
-    batches: BTreeMap<(usize, usize), HighlightBatch>,
+    batches: BTreeMap<(usize, usize), HighlightPublication>,
     error: Option<String>,
+}
+#[derive(Debug)]
+struct HighlightPublication {
+    batch: HighlightBatch,
+    /// An inexact row whose capped prefix the worker is about to repair.
+    repairing: Option<usize>,
 }
 fn publish_batch(
     results: &vel_mailbox::Sender<HighlightResults>,
     batch: Result<HighlightBatch, String>,
 ) -> bool {
-    match batch {
-        Ok(batch) => results
+    publish_highlight(
+        results,
+        batch.map(|batch| HighlightPublication {
+            batch,
+            repairing: None,
+        }),
+    )
+}
+fn publish_highlight(
+    results: &vel_mailbox::Sender<HighlightResults>,
+    publication: Result<HighlightPublication, String>,
+) -> bool {
+    match publication {
+        Ok(publication) => results
             .update(|pending| {
+                let batch = &publication.batch;
                 let key = (batch.lines.start, batch.lines.end);
                 if pending
                     .batches
                     .get(&key)
-                    .is_some_and(|old| old.complete && !batch.complete)
+                    .is_some_and(|old| old.batch.complete && !batch.complete)
                 {
-                    return Some(batch);
+                    return Some(publication);
                 }
-                pending.batches.insert(key, batch)
+                pending.batches.insert(key, publication)
             })
             .is_ok(),
         Err(error) => results
@@ -119,6 +138,7 @@ impl HighlightFrontend {
         let latest = Arc::new(AtomicU64::new(version.0));
         let current = latest.clone();
         let options = viewport_options(settings);
+        let cap = options.max_highlight_line_bytes;
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         #[cfg(test)]
@@ -191,6 +211,11 @@ impl HighlightFrontend {
                     }
                     let before = engine.progress();
                     if refresh {
+                        let repairing = before.long_line.filter(|&row| {
+                            engine.text().line_len_bytes(row)
+                                + usize::from(row + 1 < before.total_lines)
+                                > cap
+                        });
                         for lines in &watched {
                             let batch = engine
                                 .request_lines(
@@ -198,8 +223,15 @@ impl HighlightFrontend {
                                     lines.clone(),
                                     std::time::Duration::from_millis(2),
                                 )
+                                .map(|batch| HighlightPublication {
+                                    repairing: repairing.filter(|&row| {
+                                        batch.lines.contains(&row)
+                                            && !batch.highlighted[row - batch.lines.start].exact
+                                    }),
+                                    batch,
+                                })
                                 .map_err(|e| e.to_string());
-                            if !publish_batch(&results, batch) {
+                            if !publish_highlight(&results, batch) {
                                 break 'worker;
                             }
                         }
@@ -914,6 +946,7 @@ pub struct Language {
     pub minimap: Arc<[MiniLine]>,
     pub scopes: Option<Arc<ScopeSnapshot>>,
     viewport_scopes: BTreeMap<usize, ViewportScopes>,
+    repairing: Option<usize>,
     relief_pending: bool,
     text: Text,
     scheme_revision: u64,
@@ -995,6 +1028,7 @@ impl Language {
             minimap: Arc::from([]),
             scopes: None,
             viewport_scopes: BTreeMap::new(),
+            repairing: None,
             relief_pending: text.len_bytes() >= vel_platform::memory_pressure::LARGE_WORK_BYTES,
             text,
             scheme_revision: 0,
@@ -1099,6 +1133,7 @@ impl Language {
             retire(analysis);
         }
         self.styled.clear();
+        self.repairing = None;
         self.requested = None;
         self.viewport_scopes.clear();
         if let Some(viewport) = viewport {
@@ -1118,6 +1153,7 @@ impl Language {
         self.scheme = scheme.clone();
         self.scheme_revision += 1;
         self.styled.clear();
+        self.repairing = None;
         self.requested = None;
         self.minimap = Arc::from([]);
         if let Some(analysis) = self.analysis.take() {
@@ -1128,9 +1164,12 @@ impl Language {
             self.request_visible(viewport);
         }
     }
-    fn accept(&mut self, batch: vel_highlight::HighlightBatch) -> bool {
+    fn accept(&mut self, HighlightPublication { batch, repairing }: HighlightPublication) -> bool {
         if batch.version != self.version || batch.scheme_revision != self.scheme_revision {
             return false;
+        }
+        if repairing.is_some() || self.repairing.is_some_and(|row| batch.lines.contains(&row)) {
+            self.repairing = repairing;
         }
         let changed = batch.highlighted.iter().any(|line| {
             !self
@@ -1333,9 +1372,10 @@ impl Language {
     pub fn busy(&self) -> bool {
         if self.policy.highlighting == vel_largefile::HighlightMode::Viewport {
             return self.requested.as_ref().is_some_and(|(_, _, ranges)| {
-                ranges
-                    .iter()
-                    .any(|r| r.clone().any(|row| !self.styled.contains_key(&row)))
+                ranges.iter().any(|r| {
+                    self.repairing.is_some_and(|row| r.contains(&row))
+                        || r.clone().any(|row| !self.styled.contains_key(&row))
+                })
             });
         }
         !self.ready()
@@ -2063,6 +2103,105 @@ pub fn command_pairs(language: Option<&Language>, text: &Text, byte: usize) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capped_highlight_repaints_cached_wrap_on_model_poll() {
+        use crate::{editor::Editor, view::View};
+        use vel_config::{json, settings::Layer};
+
+        let mut editor = Editor::new(Text::from(format!("[{}0]", "12,".repeat(32_768))));
+        editor.settings.set(Layer::View, "word_wrap", json!(true));
+        editor.settings.set(
+            Layer::View,
+            "large_file.max_highlight_line_bytes",
+            json!(32_768),
+        );
+        editor.sync();
+        let assets = Assets::bundled().unwrap();
+        let scheme = Arc::new(ColorScheme::velocity_dark());
+        editor
+            .attach_language(assets.clone(), "JSON", scheme.clone())
+            .unwrap();
+        editor.set_caret(0, false);
+        editor.run("insert", &json!({"characters": "7"})).unwrap();
+
+        // Deliver actual parser batches on a controlled mailbox. The scene must
+        // not see a different publication just because rebuilding geometry took longer.
+        let (tx, rx) = vel_mailbox::channel();
+        editor.language.borrow_mut().as_mut().unwrap().service.rx = rx;
+        let version = editor.buffer.change_id();
+        let syntax = assets.syntaxes.find_syntax_by_name("JSON").unwrap();
+        let mut highlighter = vel_highlight::ViewportHighlighter::new(
+            editor.text.clone(),
+            version,
+            assets.syntaxes.clone(),
+            syntax,
+            scheme,
+            viewport_options(&editor.settings),
+        );
+        let mut view = View::new(
+            vel_platform::Size {
+                width: 480.,
+                height: 240.,
+            },
+            8.,
+            12.,
+        );
+        let paint = |view: &mut View| {
+            view.scene(&editor)
+                .layers
+                .into_iter()
+                .flat_map(|layer| layer.text)
+                .map(|run| (run.text, run.color))
+                .collect::<Vec<_>>()
+        };
+        let plain = paint(&mut view);
+        assert!(editor.layout.borrow().long_wrapped(0));
+
+        let batch = highlighter
+            .request_lines(version, 0..1, Duration::from_secs(1))
+            .unwrap();
+        assert!(!batch.complete);
+        assert!(publish_highlight(
+            &tx,
+            Ok(HighlightPublication {
+                batch,
+                repairing: Some(0)
+            })
+        ));
+        let poll = || editor.language.borrow_mut().as_mut().unwrap().poll();
+        let busy = || editor.language.borrow().as_ref().unwrap().busy();
+        assert!(poll());
+        assert!(busy(), "plain placeholder must not make this repair idle");
+
+        highlighter.repair_long_line().unwrap();
+        let batch = highlighter
+            .request_lines(version, 0..1, Duration::ZERO)
+            .unwrap();
+        assert!(batch.complete);
+        assert!(publish_batch(&tx, Ok(batch)));
+        assert_eq!(paint(&mut view), plain);
+        view.clear_wrapped_rows();
+        editor.layout.borrow_mut().invalidate();
+        assert_eq!(
+            paint(&mut view),
+            plain,
+            "rebuilding geometry must not drain the worker"
+        );
+        let revision = editor.layout.borrow().geometry_revision;
+        let measured = view.wrapped_row_bytes;
+
+        assert!(poll(), "a highlight publication must request a repaint");
+        assert!(!busy());
+        assert_ne!(
+            paint(&mut view),
+            plain,
+            "the repaired prefix must paint without a reflow"
+        );
+        assert_eq!(editor.layout.borrow().geometry_revision, revision);
+        assert_eq!(view.wrapped_row_bytes, measured);
+    }
+
     #[test]
     fn plain_text_is_virtual_source_is_untouched_and_cache_observes_source_changes() {
         // No staging tree: the corpus is loaded in place, our Plain Text definition is an
