@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::Duration,
@@ -73,13 +73,28 @@ struct HighlightFrontend {
     scopes: vel_mailbox::Receiver<Arc<ScopeSnapshot>>,
     complete: Arc<std::sync::atomic::AtomicBool>,
     latest: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
 }
+
+#[cfg(test)]
+pub(crate) struct RepairPause {
+    pub entered: mpsc::Sender<()>,
+    pub resume: mpsc::Receiver<()>,
+    pub exited: mpsc::Sender<bool>,
+}
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAUSE_NEXT_REPAIR: RefCell<Option<RepairPause>> = const { RefCell::new(None) };
+}
+
+const LARGE_TRANSIENT_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn viewport_options(
     settings: &vel_config::settings::Settings,
 ) -> vel_highlight::ViewportOptions {
     vel_highlight::ViewportOptions {
         max_line_bytes: settings.usize("large_file.max_line_bytes", 16 * 1024),
+        max_highlight_line_bytes: crate::large::rules(settings).max_highlight_line_bytes as usize,
         max_viewport_lines: settings.usize("large_file.max_viewport_lines", 512),
         max_lookback_lines: settings.usize("large_file.max_lookback_lines", 256),
         checkpoint_interval: settings.usize("large_file.checkpoint_interval", 1024),
@@ -104,6 +119,10 @@ impl HighlightFrontend {
         let latest = Arc::new(AtomicU64::new(version.0));
         let current = latest.clone();
         let options = viewport_options(settings);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        #[cfg(test)]
+        let pause = PAUSE_NEXT_REPAIR.with(|slot| slot.borrow_mut().take());
         std::thread::Builder::new()
             .name("velocity-viewport-highlight".into())
             .spawn(move || {
@@ -119,10 +138,14 @@ impl HighlightFrontend {
                     reference,
                     scheme,
                     options,
-                );
+                )
+                .with_cancellation(stopping.clone());
                 let mut watched: Vec<Range<usize>> = Vec::new();
                 let mut refresh = true;
-                loop {
+                let mut large_work = false;
+                #[cfg(test)]
+                let mut cancelled_repair = false;
+                'worker: while !stopping.load(Ordering::Acquire) {
                     match commands.recv_timeout(std::time::Duration::from_millis(16)) {
                         Ok(commands) => {
                             if let Some((text, version, changes, _)) = commands.edit {
@@ -160,6 +183,9 @@ impl HighlightFrontend {
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
                     if engine.version().0 != current.load(Ordering::Acquire) {
                         continue;
                     }
@@ -174,23 +200,60 @@ impl HighlightFrontend {
                                 )
                                 .map_err(|e| e.to_string());
                             if !publish_batch(&results, batch) {
-                                return;
+                                break 'worker;
                             }
                         }
                     }
                     if !before.complete() {
+                        if stopping.load(Ordering::Acquire) {
+                            break;
+                        }
                         let result = if before.long_line.is_some() {
+                            #[cfg(test)]
+                            if let Some(pause) = &pause {
+                                let checks = std::cell::Cell::new(0);
+                                let result = engine.repair_long_line_with_check(&|| {
+                                    checks.set(checks.get() + 1);
+                                    // Preflight, parser entry, token zero, then token 256.
+                                    if checks.get() == 4 {
+                                        let _ = pause.entered.send(());
+                                        let _ = pause.resume.recv();
+                                    }
+                                    false
+                                });
+                                cancelled_repair =
+                                    matches!(result, Err(vel_highlight::Error::Cancelled));
+                                result
+                            } else {
+                                engine.repair_long_line()
+                            }
+                            #[cfg(not(test))]
                             engine.repair_long_line()
                         } else {
                             engine.advance(std::time::Duration::from_millis(2))
                         };
+                        if engine.take_peak_work_bytes() >= LARGE_TRANSIENT_BYTES {
+                            large_work = true;
+                            vel_platform::memory_pressure::request();
+                        }
                         if let Err(e) = result {
+                            if matches!(e, vel_highlight::Error::Cancelled) {
+                                break;
+                            }
                             publish_batch(&results, Err(e.to_string()));
                         }
                     }
                     let after = engine.progress();
                     ready.store(after.complete(), Ordering::Release);
                     refresh = after.parsed_lines != before.parsed_lines;
+                }
+                drop(engine);
+                if large_work {
+                    vel_platform::memory_pressure::request();
+                }
+                #[cfg(test)]
+                if let Some(pause) = pause {
+                    let _ = pause.exited.send(cancelled_repair);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -200,6 +263,7 @@ impl HighlightFrontend {
             scopes,
             complete,
             latest,
+            stop,
         })
     }
     fn new(
@@ -209,9 +273,13 @@ impl HighlightFrontend {
         mut tab: usize,
         analysis: vel_mailbox::Sender<Job>,
         indexing: bool,
+        max_highlight_line_bytes: usize,
     ) -> Result<Self, String> {
         let version = engine.version().0;
-        let mut service = HighlightService::new(engine).map_err(|e| e.to_string())?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let mut service =
+            HighlightService::with_cancellation(engine, stop.clone()).map_err(|e| e.to_string())?;
         let (tx, commands) = vel_mailbox::channel::<HighlightCommands>();
         let (results, rx) = vel_mailbox::channel();
         let (scope_tx, scopes) = vel_mailbox::channel();
@@ -227,7 +295,7 @@ impl HighlightFrontend {
                 let mut validated = false;
                 let mut published = false;
                 let mut refresh = std::time::Instant::now();
-                loop {
+                while !stopping.load(Ordering::Acquire) {
                     let idle = validated && pending.is_empty();
                     match commands.recv_timeout(std::time::Duration::from_millis(if idle {
                         50
@@ -323,6 +391,7 @@ impl HighlightFrontend {
                                             symbols: Arc::new(symbols),
                                             scheme: scheme.clone(),
                                             tab,
+                                            max_highlight_line_bytes,
                                         });
                                     }
                                     published = true;
@@ -376,6 +445,7 @@ impl HighlightFrontend {
             complete,
             scopes,
             latest,
+            stop,
         })
     }
     fn send(&self, command: HighlightCommand) {
@@ -413,6 +483,7 @@ impl HighlightFrontend {
 }
 impl Drop for HighlightFrontend {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         self.tx.cancel();
     }
 }
@@ -751,6 +822,7 @@ struct Job {
     symbols: Arc<SymbolList>,
     scheme: Arc<ColorScheme>,
     tab: usize,
+    max_highlight_line_bytes: usize,
 }
 impl Drop for AnalysisTask {
     fn drop(&mut self) {
@@ -780,7 +852,15 @@ impl AnalysisTask {
                         finished.store(job.scopes.version.0, Ordering::Release);
                         continue;
                     }
-                    match analyze(&job, &current) {
+                    #[cfg(test)]
+                    let version = job.scopes.version;
+                    let large_work = job.scopes.text.len_bytes() >= LARGE_TRANSIENT_BYTES;
+                    let result = analyze(&job, &current);
+                    drop(job);
+                    if large_work {
+                        vel_platform::memory_pressure::request();
+                    }
+                    match result {
                         Ok(Some(value)) => {
                             if results.send(Ok(Arc::new(value))).is_err() {
                                 break;
@@ -792,7 +872,7 @@ impl AnalysisTask {
                         }
                     }
                     #[cfg(test)]
-                    finished.store(job.scopes.version.0, Ordering::Release);
+                    finished.store(version.0, Ordering::Release);
                 }
             })
             .map_err(|e| e.to_string())?;
@@ -886,12 +966,14 @@ impl Language {
                     reference,
                     scheme.clone(),
                 )
+                .with_max_highlight_line_bytes(policy.max_highlight_line_bytes as usize)
                 .with_metadata(assets.metadata.clone()),
                 text.clone(),
                 scheme.clone(),
                 tab,
                 task.tx.clone(),
                 policy.indexing,
+                policy.max_highlight_line_bytes as usize,
             )?
         };
         Ok(Self {
@@ -1430,7 +1512,15 @@ fn analyze(job: &Job, latest: &AtomicU64) -> Result<Option<Analysis>, String> {
             return Ok(None);
         }
         let start = text.line_to_byte(row);
-        let line = text.line(row).to_string();
+        let line = text.line(row);
+        let line = if line.len_bytes() > job.max_highlight_line_bytes {
+            // Scopes and syntax-driven analysis stop at the same prefix.
+            let end = record.runs().next_back().map_or(0, |run| run.end as usize);
+            line.slice(0..end.min(line.len_bytes()))
+        } else {
+            line
+        }
+        .to_string();
         let mut tokens = Vec::new();
         let mut col = 0;
         for run in record.runs() {

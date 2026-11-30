@@ -283,11 +283,14 @@
   "large_file.viewport_bytes": 67108864,
   "large_file.viewport_lines": 1000000,
   "large_file.long_line_bytes": 16384,
+  // Syntax only reads this UTF-8 prefix (including any LF); the rest of the line is plain text.
+  "large_file.max_highlight_line_bytes": 1048576,
   "large_file.indexing_bytes": 67108864,
   "large_file.wrap_bytes": 16777216,
   "large_file.spell_bytes": 16777216,
   "large_file.diff_bytes": 67108864,
   "large_file.minimap_lines": 10000,
+  // Lines above the foreground budget get their syntax on the background worker.
   "large_file.max_line_bytes": 16384,
   "large_file.max_viewport_lines": 512,
   "large_file.max_lookback_lines": 256,

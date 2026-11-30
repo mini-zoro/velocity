@@ -1,6 +1,13 @@
 //! Process-wide memory maintenance on the native UI thread's existing poll ticks.
 use crate::{AppHandler, MemoryCacheBytes, MemoryPressure};
 use std::time::{Duration, Instant};
+#[cfg(any(target_os = "macos", windows))]
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::SystemTime,
+};
 
 #[cfg(target_os = "macos")]
 #[path = "memory_guard_macos.rs"]
@@ -8,6 +15,31 @@ pub(crate) mod macos;
 #[cfg(windows)]
 #[path = "memory_guard_windows.rs"]
 pub(crate) mod windows;
+
+#[cfg(any(target_os = "macos", windows))]
+static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(any(target_os = "macos", windows))]
+const LOG_BYTES: u64 = 64 * 1024;
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn set_log_path(path: PathBuf) {
+    let _ = LOG_PATH.set(path);
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn append_log(path: &Path, entry: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    if file.metadata()?.len().saturating_add(entry.len() as u64) > LOG_BYTES {
+        drop(file);
+        file = std::fs::File::create(path)?;
+    }
+    file.write_all(entry.as_bytes())
+}
 
 const GIB: u64 = 1 << 30;
 const QUIET: Duration = Duration::from_millis(750);
@@ -165,16 +197,42 @@ pub(crate) fn service(
         }
         wd.tick(now, foreground, Platform::memory_footprint, loaded_bytes)
     });
-    if let Some(request) = request
-        && let Some(sizes) = deliver(request)
-    {
-        Platform::release_free_heap_pages();
-        if let Request::Watchdog { before, documents } = request {
+    if let Some(request) = request {
+        let log = LOG_PATH.get();
+        let before = match request {
+            Request::Watchdog { before, .. } => Some(before),
+            _ if log.is_some() => Platform::memory_footprint(),
+            _ => None,
+        };
+        let sizes = deliver(request);
+        if sizes.is_some() {
+            Platform::release_free_heap_pages();
+        }
+        if let Some(path) = log {
+            let timestamp = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let footprint = before.map_or_else(|| "unavailable".into(), |n| n.to_string());
+            let reason = match request {
+                Request::Idle => "background-idle",
+                Request::Pressure(MemoryPressure::Warning) => "pressure-warning",
+                Request::Pressure(MemoryPressure::Critical) => "pressure-critical",
+                Request::Watchdog { .. } => "watchdog-ceiling",
+            };
+            let _ = append_log(
+                path,
+                &format!(
+                    "unix_ms={timestamp} footprint_bytes={footprint} reason={reason} trimmed={}\n",
+                    sizes.is_some(),
+                ),
+            );
+        }
+        if let (Request::Watchdog { before, documents }, Some(sizes)) = (request, sizes) {
             // This diagnostic read is paired with the triggering sample; it
             // doesn't schedule or trigger another watchdog decision.
             let after = Platform::memory_footprint()
                 .map_or_else(|| "unavailable".into(), |n| n.to_string());
-            use std::io::Write;
             let _ = writeln!(
                 std::io::stderr().lock(),
                 "velocity memory guard: before={before} after={after} document_bytes={documents} ceiling={} atlas_bytes={} instance_bytes={} font_bytes={} image_bytes={} find_bytes={}",
@@ -205,6 +263,20 @@ pub(crate) fn sum_caches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(target_os = "macos", windows))]
+    fn memory_guard_log_rolls_over_at_its_size_limit() {
+        let path = std::env::temp_dir().join(format!(
+            "velocity-test-memory-guard-{}.log",
+            std::process::id()
+        ));
+        let entry = "unix_ms=1 footprint_bytes=2 reason=watchdog-ceiling trimmed=true\n";
+        std::fs::write(&path, vec![b'x'; LOG_BYTES as usize]).unwrap();
+        let result = append_log(&path, entry).and_then(|()| std::fs::read_to_string(&path));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(result.unwrap(), entry);
+    }
 
     #[test]
     fn watchdog_ceiling_and_rate_limit() {

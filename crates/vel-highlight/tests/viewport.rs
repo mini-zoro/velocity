@@ -1,7 +1,10 @@
 use std::{sync::Arc, time::Duration};
 use vel_buffer::{Change, ChangeId, ChangeSet};
 use vel_color_scheme::ColorScheme;
-use vel_highlight::{DocumentHighlighter, ViewportHighlighter, ViewportOptions};
+use vel_highlight::{
+    DEFAULT_MAX_HIGHLIGHT_LINE_BYTES as CAP, DocumentHighlighter, StyleSpan, ViewportHighlighter,
+    ViewportOptions,
+};
 use vel_syntax::{SyntaxDefinition, SyntaxSet, SyntaxSetBuilder};
 use vel_text::Text;
 fn set() -> Arc<SyntaxSet> {
@@ -54,9 +57,9 @@ fn distant_view_does_not_parse_prefix_or_allocate_per_document_line() {
     assert!(fallback.highlighted.iter().all(|line| !line.exact));
 }
 #[test]
-fn oversized_line_is_capped_and_real_state_is_restored_by_background_repair() {
+fn deferred_line_under_cap_recovers_its_full_spans_and_following_state() {
     let set = set();
-    let text = Text::from(format!("/*\n{}*/\nlet after\n", "x".repeat(50_000_000)));
+    let text = Text::from(format!("/*\n{}*/\nlet after\n", "x".repeat(900 * 1024)));
     let mut engine = sparse(set.clone(), text.clone(), ViewportOptions::default());
     let batch = engine
         .request_lines(ChangeId(0), 0..4, Duration::from_secs(1))
@@ -64,7 +67,7 @@ fn oversized_line_is_capped_and_real_state_is_restored_by_background_repair() {
     assert!(batch.highlighted[0].exact);
     assert!(!batch.highlighted[1].exact);
     assert!(!batch.highlighted[2].exact);
-    assert_eq!(engine.stats().parsed_lines, 3); // Does not copy/parse the 50 MB line.
+    assert_eq!(engine.stats().parsed_lines, 3); // Does not copy/parse the deferred line.
     let p = engine.advance(Duration::from_secs(1)).unwrap();
     assert_eq!(p.long_line, Some(1));
     engine.repair_long_line().unwrap();
@@ -79,7 +82,116 @@ fn oversized_line_is_capped_and_real_state_is_restored_by_background_repair() {
     for (a, b) in repaired.highlighted.iter().zip(expected.highlighted) {
         assert_eq!(a.spans, b.spans);
     }
+    assert_eq!(repaired.highlighted[1].spans[0].range, 0..900 * 1024 + 2);
+    assert_ne!(
+        repaired.highlighted[1].spans[0].style,
+        ColorScheme::velocity_dark().default_style(),
+    );
     assert!(repaired.scopes.scope_at(2, 0).is_some());
+}
+#[test]
+fn over_cap_suffix_is_plain_and_next_line_uses_the_prefix_state() {
+    let set = set();
+    // The cap falls inside é, and the comment closer is in the skipped tail.
+    let text = Text::from(format!(
+        "/*{}é{}*/\nlet after\n",
+        "x".repeat(CAP - 3),
+        "y".repeat(CAP)
+    ));
+    let line_len = text.line_to_byte(1);
+    let plain_tail = StyleSpan {
+        range: CAP - 1..line_len,
+        style: ColorScheme::velocity_dark().default_style(),
+    };
+    let mut dense = fresh(set.clone(), text.clone());
+    let exact = dense
+        .request_lines(ChangeId(0), 0..2, Duration::ZERO)
+        .unwrap();
+    assert_eq!(exact.highlighted[0].spans[0].range, 0..CAP - 1);
+    assert_ne!(exact.highlighted[0].spans[0].style, plain_tail.style);
+    assert_eq!(exact.highlighted[0].spans.last(), Some(&plain_tail));
+    assert_eq!(
+        exact.highlighted[1].spans[0].style,
+        exact.highlighted[0].spans[0].style
+    );
+    assert!(exact.scopes.scope_at(0, CAP - 1).is_none());
+
+    // Raising the soft foreground budget cannot bypass the hard prefix limit.
+    let mut foreground = sparse(
+        set.clone(),
+        text.clone(),
+        ViewportOptions {
+            max_line_bytes: 4 * CAP,
+            ..ViewportOptions::default()
+        },
+    );
+    let immediate = foreground
+        .request_lines(ChangeId(0), 0..2, Duration::from_secs(1))
+        .unwrap();
+    assert!(immediate.complete);
+    assert_eq!(immediate.highlighted[0].spans, exact.highlighted[0].spans);
+
+    let mut sparse = sparse(
+        set,
+        text,
+        ViewportOptions {
+            checkpoint_interval: 1,
+            ..ViewportOptions::default()
+        },
+    );
+    let assert_output = |batch: vel_highlight::HighlightBatch| {
+        assert!(batch.complete);
+        for (a, b) in batch.highlighted.iter().zip(&exact.highlighted) {
+            assert_eq!(a.spans, b.spans);
+        }
+    };
+    assert!(
+        sparse
+            .advance(Duration::from_secs(1))
+            .unwrap()
+            .long_line
+            .is_some()
+    );
+    assert!(sparse.repair_long_line().unwrap().long_line.is_none());
+    assert!(sparse.advance(Duration::from_secs(1)).unwrap().complete());
+    assert_output(
+        sparse
+            .request_lines(ChangeId(0), 0..2, Duration::from_secs(1))
+            .unwrap(),
+    );
+    assert_output(sparse.repair_lines(ChangeId(0), 0..2).unwrap());
+    assert_eq!(
+        sparse.repair_lines(ChangeId(0), 1..2).unwrap().highlighted[0].spans,
+        exact.highlighted[1].spans,
+    );
+
+    dense
+        .set_color_scheme(Arc::new(ColorScheme::velocity_dark()))
+        .unwrap();
+    assert_output(
+        dense
+            .request_lines(ChangeId(0), 0..2, Duration::ZERO)
+            .unwrap(),
+    );
+}
+
+#[test]
+fn long_token_loop_observes_cancellation_without_finishing_the_line() {
+    use std::cell::Cell;
+    let set = set();
+    let mut state = vel_syntax::ParseState::new(set.clone(), &set.syntaxes()[0]);
+    let line = "let fn ".repeat(100_000);
+    let calls = Cell::new(0);
+    // The third call is inside the token loop, after a nonzero batch of tokens.
+    let cancelled = || {
+        calls.set(calls.get() + 1);
+        calls.get() == 3
+    };
+    assert!(matches!(
+        state.parse_line_uncached_cancellable(&line, Some(&cancelled)),
+        Err(vel_syntax::ParsingError::Cancelled)
+    ));
+    assert_eq!(calls.get(), 3);
 }
 #[test]
 fn evicted_checkpoints_edits_and_palette_changes_have_an_exact_repair_path() {

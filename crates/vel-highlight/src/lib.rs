@@ -30,6 +30,12 @@ pub use viewport::{ViewportHighlighter, ViewportOptions, ViewportProgress};
 
 /// Maximum synchronous catch-up time; a single regex search is cooperative, not preemptible.
 pub const VISIBLE_BUDGET: Duration = Duration::from_millis(2);
+/// Default syntax budget for one physical line, in UTF-8 bytes.
+pub const DEFAULT_MAX_HIGHLIGHT_LINE_BYTES: usize = 1024 * 1024;
+// Short-line parses are normally bounded by the worker's existing slice.
+const CANCELLABLE_LINE_BYTES: usize = 16 * 1024;
+// Reserve the final compact style offset for an exceptionally wide plain tail.
+const MAX_COMPACT_PREFIX: usize = u32::MAX as usize - 1;
 /// A half-open UTF-8 byte span relative to its line (including any trailing LF).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyleSpan {
@@ -91,6 +97,9 @@ pub struct HighlightProgress {
 /// Errors leave a failed snapshot unavailable; callers can keep rendering approximate text.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// This worker was retired; do not publish any partial parse.
+    #[error("highlight cancelled")]
+    Cancelled,
     /// A parser or scope-stack operation failed.
     #[error("highlight parse: {0}")]
     Parse(String),
@@ -163,6 +172,8 @@ pub struct DocumentHighlighter {
     stats: HighlightStats,
     line_scratch: String,
     parse_scratch: SharedLineOps,
+    max_highlight_line_bytes: usize,
+    stop: Option<Arc<AtomicBool>>,
     scope_cache: HashSet<Arc<ScopeStack>>,
     scope_interner: ScopeInterner,
     render_cache: RenderCache,
@@ -236,12 +247,19 @@ impl DocumentHighlighter {
             stats: HighlightStats::default(),
             line_scratch: String::new(),
             parse_scratch: SharedLineOps::default(),
+            max_highlight_line_bytes: DEFAULT_MAX_HIGHLIGHT_LINE_BYTES,
+            stop: None,
             scope_cache: HashSet::new(),
             scope_interner: ScopeInterner::new(Arc::new(MetadataSet::new())),
             render_cache: RenderCache::default(),
             #[cfg(feature = "profile")]
             profile: HighlightProfile::default(),
         }
+    }
+    /// Sets the per-line syntax budget before parsing.
+    pub fn with_max_highlight_line_bytes(mut self, bytes: usize) -> Self {
+        self.max_highlight_line_bytes = bytes.min(MAX_COMPACT_PREFIX);
+        self
     }
     /// Selects package/User preferences before parsing. Existing checkpoints are invalidated.
     pub fn with_metadata(mut self, metadata: Arc<MetadataSet>) -> Self {
@@ -371,17 +389,24 @@ impl DocumentHighlighter {
         // or recolored before reuse, even if their parsing checkpoints converge.
         self.reusable_to = self.frontier;
         let mut scopes = ScopeCursor::default();
+        let cancelled = || stopped(&self.stop);
         for row in 0..self.frontier {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
             let Some(record) = &self.records[row] else {
                 break;
             };
             let ops = record.ops.clone();
-            let line = self
-                .text
-                .slice(complete_line_range(&self.text, row))
-                .to_string();
+            let line = read_highlight_line(
+                &self.text,
+                complete_line_range(&self.text, row),
+                self.max_highlight_line_bytes,
+                &mut self.line_scratch,
+                &cancelled,
+            );
             let rendered = self.render_cache.render(
-                &line,
+                line,
                 &ops,
                 &mut scopes,
                 &mut self.resolver,
@@ -540,23 +565,32 @@ impl DocumentHighlighter {
         #[cfg(feature = "profile")]
         let phase = Instant::now();
         let row = self.frontier;
-        self.line_scratch.clear();
-        for chunk in self
-            .text
-            .slice(complete_line_range(&self.text, row))
-            .chunks()
-        {
-            self.line_scratch.push_str(chunk);
-        }
+        let cancelled = || stopped(&self.stop);
+        let line = read_highlight_line(
+            &self.text,
+            complete_line_range(&self.text, row),
+            self.max_highlight_line_bytes,
+            &mut self.line_scratch,
+            &cancelled,
+        );
         #[cfg(feature = "profile")]
         {
             self.profile.input += phase.elapsed();
         }
         #[cfg(feature = "profile")]
         let phase = Instant::now();
-        self.state
-            .parse_line_shared(&self.line_scratch, &mut self.parse_scratch)
-            .map_err(|e| Error::Parse(e.to_string()))?;
+        let result = if line.cancelled.is_some() || self.state.is_speculative() || line.capped() {
+            self.state.parse_line_shared_cancellable(
+                line.prefix,
+                &mut self.parse_scratch,
+                !line.capped(),
+                Some(&cancelled),
+            )
+        } else {
+            self.state
+                .parse_line_shared(line.prefix, &mut self.parse_scratch)
+        };
+        result.map_err(parse_error)?;
         #[cfg(feature = "profile")]
         {
             self.profile.parse += phase.elapsed();
@@ -592,12 +626,16 @@ impl DocumentHighlighter {
                     .as_ref()
                     .ok_or_else(|| Error::Parse("missing branch history".into()))?;
                 let ops = record.ops.clone();
-                let line = self
-                    .text
-                    .slice(complete_line_range(&self.text, n))
-                    .to_string();
+                let mut scratch = String::new();
+                let line = read_highlight_line(
+                    &self.text,
+                    complete_line_range(&self.text, n),
+                    self.max_highlight_line_bytes,
+                    &mut scratch,
+                    &cancelled,
+                );
                 let rendered = self.render_cache.render(
-                    &line,
+                    line,
                     &ops,
                     &mut scopes,
                     &mut self.resolver,
@@ -619,7 +657,7 @@ impl DocumentHighlighter {
             self.scopes = scopes;
         }
         let rendered = self.render_cache.render(
-            &self.line_scratch,
+            line,
             &output.ops,
             &mut self.scopes,
             &mut self.resolver,
@@ -700,10 +738,12 @@ impl DocumentHighlighter {
         for row in start..end {
             let exact = row < self.frontier;
             let spans = if exact {
-                self.render_cache.visual.expand(
-                    &self.records[row].as_ref().unwrap().spans,
-                    &self.scope_interner,
-                )
+                let shape = &self.records[row].as_ref().unwrap().spans;
+                self.render_cache
+                    .visual
+                    .expand(shape, &self.scope_interner, || {
+                        complete_line_range(&self.text, row).len()
+                    })
             } else {
                 default_spans(
                     complete_line_range(&self.text, row).len(),
@@ -734,6 +774,70 @@ fn complete_line_range(text: &Text, line: usize) -> Range<usize> {
         text.len_bytes()
     };
     start..end
+}
+#[derive(Clone, Copy)]
+struct HighlightLine<'a> {
+    prefix: &'a str,
+    len: usize,
+    cancelled: Option<&'a dyn Fn() -> bool>,
+}
+impl HighlightLine<'_> {
+    fn capped(self) -> bool {
+        self.len > self.prefix.len()
+    }
+    fn check(self) -> Result<(), Error> {
+        if self.cancelled.is_some_and(|check| check()) {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+#[cfg(test)]
+impl<'a> From<&'a str> for HighlightLine<'a> {
+    fn from(prefix: &'a str) -> Self {
+        Self {
+            prefix,
+            len: prefix.len(),
+            cancelled: None,
+        }
+    }
+}
+fn read_highlight_line<'a>(
+    text: &Text,
+    mut range: Range<usize>,
+    cap: usize,
+    scratch: &'a mut String,
+    cancelled: &'a dyn Fn() -> bool,
+) -> HighlightLine<'a> {
+    let len = range.len();
+    if len > cap {
+        range.end = text.floor_char_boundary(range.start + cap);
+    }
+    scratch.clear();
+    // Reserve once for a large prefix rather than doubling while copying leaves.
+    if range.len() > CANCELLABLE_LINE_BYTES && scratch.capacity() < range.len() {
+        *scratch = String::new();
+        scratch.reserve_exact(range.len().next_multiple_of(4096));
+    }
+    for chunk in text.slice(range).chunks() {
+        scratch.push_str(chunk);
+    }
+    HighlightLine {
+        prefix: scratch,
+        len,
+        cancelled: (len > CANCELLABLE_LINE_BYTES).then_some(cancelled),
+    }
+}
+fn stopped(stop: &Option<Arc<AtomicBool>>) -> bool {
+    stop.as_ref()
+        .is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+fn parse_error(error: vel_syntax::ParsingError) -> Error {
+    match error {
+        vel_syntax::ParsingError::Cancelled => Error::Cancelled,
+        error => Error::Parse(error.to_string()),
+    }
 }
 fn default_spans(len: usize, style: Style) -> Arc<[StyleSpan]> {
     if len == 0 {
@@ -804,7 +908,7 @@ struct RenderCache {
 impl RenderCache {
     fn render(
         &mut self,
-        line: &str,
+        line: HighlightLine<'_>,
         ops: &SharedScopeOperations,
         cursor: &mut ScopeCursor,
         resolver: &mut Highlighter,
@@ -817,10 +921,11 @@ impl RenderCache {
         let key = RenderKey {
             active: cursor.active,
             ops_address: ops.address(),
-            len: line.len(),
+            len: line.prefix.len(),
         };
-        if let Some(cached) = self.entries.get(&key)
-            && (line.is_ascii() || ops.matches_boundaries(line))
+        if !line.capped()
+            && let Some(cached) = self.entries.get(&key)
+            && (line.prefix.is_ascii() || ops.matches_boundaries(line.prefix))
         {
             #[cfg(feature = "profile")]
             {
@@ -854,7 +959,8 @@ impl RenderCache {
         let bytes = ops.payload_bytes()
             + std::mem::size_of_val(output.spans.as_ref())
             + std::mem::size_of_val(output.runs.storage().as_ref());
-        if !output.text_dependent
+        if !line.capped()
+            && !output.text_dependent
             && self.entries.len() < 8192
             && self.bytes.saturating_add(bytes) <= 4 * 1024 * 1024
             && wide
@@ -869,6 +975,9 @@ impl RenderCache {
                     output: output.clone(),
                 },
             );
+        }
+        if self.ops_scratch.capacity() > (1024 * 1024) / size_of::<(usize, ScopeStackOp)>() {
+            self.ops_scratch = Vec::new();
         }
         Ok(output)
     }
@@ -932,7 +1041,25 @@ impl SpanCache {
         shared
     }
 
-    fn expand(&mut self, shape: &Arc<VisualShape>, interner: &ScopeInterner) -> Arc<[StyleSpan]> {
+    fn expand(
+        &mut self,
+        shape: &Arc<VisualShape>,
+        interner: &ScopeInterner,
+        full_len: impl FnOnce() -> usize,
+    ) -> Arc<[StyleSpan]> {
+        // Compact prefix offsets still work for a physical line larger than
+        // 4 GiB. The last (plain) span uses the full length in that case.
+        if shape.last().is_some_and(|&(end, _)| end == u32::MAX) {
+            let len = full_len();
+            let mut start = 0;
+            return Arc::from_iter(shape.iter().map(|&(end, style)| {
+                let end = if end == u32::MAX { len } else { end as usize };
+                StyleSpan {
+                    range: std::mem::replace(&mut start, end)..end,
+                    style: interner.style(style),
+                }
+            }));
+        }
         let key = shape.as_ptr() as usize;
         if let Some(hit) = self.expanded.get(&key) {
             return hit.spans.clone();
@@ -967,6 +1094,7 @@ fn expand_shape(shape: &VisualShape, interner: &ScopeInterner) -> Arc<[StyleSpan
     }))
 }
 
+#[cfg(test)]
 fn style_line(
     line: &str,
     ops: &[(usize, ScopeStackOp)],
@@ -976,10 +1104,22 @@ fn style_line(
     visual: &mut SpanCache,
 ) -> Result<RenderedLine, Error> {
     let active = interner.intern(stack);
-    style_line_at(line, ops, stack, active, resolver, interner, visual)
+    style_line_at(
+        HighlightLine {
+            prefix: line,
+            len: line.len(),
+            cancelled: None,
+        },
+        ops,
+        stack,
+        active,
+        resolver,
+        interner,
+        visual,
+    )
 }
 fn style_line_at(
-    line: &str,
+    input: HighlightLine<'_>,
     ops: &[(usize, ScopeStackOp)],
     stack: &mut ScopeStack,
     mut active: ScopeStackId,
@@ -987,6 +1127,8 @@ fn style_line_at(
     interner: &mut ScopeInterner,
     visual: &mut SpanCache,
 ) -> Result<RenderedLine, Error> {
+    input.check()?;
+    let line = input.prefix;
     if line.len() > u32::MAX as usize {
         return Err(Error::Parse(
             "line exceeds compact scope range (4 GiB)".into(),
@@ -1036,7 +1178,10 @@ fn style_line_at(
             visual.push(range.end, style_id);
         }
     };
-    for group in ops.chunk_by(|a, b| a.0 == b.0) {
+    for (step, group) in ops.chunk_by(|a, b| a.0 == b.0).enumerate() {
+        if input.cancelled.is_some() && step.is_multiple_of(256) {
+            input.check()?;
+        }
         let byte = group[0].0;
         if byte < at || byte > line.len() || !line.is_char_boundary(byte) {
             return Err(Error::Parse("invalid UTF-8 scope operation".into()));
@@ -1048,6 +1193,12 @@ fn style_line_at(
         at = byte;
     }
     emit(at..line.len(), active, resolver, interner, visual);
+    if input.capped() {
+        // Do not change the scope cursor or synthesize syntax for the suffix.
+        // Pass the state at the end of the parsed prefix to the following row.
+        let plain = interner.intern_style(resolver.scheme().default_style());
+        visual.push(input.len.min(u32::MAX as usize), plain);
+    }
     let has_symbols = visual
         .scope_scratch
         .iter()
@@ -1085,6 +1236,14 @@ impl HighlightService {
     }
     /// Starts a named background thread. Construct one service per buffer, share it across views.
     pub fn new(engine: DocumentHighlighter) -> Result<Self, std::io::Error> {
+        Self::with_cancellation(engine, Arc::new(AtomicBool::new(false)))
+    }
+    /// Shares cancellation with a frontend that can outlive or own this service.
+    pub fn with_cancellation(
+        mut engine: DocumentHighlighter,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, std::io::Error> {
+        engine.stop = Some(stop.clone());
         let text = engine.text.clone();
         let version = engine.version;
         let scheme_revision = engine.scheme_revision;
@@ -1093,7 +1252,6 @@ impl HighlightService {
         let (tx, rx) = vel_mailbox::channel();
         let (result_tx, result_rx) = vel_mailbox::channel();
         let current = Arc::new(AtomicU64::new(version.0));
-        let stop = Arc::new(AtomicBool::new(false));
         let state = shared.clone();
         let latest = current.clone();
         let stopping = stop.clone();
@@ -1384,6 +1542,9 @@ fn worker(
                 }
             }
             Err(e) => {
+                if matches!(e, Error::Cancelled) {
+                    return;
+                }
                 let _ = tx.send(Err(e));
                 complete = true;
                 viewport = None;
@@ -1420,7 +1581,7 @@ mod render_tests {
                 stack,
             };
             cache
-                .render(text, &ops, &mut cursor, &mut resolver, &mut interner)
+                .render(text.into(), &ops, &mut cursor, &mut resolver, &mut interner)
                 .unwrap()
         };
         let a = render("source.a", "abc");
@@ -1502,7 +1663,7 @@ mod render_tests {
             .unwrap();
             let actual = cache
                 .render(
-                    "ab",
+                    "ab".into(),
                     &SharedScopeOperations::new(&ops),
                     &mut cursor,
                     &mut resolver,
@@ -1518,7 +1679,7 @@ mod render_tests {
         let ops = SharedScopeOperations::new(&[(1, ScopeStackOp::Noop)]);
         cache
             .render(
-                "ab",
+                "ab".into(),
                 &ops,
                 &mut ScopeCursor::default(),
                 &mut resolver,
@@ -1528,7 +1689,7 @@ mod render_tests {
         assert!(
             cache
                 .render(
-                    "é",
+                    "é".into(),
                     &ops,
                     &mut ScopeCursor::default(),
                     &mut resolver,
@@ -1561,7 +1722,7 @@ mod render_tests {
                 stack,
             };
             let rendered = cache
-                .render("ab", &ops, &mut cursor, &mut resolver, &mut interner)
+                .render("ab".into(), &ops, &mut cursor, &mut resolver, &mut interner)
                 .unwrap();
             if let Some(first) = &first {
                 assert!(Arc::ptr_eq(first, rendered.runs.storage()));
@@ -1594,7 +1755,13 @@ mod render_tests {
         let ops = SharedScopeOperations::default();
         for line in ["foo", "bar", "éx", "foo"] {
             let actual = cache
-                .render(line, &ops, &mut cursor(), &mut resolver, &mut interner)
+                .render(
+                    line.into(),
+                    &ops,
+                    &mut cursor(),
+                    &mut resolver,
+                    &mut interner,
+                )
                 .unwrap();
             let expected = style_line(
                 line,

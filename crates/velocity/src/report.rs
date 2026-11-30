@@ -298,6 +298,21 @@ fn default_output_path(
     log_dir: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<PathBuf, String> {
+    Ok(log_directory(log_dir, home)?.join(format!("interactive-{run_id}-{pid}.jsonl")))
+}
+#[cfg(any(target_os = "macos", windows))]
+pub fn memory_guard_log_path() -> Option<PathBuf> {
+    let dir = std::env::var_os("VELOCITY_LOG_DIR");
+    let home = std::env::var_os(if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "HOME"
+    });
+    log_directory(dir.as_deref(), home.as_deref())
+        .ok()
+        .map(|p| p.join("memory-guard.log"))
+}
+fn log_directory(log_dir: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, String> {
     #[cfg(windows)]
     let default = || vel_config::paths::windows_log_dir(home);
     #[cfg(not(windows))]
@@ -305,16 +320,18 @@ fn default_output_path(
         home.filter(|p| !p.is_empty())
             .map(|p| Path::new(p).join("Library/Logs/Velocity"))
     };
-    let directory = log_dir
+    log_dir
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .or_else(default)
-        .ok_or(if cfg!(windows) {
-            "telemetry needs VELOCITY_LOG_DIR, LOCALAPPDATA, or an explicit --output path"
-        } else {
-            "telemetry needs VELOCITY_LOG_DIR, HOME, or an explicit --output path"
-        })?;
-    Ok(directory.join(format!("interactive-{run_id}-{pid}.jsonl")))
+        .ok_or(
+            if cfg!(windows) {
+                "telemetry needs VELOCITY_LOG_DIR, LOCALAPPDATA, or an explicit --output path"
+            } else {
+                "telemetry needs VELOCITY_LOG_DIR, HOME, or an explicit --output path"
+            }
+            .into(),
+        )
 }
 fn memory_record(
     phase: &str,

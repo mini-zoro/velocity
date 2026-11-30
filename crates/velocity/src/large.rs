@@ -10,12 +10,13 @@ use std::{
 };
 use vel_buffer::{BufferId, ChangeId, ChangeSet};
 use vel_config::settings::Settings;
-use vel_largefile::{DocumentMetrics, FeaturePolicy, LargeDocumentPolicy, LongLineIndex};
+use vel_largefile::{
+    Cancellation, DocumentMetrics, FeaturePolicy, LargeDocumentPolicy, LongLineIndex,
+};
 use vel_text::Text;
 
 pub const LONG_LINE: usize = 16 * 1024;
-// Dropping a stale receiver cannot interrupt LongLineIndex construction. Bound actual
-// builders across generations/views, so typing before readiness cannot spawn a thread per key.
+// Bound actual builders across generations/views until cancelled workers exit.
 static INDEX_BUILDERS: AtomicUsize = AtomicUsize::new(0);
 #[derive(Debug)]
 struct IndexPermit;
@@ -47,6 +48,10 @@ pub fn rules(settings: &Settings) -> LargeDocumentPolicy {
         viewport_bytes: n("large_file.viewport_bytes", d.viewport_bytes),
         viewport_lines: n("large_file.viewport_lines", d.viewport_lines),
         long_line_bytes: n("large_file.long_line_bytes", d.long_line_bytes),
+        max_highlight_line_bytes: n(
+            "large_file.max_highlight_line_bytes",
+            d.max_highlight_line_bytes,
+        ),
         indexing_bytes: n("large_file.indexing_bytes", d.indexing_bytes),
         wrap_bytes: n("large_file.wrap_bytes", d.wrap_bytes),
         spell_bytes: n("large_file.spell_bytes", d.spell_bytes),
@@ -138,6 +143,12 @@ struct Pending {
     row: usize,
     tab: usize,
     rx: mpsc::Receiver<LongLineIndex>,
+    cancel: Cancellation,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
 }
 #[derive(Debug, Default)]
 struct Indexes {
@@ -264,11 +275,20 @@ impl LongLines {
                 cache.waiting = false;
                 let (tx, rx) = mpsc::channel();
                 let snapshot = text.clone();
+                let cancel = Cancellation::default();
+                let stop = cancel.clone();
                 if std::thread::Builder::new()
                     .name("velocity-long-line".into())
                     .spawn(move || {
                         let _permit = permit;
-                        let _ = tx.send(LongLineIndex::new(snapshot, row, tab));
+                        if let Some(index) =
+                            LongLineIndex::new_cancellable(snapshot, row, tab, || {
+                                stop.is_cancelled()
+                            })
+                            && !stop.is_cancelled()
+                        {
+                            let _ = tx.send(index);
+                        }
                     })
                     .is_ok()
                 {
@@ -279,6 +299,7 @@ impl LongLines {
                             row,
                             tab,
                             rx,
+                            cancel,
                         },
                     );
                 }

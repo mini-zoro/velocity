@@ -33,6 +33,9 @@ pub type ReplayedOps = Vec<(usize, ScopeOperations)>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ParsingError {
+    /// The caller retired this parse and will discard its state.
+    #[error("syntax parsing cancelled")]
+    Cancelled,
     #[error("Somehow main context was popped from the stack")]
     /// The grammar popped its protected main context.
     MissingMainContext,
@@ -122,7 +125,7 @@ pub(crate) struct InterpreterState {
     /// Line strings buffered while branch points are active, for potential
     /// cross-line `fail` replay. Only the strings are stored; the ops are
     /// returned to callers immediately (same as before).
-    pending_lines: Vec<String>,
+    pending_lines: Vec<Arc<str>>,
     /// How many times a zero-width escape has fired at each
     /// byte of the line being parsed.
     ///
@@ -725,11 +728,11 @@ impl InterpreterState {
             + 2 * size_of::<usize>()
             + stack_bytes(&self.stack, stacks)
             + self.proto_starts.capacity() * size_of::<usize>()
-            + self.pending_lines.capacity() * size_of::<String>()
+            + self.pending_lines.capacity() * size_of::<Arc<str>>()
             + self
                 .pending_lines
                 .iter()
-                .map(String::capacity)
+                .map(|line| line.len() + 2 * size_of::<usize>())
                 .sum::<usize>()
             + self.branch_points.capacity() * size_of::<BranchPoint>()
             + self
@@ -802,7 +805,7 @@ impl InterpreterState {
         line: &str,
         syntax_set: &SyntaxSet,
     ) -> Result<ParseLineOutput, ParsingError> {
-        self.parse_line_reusing(line, syntax_set, Vec::new())
+        self.parse_line_reusing(line, syntax_set, Vec::new(), None)
     }
 
     pub(crate) fn parse_line_reusing(
@@ -810,7 +813,11 @@ impl InterpreterState {
         line: &str,
         syntax_set: &SyntaxSet,
         ops: ScopeOperations,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<ParseLineOutput, ParsingError> {
+        if cancelled.is_some_and(|check| check()) {
+            return Err(ParsingError::Cancelled);
+        }
         if self.stack.is_empty() {
             return Err(ParsingError::MissingMainContext);
         }
@@ -830,7 +837,7 @@ impl InterpreterState {
         });
         self.line_number += 1;
 
-        let ops = self.parse_line_inner_from_reusing(line, syntax_set, 0, None, ops)?;
+        let ops = self.parse_line_inner_from_reusing(line, syntax_set, 0, None, ops, cancelled)?;
 
         // Collect any corrected ops produced by a cross-line `fail` during the
         // parse above.  These are stored by `handle_fail` in `self.flushed_ops`.
@@ -838,7 +845,7 @@ impl InterpreterState {
 
         // Keep the line string for potential future cross-line replay.
         if !self.branch_points.is_empty() {
-            self.pending_lines.push(line.to_string());
+            self.pending_lines.push(Arc::from(line));
             let keep_from = self
                 .branch_points
                 .iter()
@@ -882,18 +889,6 @@ impl InterpreterState {
         true
     }
 
-    /// Inner parsing loop: processes `line` with the current parser state and
-    /// returns the scope-stack operations.  Does **not** touch `pending_lines`
-    /// or `flushed_ops`, so it is safe to call recursively from `handle_fail`
-    /// for cross-line replay without re-entrancy issues.
-    fn parse_line_inner(
-        &mut self,
-        line: &str,
-        syntax_set: &SyntaxSet,
-    ) -> Result<Vec<(usize, ScopeStackOp)>, ParsingError> {
-        self.parse_line_inner_from(line, syntax_set, 0, None)
-    }
-
     /// Parse `line` starting at `start_at` rather than column 0. Used by
     /// cross-line `fail` replay: the first buffered line's pre-branch
     /// prefix was correctly parsed under the pre-branch state, so the
@@ -901,18 +896,6 @@ impl InterpreterState {
     /// When `start_at > 0` the `first_line` bookkeeping is skipped — the
     /// caller has already emitted (or preserved) the initial
     /// meta_content_scope push.
-    fn parse_line_inner_from(
-        &mut self,
-        line: &str,
-        syntax_set: &SyntaxSet,
-        start_at: usize,
-        // A branch that ran out at a byte of *this* string,
-        // to suppress there. See `ReplayRequest::skip`.
-        skip: Option<(usize, String)>,
-    ) -> Result<Vec<(usize, ScopeStackOp)>, ParsingError> {
-        self.parse_line_inner_from_reusing(line, syntax_set, start_at, skip, Vec::new())
-    }
-
     fn parse_line_inner_from_reusing(
         &mut self,
         line: &str,
@@ -920,6 +903,7 @@ impl InterpreterState {
         start_at: usize,
         skip: Option<(usize, String)>,
         mut res: ScopeOperations,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<ScopeOperations, ParsingError> {
         let mut match_start = start_at;
         res.clear();
@@ -958,7 +942,16 @@ impl InterpreterState {
         self.skipped_branches.extend(skip);
 
         let mut stalled = 0usize;
+        let mut steps = 0usize;
         loop {
+            // Count transitions rather than bytes: zero-width rules and branch
+            // retries can do real work without moving the match position.
+            if let Some(check) = cancelled {
+                if steps.is_multiple_of(256) && check() {
+                    return Err(ParsingError::Cancelled);
+                }
+                steps += 1;
+            }
             let previous = match_start;
             if !self.parse_next_token(
                 line,
@@ -968,6 +961,7 @@ impl InterpreterState {
                 &mut regions,
                 &mut non_consuming_push_at,
                 &mut res,
+                cancelled,
             )? {
                 break;
             }
@@ -1007,6 +1001,7 @@ impl InterpreterState {
         regions: &mut Region,
         non_consuming_push_at: &mut (usize, usize, usize),
         ops: &mut Vec<(usize, ScopeStackOp)>,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<bool, ParsingError> {
         // The guard is armed over the *range* a non-consuming
         // push reached, not over one depth of it, and what it watches for is a
@@ -1154,6 +1149,7 @@ impl InterpreterState {
                     non_consuming_push_at,
                     ops,
                     search_cache,
+                    cancelled,
                 );
             }
 
@@ -1256,6 +1252,7 @@ impl InterpreterState {
                 non_consuming_push_at,
                 ops,
                 search_cache,
+                cancelled,
             )?;
 
             Ok(true)
@@ -1486,6 +1483,7 @@ impl InterpreterState {
         non_consuming_push_at: &mut (usize, usize, usize),
         ops: &mut Vec<(usize, ScopeStackOp)>,
         search_cache: &mut SearchCache,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<bool, ParsingError> {
         let (match_start, match_end) = reg_match.regions.pos(0).unwrap();
         let context = reg_match.context;
@@ -1517,6 +1515,7 @@ impl InterpreterState {
                 ops,
                 search_cache,
                 syntax_set,
+                cancelled,
             );
         }
 
@@ -1653,6 +1652,7 @@ impl InterpreterState {
         ops: &mut Vec<(usize, ScopeStackOp)>,
         search_cache: &mut SearchCache,
         syntax_set: &SyntaxSet,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<bool, ParsingError> {
         // Find the branch point by name (most recent first), skipping
         // records whose alternative's pushed frame is no longer on
@@ -1781,7 +1781,7 @@ impl InterpreterState {
                     self.replay_pending = Some(request);
                     return Ok(false);
                 }
-                self.run_replays(request, syntax_set)?;
+                self.run_replays(request, syntax_set, cancelled)?;
 
                 // Restart the current line from the beginning under the
                 // restored state. including what ran out on
@@ -1961,7 +1961,7 @@ impl InterpreterState {
                 self.replay_pending = Some(request);
                 return Ok(false);
             }
-            self.run_replays(request, syntax_set)?;
+            self.run_replays(request, syntax_set, cancelled)?;
 
             // Restart the current line from the beginning — and what ran out
             // on it goes with the reading that ran out. See
@@ -2092,9 +2092,10 @@ impl InterpreterState {
         &mut self,
         mut req: ReplayRequest,
         syntax_set: &SyntaxSet,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<(), ParsingError> {
         loop {
-            let corrections = self.run_replay(&req, syntax_set)?;
+            let corrections = self.run_replay(&req, syntax_set, cancelled)?;
             self.flushed_ops.extend(corrections);
             match self.replay_pending.take() {
                 Some(next) => req = next,
@@ -2113,10 +2114,14 @@ impl InterpreterState {
         &mut self,
         req: &ReplayRequest,
         syntax_set: &SyntaxSet,
+        cancelled: Option<&dyn Fn() -> bool>,
     ) -> Result<ReplayedOps, ParsingError> {
-        let lines: Vec<String> = self.pending_lines[req.from..].to_vec();
+        let lines = self.pending_lines[req.from..].to_vec();
         let mut out = Vec::with_capacity(lines.len());
         for (i, line) in lines.iter().enumerate() {
+            if cancelled.is_some_and(|check| check()) {
+                return Err(ParsingError::Cancelled);
+            }
             // this buffered line's own number, for as long as
             // it is the one being parsed. Saved and put back, because a `fail`
             // on it reads `cur_line_number`. See `replay_line`.
@@ -2134,12 +2139,25 @@ impl InterpreterState {
                     replay.prefix = composed.clone();
                 }
                 let resume_at = req.resume_at.min(line.len());
-                let tail =
-                    self.parse_line_inner_from(line, syntax_set, resume_at, req.skip.clone())?;
+                let tail = self.parse_line_inner_from_reusing(
+                    line,
+                    syntax_set,
+                    resume_at,
+                    req.skip.clone(),
+                    Vec::new(),
+                    cancelled,
+                )?;
                 composed.extend(tail);
                 composed
             } else {
-                self.parse_line_inner(line, syntax_set)?
+                self.parse_line_inner_from_reusing(
+                    line,
+                    syntax_set,
+                    0,
+                    None,
+                    Vec::new(),
+                    cancelled,
+                )?
             };
             self.replay_line = outer;
             // The line `pending_lines[from + i]` is: the current line, less the

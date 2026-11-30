@@ -83,10 +83,19 @@ impl LongLineIndex {
     /// Builds metrics for an existing line. Tab size is clamped to at least one.
     /// Scans the line on a worker; unbounded Unicode context can add work.
     pub fn new(text: Text, row: usize, tab_size: usize) -> Self {
+        Self::new_cancellable(text, row, tab_size, || false).unwrap()
+    }
+    /// Builds full geometry, or discards the partial index if its view retires.
+    pub fn new_cancellable(
+        text: Text,
+        row: usize,
+        tab_size: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
         let base = text.line_to_byte(row);
         let bytes = text.line_len_bytes(row);
         let tab = tab_size.max(1);
-        let blocks = Self::build(&text, base, 0..bytes, tab);
+        let blocks = Self::build(&text, base, 0..bytes, tab, &cancelled)?;
         let mut result = Self {
             text,
             row,
@@ -97,29 +106,44 @@ impl LongLineIndex {
             tab,
             blocks,
         };
-        result.summarize();
-        result
+        result.summarize(cancelled)?;
+        Some(result)
     }
-    fn build(text: &Text, base: usize, range: Range<usize>, tab: usize) -> Vec<Block> {
+    fn build(
+        text: &Text,
+        base: usize,
+        range: Range<usize>,
+        tab: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Vec<Block>> {
         let view = text.slice(base + range.start..base + range.end);
         let mut at = 0;
         let mut blocks = Vec::new();
         while at < view.len_bytes() {
+            if cancelled() {
+                return None;
+            }
             let target = view.floor_char_boundary((at + BLOCK).min(view.len_bytes()));
             let mut end = if target == view.len_bytes() {
                 target
             } else {
-                view.next_grapheme_boundary(target)
+                view.grapheme_boundary_cancellable(target, true, &cancelled)?
             };
             // Isolate an exceptionally large cluster, so every multi-cluster
             // block remains bounded and queries never copy that cluster.
             if end - at > 2 * BLOCK {
-                let before = view.prev_grapheme_boundary(target);
+                let before = view.grapheme_boundary_cancellable(target, false, &cancelled)?;
                 if before > at {
                     end = before;
                 }
             }
-            let chunk = view.slice(at..end).to_string();
+            let mut chunk = String::new();
+            for part in view.slice(at..end).chunks() {
+                if cancelled() {
+                    return None;
+                }
+                chunk.push_str(part);
+            }
             let simple_ascii = chunk.bytes().all(|b| (0x20..=0x7e).contains(&b));
             let mut first_tab = None;
             let mut width = 0;
@@ -161,11 +185,14 @@ impl LongLineIndex {
             });
             at = end;
         }
-        blocks
+        Some(blocks)
     }
-    fn summarize(&mut self) {
+    fn summarize(&mut self, cancelled: impl Fn() -> bool) -> Option<()> {
         let (mut byte, mut grapheme, mut column) = (0, 0, 0);
         for i in 0..self.blocks.len() {
+            if i.is_multiple_of(256) && cancelled() {
+                return None;
+            }
             let same = i != 0
                 && self.blocks[i].uniform.is_some()
                 && self.blocks[i].uniform == self.blocks[i - 1].uniform;
@@ -185,6 +212,9 @@ impl LongLineIndex {
             b.run_start = run_start;
         }
         for i in (0..self.blocks.len()).rev() {
+            if i.is_multiple_of(256) && cancelled() {
+                return None;
+            }
             let same = i + 1 < self.blocks.len()
                 && self.blocks[i].uniform.is_some()
                 && self.blocks[i].uniform == self.blocks[i + 1].uniform;
@@ -197,6 +227,7 @@ impl LongLineIndex {
         self.bytes = byte;
         self.graphemes = grapheme;
         self.columns = column;
+        Some(())
     }
     fn block_at(&self, byte: usize) -> usize {
         self.blocks
@@ -490,8 +521,8 @@ impl LongLineIndex {
             hi += 1;
             end = old_end(&self.blocks, hi) - range.len() + inserted_bytes;
         }
-        let blocks = Self::build(&self.text, self.base, start..end, self.tab);
+        let blocks = Self::build(&self.text, self.base, start..end, self.tab, || false).unwrap();
         self.blocks.splice(lo..hi, blocks);
-        self.summarize();
+        self.summarize(|| false).unwrap();
     }
 }

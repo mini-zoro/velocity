@@ -420,13 +420,22 @@ impl<'a> TextSlice<'a> {
     }
     /// Next extended grapheme boundary (or EOF), with context across leaf edges.
     pub fn next_grapheme_boundary(&self, byte: usize) -> usize {
-        self.grapheme(byte, true)
+        self.grapheme_boundary_cancellable(byte, true, || false)
+            .unwrap()
     }
     /// Previous extended grapheme boundary (or zero), with context across leaf edges.
     pub fn prev_grapheme_boundary(&self, byte: usize) -> usize {
-        self.grapheme(byte, false)
+        self.grapheme_boundary_cancellable(byte, false, || false)
+            .unwrap()
     }
-    fn grapheme(&self, byte: usize, forward: bool) -> usize {
+    /// Finds the next (or previous) boundary, checking for cancellation between
+    /// rope leaves even when one extended grapheme spans many leaves.
+    pub fn grapheme_boundary_cancellable(
+        &self,
+        byte: usize,
+        forward: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<usize> {
         assert!(
             self.is_char_boundary(byte),
             "grapheme offset is out of bounds or not a scalar boundary"
@@ -434,6 +443,9 @@ impl<'a> TextSlice<'a> {
         let mut cursor = GraphemeCursor::new(byte, self.len_bytes(), true);
         let (mut chunk, mut start) = self.chunk_at_byte(byte);
         loop {
+            if cancelled() {
+                return None;
+            }
             let result = if forward {
                 cursor.next_boundary(chunk, start)
             } else {
@@ -441,7 +453,7 @@ impl<'a> TextSlice<'a> {
             };
             match result {
                 Ok(boundary) => {
-                    return boundary.unwrap_or(if forward { self.len_bytes() } else { 0 });
+                    return Some(boundary.unwrap_or(if forward { self.len_bytes() } else { 0 }));
                 }
                 Err(GraphemeIncomplete::NextChunk) => {
                     (chunk, start) = self.chunk_at_byte(start + chunk.len());

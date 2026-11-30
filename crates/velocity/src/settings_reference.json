@@ -114,6 +114,7 @@
   "large_file.load_bytes": {"effect": "next_open"},
   "large_file.long_line_bytes": {"effect": "immediate"},
   "large_file.max_checkpoints": {"effect": "immediate"},
+  "large_file.max_highlight_line_bytes": {"effect": "immediate"},
   "large_file.max_line_bytes": {"effect": "immediate"},
   "large_file.max_lookback_lines": {"effect": "immediate"},
   "large_file.max_viewport_lines": {"effect": "immediate"},
