@@ -215,3 +215,31 @@ fn allocator_concurrent_growth_and_cross_thread_free_stress() {
         }
     });
 }
+
+#[test]
+fn large_blocks_are_mapped_only_under_xzone_malloc() {
+    // xzone malloc is the default from macOS 26 on Apple silicon; earlier
+    // releases run the magazine allocator.
+    let version = std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .unwrap();
+    let major: u32 = String::from_utf8_lossy(&version.stdout)
+        .trim()
+        .split('.')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let xzone = default_zone_is_xzone();
+    eprintln!("macOS {major}: default zone is xzone = {xzone}");
+    if major <= 15 {
+        assert!(!xzone);
+    } else if major >= 26 && cfg!(target_arch = "aarch64") {
+        assert!(xzone);
+    }
+    // Repeated reads agree, so the process route never changes.
+    assert_eq!(default_zone_is_xzone(), xzone);
+    // Unit tests always exercise the mapping path.
+    assert!(maps_large_blocks());
+}

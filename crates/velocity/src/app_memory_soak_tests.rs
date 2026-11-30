@@ -111,6 +111,13 @@ pub(super) fn discard(a: &mut App) {
 fn memory_soak_long_lines_release_physical_footprint_on_close() {
     use std::io::Write;
 
+    // The magazine allocator before macOS 26 keeps large blocks itself; this
+    // measures the mappings used under xzone malloc.
+    if !vel_platform::allocator::maps_large_blocks() {
+        eprintln!("skipped: this allocator keeps large blocks in malloc");
+        return;
+    }
+
     const LINE_BYTES: usize = 3 * MIB as usize;
     const SLACK: u64 = 40 * MIB as u64;
     let dir = tempfile::tempdir().unwrap();

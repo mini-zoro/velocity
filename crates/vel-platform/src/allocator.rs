@@ -2,10 +2,19 @@
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     ptr,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
 mod vm_cache;
+
+// Where large blocks live is decided once per process, by the first large
+// allocation, before any large block exists. Every later alloc, realloc and
+// dealloc reads the same answer, so each block is always released by the
+// allocator that made it.
+const ROUTE_UNDECIDED: u8 = 0;
+const ROUTE_VM: u8 = 1;
+const ROUTE_SYSTEM: u8 = 2;
+static ROUTE: AtomicU8 = AtomicU8::new(ROUTE_UNDECIDED);
 
 // Low enough to catch document-sized work buffers, high enough to leave
 // ordinary editor allocations on libmalloc's fast path.
@@ -21,6 +30,110 @@ static CACHE: vm_cache::VmCache = vm_cache::VmCache::new();
 /// Rust blocks must be released through this allocator, not a C `free` callback.
 #[derive(Debug)]
 pub struct EditorAllocator;
+
+/// Whether large blocks get their own mappings in this process. Only xzone
+/// malloc (macOS 26 and later) needs them: it keeps freed pages until its own
+/// deferred reclaim runs, and its pressure relief does nothing. The magazine
+/// allocator of earlier releases returns large freed blocks itself, and taking
+/// them away leaves its medium zone's free pages dirty, which costs more than
+/// it saves. There every block stays with System, as before.
+pub fn maps_large_blocks() -> bool {
+    match ROUTE.load(Ordering::Relaxed) {
+        ROUTE_VM => true,
+        ROUTE_SYSTEM => false,
+        _ => decide_route(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn decide_route() -> bool {
+    // Unit tests exercise the mapping path on every release.
+    let vm = cfg!(test) || default_zone_is_xzone();
+    // Every thread computes the same answer, so a racing store is harmless.
+    ROUTE.store(if vm { ROUTE_VM } else { ROUTE_SYSTEM }, Ordering::Relaxed);
+    vm
+}
+
+/// The leading fields of `malloc_zone_t` in <malloc/malloc.h>.
+#[repr(C)]
+struct ZoneHead {
+    _functions: [*const libc::c_void; 12],
+    introspect: *const IntrospectionHead,
+    version: libc::c_uint,
+}
+
+/// The leading fields of `malloc_introspection_t`: 16 function pointers, then
+/// `zone_type`, which zones of version 14 and later provide.
+#[repr(C)]
+struct IntrospectionHead {
+    _functions: [*const libc::c_void; 16],
+    zone_type: libc::c_uint,
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(ZoneHead, introspect) == 96);
+    assert!(std::mem::offset_of!(ZoneHead, version) == 104);
+    assert!(std::mem::offset_of!(IntrospectionHead, zone_type) == 128);
+};
+
+fn default_zone_is_xzone() -> bool {
+    const MALLOC_ZONE_TYPE_XZONE: libc::c_uint = 1;
+    const MALLOC_ZONE_TYPE_PGM: libc::c_uint = 2;
+    const MALLOC_ZONE_TYPE_SANITIZER: libc::c_uint = 3;
+    unsafe extern "C" {
+        fn malloc_get_all_zones(
+            task: libc::mach_port_t,
+            reader: *const libc::c_void,
+            addresses: *mut *mut libc::uintptr_t,
+            count: *mut libc::c_uint,
+        ) -> libc::kern_return_t;
+    }
+    let mut addresses = ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: with this task and no reader, libmalloc returns its own registered
+    // zone array in place; nothing is allocated or copied.
+    #[allow(deprecated)]
+    let status = unsafe {
+        malloc_get_all_zones(
+            libc::mach_task_self(),
+            ptr::null(),
+            &mut addresses,
+            &mut count,
+        )
+    };
+    if status != 0 || addresses.is_null() {
+        return false;
+    }
+    let zone_type = |index: libc::c_uint| {
+        if index >= count {
+            return None;
+        }
+        // SAFETY: index is within the registered zone array, whose entries are
+        // live zones; their introspection tables carry zone_type from version 14.
+        unsafe {
+            let zone = *addresses.add(index as usize) as *const ZoneHead;
+            if zone.is_null() || (*zone).version < 14 || (*zone).introspect.is_null() {
+                return None;
+            }
+            Some((*(*zone).introspect).zone_type)
+        }
+    };
+    match zone_type(0) {
+        Some(MALLOC_ZONE_TYPE_XZONE) => true,
+        // Guard and sanitizer zones wrap the default zone, which stays registered next.
+        Some(MALLOC_ZONE_TYPE_PGM | MALLOC_ZONE_TYPE_SANITIZER) => {
+            zone_type(1) == Some(MALLOC_ZONE_TYPE_XZONE)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a large block with this alignment lives in its own mapping.
+#[inline]
+fn maps_alignment(align: usize) -> bool {
+    align <= VM_ALIGNMENT && maps_large_blocks()
+}
 
 pub(crate) fn mapped_vm_bytes() -> u64 {
     // Includes free mappings still held in the reuse cache.
@@ -108,7 +221,8 @@ unsafe fn unmap_vm(address: *mut u8, bytes: usize) -> usize {
     bytes
 }
 
-// SAFETY: the layout alone determines the backing allocator. mmap never falls
+// SAFETY: the layout, together with the process route that is fixed before the
+// first large block exists, determines the backing allocator. mmap never falls
 // back to malloc and provides the required alignment. Fresh pages are zeroed by
 // Darwin; alloc_zeroed clears recycled pages before returning them.
 // Each successful realloc transfers ownership, and null leaves the old block live.
@@ -162,7 +276,7 @@ unsafe impl GlobalAlloc for EditorAllocator {
 #[cold]
 #[inline(never)]
 unsafe fn allocate_large<const ZEROED: bool>(layout: Layout) -> *mut u8 {
-    if layout.align() <= VM_ALIGNMENT {
+    if maps_alignment(layout.align()) {
         allocate_vm::<ZEROED>(&CACHE, layout.size())
     } else if ZEROED {
         // SAFETY: forwarded unchanged from the caller.
@@ -176,11 +290,13 @@ unsafe fn allocate_large<const ZEROED: bool>(layout: Layout) -> *mut u8 {
 #[cold]
 #[inline(never)]
 unsafe fn deallocate_large(address: *mut u8, layout: Layout) {
-    if layout.align() <= VM_ALIGNMENT {
-        // SAFETY: this layout uniquely selects mmap, with no malloc fallback.
+    if maps_alignment(layout.align()) {
+        // SAFETY: this layout and the fixed process route select mmap, with no
+        // malloc fallback.
         unsafe { deallocate_vm(address, layout.size()) };
     } else {
-        // SAFETY: this layout selected System, and the arguments are unchanged.
+        // SAFETY: this layout or the process route selected System, and the
+        // arguments are unchanged.
         unsafe { System.dealloc(address, layout) };
     }
 }
@@ -189,8 +305,8 @@ impl EditorAllocator {
     #[cold]
     #[inline(never)]
     unsafe fn resize_large(&self, address: *mut u8, old: Layout, size: usize) -> *mut u8 {
-        if old.align() > VM_ALIGNMENT {
-            // SAFETY: the alignment selects System for both sizes.
+        if !maps_alignment(old.align()) {
+            // SAFETY: the alignment or the process route selects System for both sizes.
             return unsafe { System.realloc(address, old, size) };
         }
         if old.size().min(size) >= VM_THRESHOLD {
