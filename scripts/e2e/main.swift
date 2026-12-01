@@ -454,6 +454,7 @@ case "scenario":
     case "tabdrag": scenarioTabDrag(options.dropFirst())
     case "startup": scenarioStartup(options.dropFirst())
     case "memory": scenarioMemory(options.dropFirst())
+    case "bundlemem": scenarioBundleMemory(options.dropFirst())
     default: fail("unknown scenario \(name)")
     }
 default:
