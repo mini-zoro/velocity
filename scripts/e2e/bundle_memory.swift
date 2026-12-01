@@ -69,6 +69,11 @@ func scenarioBundleMemory(_ options: ArraySlice<String>) -> Never {
             report.check(false, "\(name): the blank window appeared")
             return
         }
+        // Unsaved text, as in the reported case: an untouched startup window would be
+        // reused for the folder instead of opening a second one.
+        for line in 0..<3 {
+            session.command("insert", #"{"characters":"unsaved note \#(line)\n"}"#)
+        }
         let base = session.settle()
         report.note("\(name) blank window", detail: "\(mib(base)) MiB; malloc \(mallocZoneTotals(session.pid)); \(surfaces(session.pid))")
         if stacks { session.dump("stacks-blank", extra: true) }
