@@ -1,85 +1,156 @@
-# Velocity
+<p align="center">
+  <img src="docs/images/icon.png" width="112" alt="Velocity icon">
+</p>
 
-**A fast, native text editor for macOS and Windows, written in Rust.**
-Velocity aims for the feature set and responsiveness of Sublime Text 4, and reads the same
-package formats (`.sublime-syntax`, `.sublime-color-scheme`, `.sublime-theme`, `.sublime-keymap`,
-`.sublime-settings`, `.sublime-snippet`, `.sublime-build`, …), so existing user configuration and
-syntax packages keep working.
+<h1 align="center">Velocity</h1>
 
-> Status: **early release (0.1).** Daily-usable on macOS. The Windows x64 build is
-> built, tested and packaged by GitHub Actions but has not been tried on a Windows desktop
-> yet; see [docs/windows-port.md](docs/windows-port.md).
+<p align="center">
+  <b>A fast, native text editor for macOS and Windows, written in Rust.</b><br>
+  It reads Sublime Text's package formats, so your syntaxes, color schemes and key bindings keep working.
+</p>
 
-## Download
+<p align="center">
+  <a href="https://github.com/mini-zoro/velocity/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mini-zoro/velocity/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/mini-zoro/velocity/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/mini-zoro/velocity?sort=semver"></a>
+  <img alt="Platforms: macOS 14+ and Windows 10/11" src="https://img.shields.io/badge/platform-macOS%2014%2B%20%7C%20Windows%2010%2F11-6e40c9">
+  <a href="#license"><img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue"></a>
+</p>
 
-Get the latest build from [GitHub Releases](https://github.com/mini-zoro/velocity/releases):
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#highlights">Highlights</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+  <br>
+  English · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-- **macOS** (universal, macOS 14+): `.dmg` or `.app.zip`. The app is ad-hoc signed and not
-  notarized; after copying it to Applications run
-  `xattr -dr com.apple.quarantine /Applications/Velocity.app` once.
-- **Windows** (x64): the portable `.zip` (run `velocity.exe`; `vel.exe` is the command-line
-  client) or the per-user `-setup.exe` (Start menu, Explorer "Open with", optional PATH).
-  The builds are unsigned, so SmartScreen may warn.
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/velocity-dark.png">
+    <img alt="Velocity editing a Rust project, with the folder tree and Git status in the side bar" src="docs/images/velocity-light.png" width="860">
+  </picture>
+</p>
 
-Check downloads against `SHA256SUMS`.
+> [!NOTE]
+> **Early release (0.1).** Velocity is daily-usable on macOS. The Windows x64 build is built,
+> tested and packaged by CI, but it has not yet been tried on a Windows desktop; see
+> [docs/windows-port.md](docs/windows-port.md).
 
-Velocity is an independent project. It is not affiliated with, endorsed by, or derived from the
-source code of Sublime HQ Pty Ltd. "Sublime Text" is a trademark of its owner and is used here only
-to describe compatibility.
+## Highlights
 
-## Goals
-
-- **Speed first.** Typing latency, startup, large files and multi-cursor editing on par with or
-  better than Sublime Text 4 — enforced by benchmarks in CI.
-- **Format compatibility.** Load Sublime-format syntaxes, color schemes, themes, key bindings,
-  menus, snippets, completions, build systems, macros and projects unchanged.
-- **Native on each platform.** GPU rendering through wgpu (Metal on macOS, DX12 on Windows),
-  proper input methods (CJK IME), native menus and window behavior, and each platform's
-  Sublime-style default key bindings.
-
-Not in scope for 1.0: Python plugin API compatibility, Linux.
-
-## Repository layout
-
-| Path | What |
+| | |
 |---|---|
-| `crates/` | Product crates (`vel-*`) |
-| `docs/PLAN.md` | Feasibility study, architecture and roadmap (Chinese) |
-| `docs/` | Behavior, parity, performance, settings and release notes |
-| `scripts/` | Packaging, release and GUI end-to-end tooling |
+| ⚡ **Speed first**<br>Typing, startup, large files and multi-cursor editing are covered by performance tests in CI, and memory has a CI gate of its own. | 🧩 **Sublime-format compatible**<br>Syntaxes, color schemes, themes, key bindings, menus, snippets, completions, build systems, macros and projects load unchanged. |
+| 🖥️ **Native on each platform**<br>GPU rendering through wgpu (Metal, DX12), native menus and windows, and input-method support for Chinese, Japanese and Korean. | 🔎 **Project intelligence**<br>Goto Anything, Goto Definition, symbol search and completions, served by a compact background index. |
+| 📄 **Large files**<br>Streamed opening, viewport highlighting and long-line handling keep files of hundreds of megabytes responsive. | 🧰 **And more**<br>Vintage (Vim-style) mode, Git status and a diff gutter, spell checking, HTML export, Hot Exit, and an English or Simplified Chinese UI. |
 
-Working material from development (component specs, spikes, prototypes, raw benchmark
-logs and design review screenshots) is kept out of this repository.
+Velocity tracks its parity with Sublime Text 4 feature by feature: **380 done, 55 partial and
+1 missing**, listed in [docs/parity.md](docs/parity.md). The Python plugin API and Linux are not
+planned for 1.0.
 
-## Building
+## Install
 
-Requires the Rust toolchain pinned in `rust-toolchain.toml` and a checkout with submodules
-(`git clone --recursive`, or `git submodule update --init`).
+Download the latest build from [GitHub Releases](https://github.com/mini-zoro/velocity/releases/latest).
 
-- **macOS** 14+ on Apple Silicon or Intel with the Xcode command line tools.
-  `scripts/package-macos.sh` builds the app bundle, DMG and zip.
-- **Windows** 10/11 x64 with the MSVC build tools and Windows SDK.
-  `scripts/package-windows.ps1` builds the portable zip and, with Inno Setup installed, the
-  setup program.
+<details open>
+<summary><b>macOS</b> 14 Sonoma or later, Apple silicon or Intel</summary>
 
-See [Release updates](docs/releases.md) for updater behavior and release signing.
+1. Download `Velocity-<version>-universal.dmg` (or the `.app.zip`) and drag Velocity into
+   Applications.
+2. The app is ad-hoc signed and not notarized. Before the first launch, run once:
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/Velocity.app
+   ```
+
+</details>
+
+<details>
+<summary><b>Windows</b> 10 or 11, x64</summary>
+
+- `Velocity-<version>-windows-x64-setup.exe` installs for the current user, with a Start menu
+  entry, Explorer "Open with" and an optional PATH entry.
+- `Velocity-<version>-windows-x64.zip` is portable: run `velocity.exe`; `vel.exe` is the
+  command-line client.
+
+The builds are not code-signed, so SmartScreen may warn on the first launch.
+
+</details>
+
+Velocity checks for new releases itself and verifies every download against `SHA256SUMS` and
+its Ed25519 signature; see [release updates](docs/releases.md).
+
+## Performance
+
+Measured on an Apple M1 Pro unless noted. Methods and history are in
+[docs/performance.md](docs/performance.md).
+
+| Measure | Result |
+|---|---|
+| CPU time per keystroke with the completion popup open (median) | 0.32 ms |
+| Startup to the first scene, warm (headless) | ≈ 53 ms |
+| Memory with one idle window (CI gate, macOS 15) | 81 MiB |
+| Indexing an app bundle with about 450 text files (16 MB, mostly JavaScript) | ≈ 4.3 s |
+
+## Documentation
+
+| | |
+|---|---|
+| [Settings](docs/settings.md) | Editing, input, find and completion settings |
+| [Behavior](docs/behavior.md) | Where Velocity follows Sublime Text 4, and where it differs on purpose |
+| [Parity](docs/parity.md) | Feature-by-feature status |
+| [Architecture](docs/architecture.md) | Crate map and data flow, for contributors |
+| [All documents](docs/README.md) | The full index |
+
+## Building from source
+
+You need the Rust toolchain pinned in `rust-toolchain.toml` and the syntax-package submodule:
 
 ```sh
+git clone --recursive https://github.com/mini-zoro/velocity
+cd velocity
 cargo build --release
 cargo test --workspace
 ```
 
+- **macOS:** the Xcode command line tools. `scripts/package-macos.sh` builds the app bundle,
+  DMG and zip.
+- **Windows:** the MSVC build tools and the Windows SDK. `scripts/package-windows.ps1` builds
+  the portable zip and, with Inno Setup installed, the installer.
+
+<details>
+<summary><b>Repository layout</b></summary>
+
+| Path | Contents |
+|---|---|
+| `crates/velocity` | The application: windows, panels, commands and the settings UI |
+| `crates/vel-platform`, `vel-render`, `vel-ui` | Native shells (AppKit, Win32), the wgpu renderer and widgets |
+| `crates/vel-text`, `vel-buffer`, `vel-fileio` | Rope storage, the editing model with undo, and file IO |
+| `crates/vel-syntax`, `vel-regex`, `vel-highlight` | The `.sublime-syntax` engine, its multi-pattern regex and incremental highlighting |
+| `crates/vel-index`, `vel-search`, `vel-complete` | Project index, find and Goto Anything, completions |
+| `crates/vel-config`, `vel-theme`, `vel-color-scheme` | Settings and resources, themes and color schemes |
+| `docs/` | User and contributor documentation |
+| `scripts/` | Packaging, releases and GUI end-to-end tests |
+
+All 34 crates are described in [docs/architecture.md](docs/architecture.md).
+
+</details>
+
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), in particular the **clean-room policy**.
+Bug reports and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first,
+in particular the **clean-room policy**: Velocity re-implements Sublime Text's behavior from
+public information only.
 
 ## License
 
-Licensed under either of
+Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the
+[MIT license](LICENSE-MIT), at your option. Unless you explicitly state otherwise, any
+contribution intentionally submitted for inclusion in the work by you, as defined in the
+Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-
-at your option. Unless you explicitly state otherwise, any contribution intentionally submitted for
-inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
-without any additional terms or conditions.
+Velocity is an independent project. It is not affiliated with, endorsed by, or derived from the
+source code of Sublime HQ Pty Ltd. "Sublime Text" is a trademark of its owner and is used here
+only to describe compatibility.

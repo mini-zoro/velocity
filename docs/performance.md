@@ -14,7 +14,7 @@ as a black box only. See
 At `2427550` (2026-11-22), Velocity reached its first window in 0.37–0.43 s; Sublime took 0.62–0.65 s.
 With `sqlite3.c` open and idle, both used about 179–186 MB in the launch probe (`footprint`: 171–181 MB vs 162–168 MB).
 
-The [PLAN](PLAN.md#13-公开的性能基线) asks for at most 1.2× ST4 on the **same
+The project's target is at most 1.2× ST4 on the **same
 machine and file**, and for lower costs on huge files and long lines. Public data
 cannot establish that target here. Where shown, ratios are **descriptive**
 Velocity p50 / public value for approximately corresponding metrics, not
