@@ -3,7 +3,7 @@ use vel_fileio::{self as io, LineEnding};
 use vel_text::Text;
 
 #[test]
-fn r36_dos_codepages_roundtrip_and_strict_save() {
+fn dos_codepages_roundtrip_and_strict_save() {
     let dir = tempfile::tempdir().unwrap();
     for (codec, bytes, expected) in [
         ("CP862", b"\x99\x8c\x85\x8d\r\n".as_slice(), "שלום\n"),
@@ -264,7 +264,7 @@ fn no_line_break_uses_the_configured_convention_in_every_decoder() {
 }
 
 #[test]
-fn bomless_utf16_review_surrogate_endianness_and_controls_table() {
+fn bomless_utf16_surrogate_endianness_and_controls_table() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("utf16-review");
     for text in [

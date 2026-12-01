@@ -237,7 +237,7 @@ Each entry: scenario · region — problem — why it matters — fix (status).
 - `crates/vel-theme/tests/resource-colors.json` (frozen compiled colours of the shipped theme):
   regenerated; the test gained the same `VEL_UPDATE_GOLDENS` switch as the other goldens.
 - `crates/vel-theme/tests/compatibility.rs`: the close-button visibility check now reads layer 1
-  (the glyph; layer 0 is the hover wash) on a selected tab. `app_lane_b_round18_tests.rs`: the
+  (the glyph; layer 0 is the hover wash) on a selected tab. `app_tests/view_commands_tests.rs`: the
   dirty-tab colour check finds the dirty tab's label by geometry instead of the `•` that the tab
   caption no longer carries.
 

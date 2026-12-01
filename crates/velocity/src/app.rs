@@ -16,9 +16,7 @@ mod ime;
 #[cfg(test)]
 #[path = "app_ime_tests.rs"]
 mod ime_tests;
-#[cfg(test)]
-#[path = "app_lane_c_round20_tests.rs"]
-mod lane_c_round20_tests;
+
 #[path = "app_memory.rs"]
 mod memory;
 #[path = "app_mouse.rs"]
@@ -36,33 +34,7 @@ mod problem_ui;
 #[cfg(target_os = "macos")]
 #[path = "render_scenes.rs"]
 pub(crate) mod render_scenes;
-#[cfg(test)]
-#[path = "app_round20_invisible_perf.rs"]
-mod round20_invisible_perf;
-#[cfg(test)]
-#[path = "app_round21_lane_b_tests.rs"]
-mod round21_lane_b_tests;
-#[cfg(test)]
-#[path = "app_round26_settings_tests.rs"]
-mod round26_settings_tests;
-#[cfg(test)]
-#[path = "app_round32_lane_b_tests.rs"]
-mod round32_lane_b_tests;
-#[cfg(test)]
-#[path = "app_round34_lane_b_tests.rs"]
-mod round34_lane_b_tests;
-#[cfg(test)]
-#[path = "app_round35_lane_b_tests.rs"]
-mod round35_lane_b_tests;
-#[cfg(test)]
-#[path = "app_round36_lane_c_tests.rs"]
-mod round36_lane_c_tests;
-#[cfg(test)]
-#[path = "app_round41_tests.rs"]
-mod round41_tests;
-#[cfg(test)]
-#[path = "app_round43_tests.rs"]
-mod round43_tests;
+
 #[path = "settings_entry.rs"]
 mod settings_entry;
 #[path = "app_settings_ui.rs"]
@@ -84,9 +56,7 @@ mod tab_rename;
 mod terminal;
 #[path = "app_updates.rs"]
 mod update_ui;
-#[cfg(test)]
-#[path = "app_window_close_tests.rs"]
-mod window_close_tests;
+
 use crate::{
     bench::{Bench, SCROLL_FRAMES, TYPING_INSERTIONS},
     cli::{Mode, Options},
@@ -150,9 +120,7 @@ enum CommandStates {
     Single(CommandState),
     Multiple(Vec<CommandState>),
 }
-#[cfg(test)]
-#[path = "menu_settings_i18n_tests.rs"]
-mod menu_settings_i18n_tests;
+
 impl CommandStates {
     fn iter(&self) -> std::slice::Iter<'_, CommandState> {
         match self {
@@ -7807,179 +7775,11 @@ mod workbench_scenes {
     }
 }
 
-#[cfg(test)]
-#[path = "app_round16_tests.rs"]
-mod round16_tests;
-#[cfg(test)]
-#[path = "app_round17_tests.rs"]
-mod round17_tests;
-#[cfg(test)]
-#[path = "app_round18_tests.rs"]
-mod round18_tests;
-#[cfg(test)]
-#[path = "app_round41_lane_b_tests.rs"]
-mod round41_lane_b_tests;
-
-#[cfg(test)]
-mod round15_tests {
-    use super::*;
-    use std::os::unix::net::{UnixListener, UnixStream};
-    fn app(workspace: Workspace, data: Option<&Path>) -> App {
-        App::new(
-            Options::default(),
-            Clock::new(Instant::now(), std::time::SystemTime::now()),
-            Reporter::for_options(&Options::default(), Instant::now()).unwrap(),
-            workspace,
-            Arc::new(AtomicBool::new(false)),
-            std::rc::Rc::new(std::cell::RefCell::new(crate::session::Sessions::new(data))),
-        )
-    }
-    #[test]
-    fn empty_window_sidebar_omits_input_adapter_before_and_after_preview() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("preview.txt");
-        std::fs::write(&file, "preview").unwrap();
-        let mut workspace = Workspace::new(vel_text::Text::new(), None, None, false).unwrap();
-        workspace.close(0).unwrap();
-        let mut app = app(workspace, None);
-        app.run_named(None, "toggle_side_bar", &json!({}));
-        app.run_named(None, "toggle_show_open_files", &json!({}));
-        for expected in [0, 1, 0] {
-            match expected {
-                1 => app
-                    .workspace
-                    .preview(crate::cli::FileLocation {
-                        path: file.clone(),
-                        line: 1,
-                        column: 1,
-                    })
-                    .unwrap(),
-                _ if !app.workspace.is_empty() => {
-                    app.workspace.close(app.workspace.active).unwrap()
-                }
-                _ => {}
-            }
-            app.scene();
-            assert_eq!(
-                app.panels
-                    .tree
-                    .nodes
-                    .values()
-                    .filter(|node| node.visible && node.class == "open_file")
-                    .count(),
-                expected
-            );
-        }
-    }
-    #[test]
-    fn empty_windows_disable_all_save_variants() {
-        let mut workspace = Workspace::new(vel_text::Text::new(), None, None, false).unwrap();
-        workspace.close(0).unwrap();
-        let app = app(workspace, None);
-        for command in [
-            "save",
-            "save_as",
-            "prompt_save_as",
-            "save_and_close",
-            "save_encoding",
-            "save_all",
-        ] {
-            assert!(!app.command_enabled(command, "{}"), "{command}");
-        }
-    }
-    #[test]
-    fn save_all_is_enabled_for_dirty_siblings_with_a_read_only_active_tab() {
-        let mut workspace = Workspace::new(vel_text::Text::new(), None, None, false).unwrap();
-        workspace
-            .editor_mut()
-            .run("insert", &json!({"characters":"dirty sibling"}))
-            .unwrap();
-        workspace.new_file().unwrap();
-        workspace.editor_mut().read_only = true;
-        let app = app(workspace, None);
-        assert!(app.command_enabled("save_all", "{}"));
-        assert!(!app.command_enabled("save", "{}"));
-    }
-    #[test]
-    fn cli_batch_acknowledges_errors_and_keeps_all_later_successes() {
-        use std::io::Read;
-        let dir = tempfile::tempdir().unwrap();
-        let bad = dir.path().join("bad.socket");
-        let _socket = UnixListener::bind(&bad).unwrap();
-        let good = dir.path().join("good.txt");
-        std::fs::write(&good, "good").unwrap();
-        let mut request = crate::instance::Request::new(&Options::default(), None).unwrap();
-        request.files = [bad.clone(), good, bad]
-            .into_iter()
-            .map(|path| crate::cli::FileLocation {
-                path,
-                line: 1,
-                column: 1,
-            })
-            .collect();
-        let (stream, mut client) = UnixStream::pair().unwrap();
-        let mut app = app(
-            Workspace::new(vel_text::Text::new(), None, None, false).unwrap(),
-            None,
-        );
-        app.accept_request(crate::instance::Incoming::fixture(request, stream))
-            .unwrap();
-        let mut ack = [0];
-        client.read_exact(&mut ack).unwrap();
-        assert_eq!(ack, [1]);
-        assert_eq!(app.workspace.editor().text.to_string(), "good");
-        assert_eq!(app.panels.message.lines().count(), 2);
-    }
-    #[test]
-    fn cli_project_switch_retains_dirty_untitled_window_and_publishes_both() {
-        let dir = tempfile::tempdir().unwrap();
-        let project = dir.path().join("new.sublime-project");
-        std::fs::write(&project, "{}").unwrap();
-        let mut workspace = Workspace::new(vel_text::Text::new(), None, None, false).unwrap();
-        workspace
-            .editor_mut()
-            .run("insert", &json!({"characters":"recover this untitled"}))
-            .unwrap();
-        let mut app = app(workspace, Some(dir.path()));
-        let options = Options {
-            project: Some(project),
-            ..Options::default()
-        };
-        let request = crate::instance::Request::new(&options, None).unwrap();
-        app.accept_request(crate::instance::Incoming::local(request))
-            .unwrap();
-        app.checkpoint(false).unwrap();
-        app.sessions.borrow().flush().unwrap();
-        let live_session = vel_session::load(&dir.path().join("Sessions/Session.sublime-session"));
-        assert_eq!(live_session.session.windows.len(), 1);
-        let recovered = crate::session::Sessions::new_for_startup(Some(dir.path()));
-        assert_eq!(recovered.restored.windows.len(), 2);
-        assert!(recovered.restored.documents.iter().any(|d| {
-            d.history
-                .as_ref()
-                .and_then(|h| h.current_text().ok())
-                .is_some_and(|text| text == "recover this untitled")
-        }));
-    }
-}
-
-#[cfg(test)]
-#[path = "round16_review_app_tests.rs"]
-mod round16_review_tests;
-
-#[cfg(test)]
-#[path = "app_lane_b_round17_tests.rs"]
-mod lane_b_round17_tests;
-
 #[path = "app_build.rs"]
 mod app_build;
 
 #[path = "app_chrome.rs"]
 mod app_chrome;
-
-#[cfg(test)]
-#[path = "app_lane_b_round18_tests.rs"]
-mod lane_b_round18_tests;
 
 #[cfg(test)]
 #[path = "app_memory_probe_tests.rs"]
@@ -7992,21 +7792,155 @@ mod memory_soak_tests;
 mod paste_tests;
 
 #[cfg(test)]
-#[path = "app_lane_b_round19_perf.rs"]
-mod lane_b_round19_perf;
-
+#[path = "app_tests/appearance_picker_tests.rs"]
+mod appearance_picker_tests;
 #[cfg(test)]
-#[path = "app_lane_b_round19_tests.rs"]
-mod lane_b_round19_tests;
-
+#[path = "app_tests/binary_document_tests.rs"]
+mod binary_document_tests;
 #[cfg(test)]
-#[path = "app_round21_review_tests.rs"]
-mod round21_review;
-
+#[path = "app_tests/build_commands_tests.rs"]
+mod build_commands_tests;
+#[cfg(test)]
+#[path = "app_tests/build_output_tests.rs"]
+mod build_output_tests;
+#[cfg(test)]
+#[path = "app_tests/decode_policy_tests.rs"]
+mod decode_policy_tests;
+#[cfg(test)]
+#[path = "app_tests/decoding_matrix_tests.rs"]
+mod decoding_matrix_tests;
+#[cfg(test)]
+#[path = "app_tests/document_reload_tests.rs"]
+mod document_reload_tests;
+#[cfg(test)]
+#[path = "app_tests/editor_input_tests.rs"]
+mod editor_input_tests;
+#[cfg(test)]
+#[path = "app_tests/empty_editor_tests.rs"]
+mod empty_editor_tests;
+#[cfg(test)]
+#[path = "app_tests/empty_window_dispatch_tests.rs"]
+mod empty_window_dispatch_tests;
+#[cfg(test)]
+#[path = "app_tests/encoding_commands_tests.rs"]
+mod encoding_commands_tests;
+#[cfg(test)]
+#[path = "app_tests/encoding_watch_tests.rs"]
+mod encoding_watch_tests;
+#[cfg(test)]
+#[path = "app_tests/file_format_restore_tests.rs"]
+mod file_format_restore_tests;
+#[cfg(test)]
+#[path = "app_tests/file_project_commands_tests.rs"]
+mod file_project_commands_tests;
+#[cfg(test)]
+#[path = "app_tests/file_revision_tests.rs"]
+mod file_revision_tests;
+#[cfg(test)]
+#[path = "app_tests/find_differential_tests.rs"]
+mod find_differential_tests;
+#[cfg(test)]
+#[path = "app_tests/find_files_tests.rs"]
+mod find_files_tests;
+#[cfg(test)]
+#[path = "app_tests/find_tests.rs"]
+mod find_tests;
+#[cfg(test)]
+#[path = "app_tests/goto_and_open_tests.rs"]
+mod goto_and_open_tests;
+#[cfg(test)]
+#[path = "app_tests/goto_preview_tests.rs"]
+mod goto_preview_tests;
+#[cfg(test)]
+#[path = "app_tests/hot_exit_tests.rs"]
+mod hot_exit_tests;
+#[cfg(test)]
+#[path = "app_tests/interaction_settings_tests.rs"]
+mod interaction_settings_tests;
+#[cfg(test)]
+#[path = "app_tests/invisible_scene_tests.rs"]
+mod invisible_scene_tests;
+#[cfg(test)]
+#[path = "app_tests/invisible_typing_perf.rs"]
+mod invisible_typing_perf;
+#[cfg(test)]
+#[path = "app_tests/keystroke_instruction_perf.rs"]
+mod keystroke_instruction_perf;
+#[cfg(test)]
+#[path = "app_tests/language_editing_tests.rs"]
+mod language_editing_tests;
+#[cfg(test)]
+#[path = "app_tests/long_wrap_tests.rs"]
+mod long_wrap_tests;
+#[cfg(test)]
+#[path = "app_tests/macro_dispatch_tests.rs"]
+mod macro_dispatch_tests;
+#[cfg(test)]
+#[path = "app_tests/menu_settings_i18n_tests.rs"]
+mod menu_settings_i18n_tests;
+#[cfg(test)]
+#[path = "app_tests/minimap_edit_tests.rs"]
+mod minimap_edit_tests;
+#[cfg(test)]
+#[path = "app_tests/native_editing_tests.rs"]
+mod native_editing_tests;
+#[cfg(test)]
+#[path = "app_tests/navigation_history_tests.rs"]
+mod navigation_history_tests;
+#[cfg(test)]
+#[path = "app_tests/open_dispatch_tests.rs"]
+mod open_dispatch_tests;
+#[cfg(test)]
+#[path = "app_tests/package_command_tests.rs"]
+mod package_command_tests;
+#[cfg(test)]
+#[path = "app_tests/package_resources_tests.rs"]
+mod package_resources_tests;
+#[cfg(test)]
+#[path = "app_tests/save_dispatch_tests.rs"]
+mod save_dispatch_tests;
+#[cfg(test)]
+#[path = "app_tests/settings_behavior_tests.rs"]
+mod settings_behavior_tests;
+#[cfg(test)]
+#[path = "app_tests/settings_ui_tests.rs"]
+mod settings_ui_tests;
+#[cfg(test)]
+#[path = "app_tests/shared_viewport_tests.rs"]
+mod shared_viewport_tests;
+#[cfg(test)]
+#[path = "app_tests/sidebar_focus_tests.rs"]
+mod sidebar_focus_tests;
+#[cfg(test)]
+#[path = "app_tests/sidebar_project_tests.rs"]
+mod sidebar_project_tests;
+#[cfg(test)]
+#[path = "app_tests/sustained_build_output_tests.rs"]
+mod sustained_build_output_tests;
+#[cfg(test)]
+#[path = "app_tests/tab_groups_tests.rs"]
+mod tab_groups_tests;
+#[cfg(test)]
+#[path = "app_tests/typing_history_tests.rs"]
+mod typing_history_tests;
 #[cfg(all(test, target_os = "macos"))]
-#[path = "app_round21_typing_perf.rs"]
-mod round21_typing_perf;
-
+#[path = "app_tests/typing_perf.rs"]
+mod typing_perf;
 #[cfg(test)]
-#[path = "app_round22_tests.rs"]
-mod round22;
+#[path = "app_tests/view_commands_tests.rs"]
+mod view_commands_tests;
+#[cfg(test)]
+#[path = "app_tests/view_preferences_tests.rs"]
+mod view_preferences_tests;
+#[cfg(test)]
+#[path = "app_tests/viewport_geometry_tests.rs"]
+mod viewport_geometry_tests;
+#[cfg(test)]
+#[path = "app_tests/vintage_dispatch_tests.rs"]
+mod vintage_dispatch_tests;
+#[cfg(test)]
+#[path = "app_tests/window_close_tests.rs"]
+mod window_close_tests;
+#[cfg(test)]
+#[path = "app_tests/window_tab_lifecycle_tests.rs"]
+mod window_tab_lifecycle_tests;

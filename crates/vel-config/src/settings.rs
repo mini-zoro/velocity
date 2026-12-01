@@ -449,7 +449,7 @@ fn deserialize_scroll_past_end<'de, D: serde::Deserializer<'de>>(d: D) -> Result
     })
 }
 #[cfg(test)]
-mod round17_tests {
+mod scroll_and_ruler_tests {
     use super::*;
     use serde_json::json;
     #[test]

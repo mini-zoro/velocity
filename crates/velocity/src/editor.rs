@@ -17,8 +17,8 @@ use vel_platform::{Command, TextInput, Utf16Range, replace_in_preedit};
 use vel_text::Text;
 
 #[cfg(test)]
-#[path = "editor/round21_tests.rs"]
-mod round21_tests;
+#[path = "editor/syntax_command_tests.rs"]
+mod syntax_command_tests;
 
 #[cfg(test)]
 #[path = "editor_ime_tests.rs"]
@@ -2473,7 +2473,7 @@ mod context_tests {
 }
 
 #[cfg(test)]
-mod round15_details {
+mod viewport_and_selector_tests {
     use super::*;
     use vel_platform::Size;
 

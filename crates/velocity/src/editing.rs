@@ -15,8 +15,8 @@ use vel_buffer::{Bias, Change, ChangeSet, Edit, EditKind, Region, Selection, Ver
 use vel_config::Value;
 
 #[cfg(test)]
-#[path = "editing_round42_tests.rs"]
-mod round42_tests;
+#[path = "editing_multicaret_enter_tests.rs"]
+mod multicaret_enter_tests;
 
 #[derive(Debug, Default)]
 pub(crate) struct ExactScopeCache {
@@ -2712,8 +2712,8 @@ pub fn reindent_block(text: &str, dest: &str, inline: bool) -> String {
 }
 
 #[cfg(test)]
-#[path = "editing_round16_tests.rs"]
-mod round16_tests;
+#[path = "editing_command_tests.rs"]
+mod command_tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TagClose {

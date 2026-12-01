@@ -2912,7 +2912,7 @@ fn finish_layout(app: &mut App, name: &str) {
 
 #[cfg(test)]
 #[test]
-fn r41_empty_window_scenes_in_both_appearances_and_languages() {
+fn empty_window_scenes_in_both_appearances_and_languages() {
     for (language, folders, open_files) in [
         ("en", "FOLDERS", "OPEN FILES"),
         ("zh-Hans", "文件夹", "打开的文件"),

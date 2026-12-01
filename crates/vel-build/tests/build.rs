@@ -194,7 +194,7 @@ fn dropping_a_build_with_full_output_queue_reaps_its_tree_without_a_consumer() {
 }
 
 #[test]
-fn round18_environment_path_working_directory_and_wrap_table() {
+fn environment_path_working_directory_and_wrap_table() {
     let variables = Variables::new(Some(Path::new("/tmp/project/main.rs")), None, None, None);
     for (options, path_suffix, name) in [
         (
@@ -237,7 +237,7 @@ fn round18_environment_path_working_directory_and_wrap_table() {
     }
 }
 #[test]
-fn round18_snippet_transform_first_global_captures_case_and_empty_matches() {
+fn snippet_transform_first_global_captures_case_and_empty_matches() {
     let variables = Variables([(String::from("value"), String::from("aba"))].into());
     for (source, expected) in [
         ("${value/a/x/}", "xba"),
@@ -250,7 +250,7 @@ fn round18_snippet_transform_first_global_captures_case_and_empty_matches() {
     }
 }
 #[test]
-fn round18_selector_scoring_table_including_embedded_and_excluded_scopes() {
+fn selector_scoring_table_including_embedded_and_excluded_scopes() {
     let scopes = [
         "text.html.basic",
         "meta.tag",
@@ -281,7 +281,7 @@ fn round18_selector_scoring_table_including_embedded_and_excluded_scopes() {
 }
 #[cfg(unix)]
 #[test]
-fn round18_restart_kills_child_and_grandchild_before_new_process_starts() {
+fn restart_kills_child_and_grandchild_before_new_process_starts() {
     let dir = tempfile::tempdir().unwrap();
     let child_path = dir.path().join("child");
     let grandchild_path = dir.path().join("grandchild");
@@ -382,7 +382,7 @@ fn round18_restart_kills_child_and_grandchild_before_new_process_starts() {
 }
 
 #[test]
-fn round18_variant_overrides_effective_platform_base_and_can_clear_shell_cmd() {
+fn variant_overrides_effective_platform_base_and_can_clear_shell_cmd() {
     let build=BuildSystem::parse("variant",r#"{"cmd":["base"],"shell_cmd":"base shell","osx":{"cmd":["platform"]},"linux":{"cmd":["platform"]},"windows":{"cmd":["platform"]},"variants":[{"name":"Run","cmd":["variant"],"shell_cmd":null}]}"#).unwrap();
     let exec = build
         .variant("Run")
@@ -395,7 +395,7 @@ fn round18_variant_overrides_effective_platform_base_and_can_clear_shell_cmd() {
 
 #[cfg(unix)]
 #[test]
-fn round18_detached_output_pipe_finishes_cancels_and_restarts_without_waiting() {
+fn detached_output_pipe_finishes_cancels_and_restarts_without_waiting() {
     for cancel in [false, true] {
         let fixture = detached_fixture::DetachedFixture::new();
         let script = fixture.script(false, "sleep .1; echo started");
@@ -503,7 +503,7 @@ fn round18_detached_output_pipe_finishes_cancels_and_restarts_without_waiting() 
 
 #[test]
 #[cfg(unix)]
-fn round18_third_task_defaults_cannot_capture_real_login_profiles() {
+fn task_defaults_cannot_capture_real_login_profiles() {
     let exec = BuildSystem::from_value("fixture", serde_json::json!({"cmd":["/usr/bin/env"]}))
         .unwrap()
         .resolve(&Variables::default())
@@ -537,7 +537,7 @@ fn round18_third_task_defaults_cannot_capture_real_login_profiles() {
 
 #[test]
 #[cfg(unix)]
-fn round19_sustained_output_keeps_ui_polling_progress_with_regex() {
+fn sustained_output_keeps_ui_polling_progress_with_regex() {
     support::install();
     // Full-speed 4 KiB diagnostic lines for three seconds; the same reader,
     // bounded transport and result snapshots as a user's running build.

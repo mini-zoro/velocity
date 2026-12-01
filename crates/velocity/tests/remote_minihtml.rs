@@ -63,7 +63,7 @@ fn finish_requests(metrics: &Metrics) {
 }
 
 #[test]
-fn r35_loopback_https_image_decodes_paints_and_reuses_cached_pixels() {
+fn loopback_https_image_decodes_paints_and_reuses_cached_pixels() {
     let server = tls::Server::start(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("../vel-packages/tests/https-server.py"),
     );

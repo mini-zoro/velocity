@@ -1485,7 +1485,7 @@ mod tests {
         assert!(actual.next_back().is_none());
     }
     #[test]
-    fn r36_where_combines_scopes_filters_and_unique_live_buffers() {
+    fn where_combines_scopes_filters_and_unique_live_buffers() {
         let dir = tempfile::tempdir().unwrap();
         let explicit = dir.path().join("src, fixture");
         std::fs::create_dir(&explicit).unwrap();

@@ -1242,7 +1242,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod round15_tests {
+mod request_routing_tests {
     use super::*;
     use std::time::{Duration, Instant};
     use vel_text::Text;
@@ -1450,7 +1450,7 @@ mod round15_tests {
 }
 
 #[cfg(test)]
-mod review15_tests {
+mod recovery_and_relay_tests {
     use super::*;
     use std::time::{Duration, Instant};
     #[test]

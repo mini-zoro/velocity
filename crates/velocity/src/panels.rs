@@ -35,13 +35,13 @@ pub(crate) use details::StatusItem;
 mod macro_commands;
 pub(crate) use macro_commands::usable_package_binding;
 #[cfg(test)]
-#[path = "panels_round19_tests.rs"]
-mod round19_tests;
-#[cfg(test)]
-#[path = "panels_round20_perf.rs"]
-mod round20_perf;
+#[path = "panels/goto_and_reference_tests.rs"]
+mod goto_and_reference_tests;
 #[path = "sidebar_folders.rs"]
 mod sidebar_folders;
+#[cfg(test)]
+#[path = "panels/sidebar_refresh_perf.rs"]
+mod sidebar_refresh_perf;
 
 use vel_ui::{
     Focus, Item, ItemIcon, Node, QuickPanel, Scroll, Surface, Tree, contains, fill, input::Input,
@@ -9124,7 +9124,7 @@ mod tests {
         assert_eq!(panels.restore_scroll, Some((12., 80.)));
     }
     #[test]
-    fn r41_project_symbol_and_definition_locations_use_tabless_previews() {
+    fn project_symbol_and_definition_locations_use_tabless_previews() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let mut w = workspace();
@@ -10128,7 +10128,7 @@ mod intelligence_tests {
     }
 
     #[test]
-    fn r43_goto_publishes_relative_details_and_keeps_outside_paths() {
+    fn goto_publishes_relative_details_and_keeps_outside_paths() {
         let folder = |name: &str| Folder {
             path: Path::new("/project-fixtures").join(name),
             name: name.into(),
@@ -10191,7 +10191,7 @@ mod intelligence_tests {
 
     #[test]
     #[cfg(unix)]
-    fn r43_goto_detail_abbreviates_home_on_component_boundaries() {
+    fn goto_detail_abbreviates_home_on_component_boundaries() {
         let home = Some(Path::new("/Users/fixture"));
         assert_eq!(
             Panels::goto_path_detail(Path::new("/Users/fixture/notes/zh.md"), &[], home),
@@ -11101,5 +11101,5 @@ mod accessibility;
 pub(crate) use accessibility::ax_id;
 
 #[cfg(test)]
-#[path = "panels_lane_b_round18_tests.rs"]
-mod lane_b_round18_tests;
+#[path = "panels/sidebar_tests.rs"]
+mod sidebar_tests;

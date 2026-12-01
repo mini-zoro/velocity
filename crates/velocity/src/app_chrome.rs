@@ -777,7 +777,7 @@ mod tests {
     }
     #[cfg(target_os = "macos")]
     #[test]
-    fn r33_open_as_dispatch_enablement_and_session_choice() {
+    fn open_as_dispatch_enablement_and_session_choice() {
         use crate::open_requests::OpenAs;
         let dir = tempfile::tempdir().unwrap();
         let webp = dir.path().join("test.WeBP");

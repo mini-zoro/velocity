@@ -1520,7 +1520,7 @@ mod tests {
 }
 
 #[cfg(all(test, target_os = "macos"))]
-mod round17_tests {
+mod shaping_and_cache_tests {
     use super::*;
     fn fixture() -> Fonts {
         Fonts::load_file(
@@ -1578,7 +1578,7 @@ mod round17_tests {
     }
     #[test]
     #[ignore = "explicit font timing, RSS and native cascade measurement"]
-    fn round17_font_timing_rss_and_ligature_cost() {
+    fn font_timing_rss_and_ligature_cost() {
         use std::{
             hint::black_box,
             time::{Duration, Instant},
@@ -1722,7 +1722,7 @@ pub(crate) fn emoji_presentation(cluster: &str) -> bool {
 }
 
 #[cfg(all(test, target_os = "macos"))]
-mod review_regressions {
+mod snapshot_and_fallback_tests {
     use super::*;
     /// Hang guard: stops a wait that would otherwise never end. It is not a latency
     /// bound; the test checks the condition it waits for.

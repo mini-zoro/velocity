@@ -5536,19 +5536,19 @@ fn bookmarked_line(regions: &[vel_buffer::Region], line: Range<usize>) -> bool {
 }
 
 #[cfg(test)]
-#[path = "round16_perf.rs"]
-mod round16_perf;
+#[path = "view_editing_scene_tests.rs"]
+mod editing_scene_tests;
 #[cfg(test)]
-#[path = "round16_tests.rs"]
-mod round16_tests;
+#[path = "scene_paint_perf.rs"]
+mod scene_paint_perf;
 
 #[cfg(test)]
-#[path = "round16_review_tests.rs"]
-mod round16_review_tests;
+#[path = "view_fold_and_gutter_tests.rs"]
+mod fold_and_gutter_tests;
 
 #[cfg(test)]
-#[path = "round16_review_perf.rs"]
-mod round16_review_perf;
+#[path = "view_multicaret_scene_perf.rs"]
+mod multicaret_scene_perf;
 
 /// Shared by centred margins, frame layout and motion between frames.
 fn effective_wrap_columns(configured: usize, viewport: usize, fixed: bool) -> usize {
@@ -5675,7 +5675,7 @@ fn corner_style(style: vel_color_scheme::CornerStyle) -> vel_render::selection::
 }
 
 #[cfg(test)]
-mod lane_b_round17_tests {
+mod view_geometry_tests {
     use super::*;
     use vel_config::{json, settings::Layer as SettingLayer};
     use vel_text::Text;
@@ -6034,11 +6034,11 @@ mod lane_b_round17_tests {
 }
 
 #[cfg(test)]
-mod round17_scene_timing {
+mod selection_scene_perf {
     use super::*;
     #[test]
     #[ignore = "explicit glyph-run glow staging timing; GPU pass requires native review"]
-    fn round17_glow_staging_cost() {
+    fn glow_staging_cost() {
         let editor = Editor::new(vel_text::Text::new());
         let view = View::new(
             Size {
@@ -6087,7 +6087,7 @@ mod round17_scene_timing {
     }
     #[test]
     #[ignore = "explicit visible-scene corner/glow timing, no concurrent builds"]
-    fn round17_disabled_features_and_corner_scene_cost() {
+    fn disabled_features_and_corner_scene_cost() {
         let mut editor = Editor::new(vel_text::Text::from(
             "text and symbols -> !=\n".repeat(1000).as_str(),
         ));
@@ -6188,7 +6188,7 @@ mod minimap_drag_paint_regression {
 }
 
 #[cfg(test)]
-mod lane_b_round18_tests {
+mod caret_gutter_and_scroll_tests {
     use super::*;
     use vel_config::{json, settings::Layer as SettingLayer};
     use vel_text::Text;
@@ -6205,7 +6205,7 @@ mod lane_b_round18_tests {
         (editor, view)
     }
     #[test]
-    fn round18_caret_block_extensions_and_inverse_phase_render_both_values() {
+    fn caret_block_extensions_and_inverse_phase_render_both_values() {
         let (mut e, mut v) = fixture();
         for (block, top, bottom, inverse) in [
             (false, 0., 0., false),
@@ -6231,7 +6231,7 @@ mod lane_b_round18_tests {
         }
     }
     #[test]
-    fn round18_gutter_uses_every_caret_line_and_long_line_numbers() {
+    fn gutter_uses_every_caret_line_and_long_line_numbers() {
         let (mut e, mut v) = fixture();
         e.set_selection(vel_buffer::Selection::from_regions([
             vel_buffer::Region::caret(0),
@@ -6279,7 +6279,7 @@ mod lane_b_round18_tests {
         }
     }
     #[test]
-    fn round18_keyboard_scroll_speed_repetition_units_pointer_and_settled_hit_testing() {
+    fn keyboard_scroll_speed_repetition_units_pointer_and_settled_hit_testing() {
         for (speed, reduce_motion) in [
             (0., false),
             (0.5, false),
@@ -6324,7 +6324,7 @@ mod lane_b_round18_tests {
         }
     }
     #[test]
-    fn round18_scroll_speed_changes_duration_without_changing_target_across_zoom() {
+    fn scroll_speed_changes_duration_without_changing_target_across_zoom() {
         let mut positions = Vec::new();
         for speed in [0.5, 1., 2.] {
             let (mut e, mut v) = fixture();
@@ -6350,7 +6350,7 @@ mod lane_b_round18_tests {
         );
     }
     #[test]
-    fn round18_minimap_switch_places_clicked_text_and_preserves_drag_geometry() {
+    fn minimap_switch_places_clicked_text_and_preserves_drag_geometry() {
         let mut positions = vec![];
         for enabled in [false, true] {
             let (mut e, mut v) = fixture();
@@ -6387,7 +6387,7 @@ mod lane_b_round18_tests {
         assert_eq!(positions[0], positions[1]);
     }
     #[test]
-    fn round18_review_gutter_precomputes_only_visible_caret_lines() {
+    fn gutter_precomputes_only_visible_caret_lines() {
         let mut e = Editor::new(Text::from("line\n".repeat(50000).as_str()));
         e.set_selection(vel_buffer::Selection::from_regions(
             (0..40000).map(|row| vel_buffer::Region::caret(e.text.line_to_byte(row))),
@@ -6409,7 +6409,7 @@ mod lane_b_round18_tests {
     }
     #[test]
     #[ignore = "headless 40,000-caret frame comparison"]
-    fn round18_review_gutter_40000_carets_timing() {
+    fn gutter_40000_carets_timing() {
         let mut e = Editor::new(Text::from("line\n".repeat(50000).as_str()));
         e.set_selection(vel_buffer::Selection::from_regions(
             (0..40000).map(|row| vel_buffer::Region::caret(e.text.line_to_byte(row))),
@@ -6430,7 +6430,7 @@ mod lane_b_round18_tests {
         println!("GUTTER_40000 off_ms={} on_ms={}", times[0], times[1]);
     }
     #[test]
-    fn round18_review_minimap_switch_clicks_inside_the_drawn_viewport() {
+    fn minimap_switch_clicks_inside_the_drawn_viewport() {
         for enabled in [false, true] {
             let (mut e, mut v) = fixture();
             e.settings

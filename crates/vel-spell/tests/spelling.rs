@@ -161,7 +161,7 @@ fn package_pairs_load_and_cannot_escape_packages() {
 }
 
 #[test]
-fn r36_legacy_dictionary_set_decodes_words_and_affixes() {
+fn legacy_dictionary_set_decodes_words_and_affixes() {
     let dir = tempfile::tempdir().unwrap();
     let user = dir.path().join("User");
     std::fs::create_dir(&user).unwrap();

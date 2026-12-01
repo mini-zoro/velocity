@@ -1,6 +1,6 @@
 // verify3: main-format session generator; production snapshot code unmodified.
 #[test]
-fn r20_revision_export_main_format_sessions() {
+fn revision_export_main_format_sessions() {
     let Some(out) = std::env::var_os("R20_REVISION_MAIN_OUT") else { return };
     let out = std::path::PathBuf::from(out);
     let enc = |text: &str, encoding: &str, bom: bool| -> Vec<u8> {

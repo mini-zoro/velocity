@@ -146,7 +146,7 @@ fn verified_https_install_upgrade_digest_failures_and_redirect_policy() {
 }
 
 #[test]
-fn r35_anonymous_https_bounds_bytes_redirects_and_credentials() {
+fn anonymous_https_bounds_bytes_redirects_and_credentials() {
     let server = server();
     let client = HttpsClient {
         timeout: Duration::from_secs(30),

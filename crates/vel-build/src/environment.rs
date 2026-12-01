@@ -502,7 +502,7 @@ mod tests {
         }
     }
     #[test]
-    fn round18_environment_expands_against_base_and_file_variables_without_recursion() {
+    fn environment_expands_against_base_and_file_variables_without_recursion() {
         let base: Environment = [
             ("PATH".into(), "/usr/bin:/bin".into()),
             ("SDK".into(), "/sdk".into()),
@@ -530,7 +530,7 @@ mod tests {
         }
     }
     #[test]
-    fn round18_login_failure_and_timeout_are_bounded_and_do_not_block_the_caller() {
+    fn login_failure_and_timeout_are_bounded_and_do_not_block_the_caller() {
         let stop = AtomicBool::new(false);
         let mut bad = Command::new("/bin/sh");
         bad.args(["-c", "exit 3"])
@@ -553,7 +553,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn round18_login_user_shell_banner_cmd_path_cache_and_retry() {
+    fn login_user_shell_banner_cmd_path_cache_and_retry() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let shell = dir.path().join("login-shell");
@@ -611,7 +611,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn round18_login_detached_pipe_obeys_deadline_and_retries() {
+    fn login_detached_pipe_obeys_deadline_and_retries() {
         use std::os::unix::fs::PermissionsExt;
         let fixture = detached_fixture::DetachedFixture::new();
         let shell = fixture.root().join("shell");
@@ -666,7 +666,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn round18_verify_login_failure_backoff_slow_success_and_profile_edit() {
+    fn login_failure_backoff_slow_success_and_profile_edit() {
         let hanging = tempfile::tempdir().unwrap();
         let (exec, env) = fake_profile(
             hanging.path(),
@@ -737,7 +737,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn round18_verify_login_warmup_fallback_and_end_sentinel() {
+    fn login_warmup_fallback_and_end_sentinel() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let shell = dir.path().join("shell");
@@ -766,7 +766,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn round18_final_login_cache_shared_across_build_overrides() {
+    fn login_cache_shared_across_build_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let count = dir.path().join("calls");
         let (_, env) = fake_profile(
@@ -808,7 +808,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn round18_final_login_cancelled_waiter_preserves_capture() {
+    fn login_cancelled_waiter_preserves_capture() {
         let dir = tempfile::tempdir().unwrap();
         let count = dir.path().join("calls");
         let release = dir.path().join("release");

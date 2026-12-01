@@ -1643,7 +1643,7 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
-mod round15_tests {
+mod request_delivery_tests {
     use super::*;
     use vel_text::Text;
     #[test]

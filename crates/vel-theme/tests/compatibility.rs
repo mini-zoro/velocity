@@ -73,7 +73,7 @@ fn predefined_scheme_overrides_and_appearance_thresholds() {
     assert_eq!(luminosity(Color::rgb(153, 0, 0)), "file_light");
 }
 #[test]
-fn original_setting_states_and_direct_lane_a_widgets() {
+fn original_setting_states_and_direct_widget_styles() {
     let mut r = Resolver::new(Arc::new(Theme::velocity(
         Appearance::Dark,
         &Palette::default(),

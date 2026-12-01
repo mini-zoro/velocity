@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pair the ignored App keystroke harness in prebuilt test executables; never starts a GUI.
 
-Inject the identical app_lane_b_round19_perf.rs module into comparison revisions.
+Inject the identical src/app_tests/keystroke_instruction_perf.rs harness into comparison revisions.
 All compared App::scene implementations use normal native font initialization.
 This measures warmed keys with native metrics, never startup.
 """
@@ -39,6 +39,17 @@ shell.chmod(0o700)
 environment = {**os.environ, "HOME": str(login), "SHELL": str(shell), "ZDOTDIR": str(login)}
 for key in ["BASH_ENV", "ENV"]:
     environment.pop(key, None)
+# Resolve the same test in each revision, including already-built comparison binaries.
+test_paths = {}
+for label, binary in binaries.items():
+    listing = subprocess.check_output(
+        [str(binary), "--ignored", "--list", "--format", "terse", "app_key_cost"],
+        env=environment, text=True, timeout=30,
+    )
+    names = [line.removesuffix(": test") for line in listing.splitlines()
+             if line.endswith("::app_key_cost: test")]
+    assert len(names) == 1, f"missing/ambiguous App measurement: {label}"
+    test_paths[label] = names[0]
 records = []
 for pair in range(args.pairs):
     labels = list(binaries)
@@ -46,7 +57,7 @@ for pair in range(args.pairs):
         labels.reverse()
     for label in labels:
         result = subprocess.run(
-            [str(binaries[label]), "--ignored", "--exact", "app::lane_b_round19_perf::app_key_cost", "--nocapture"],
+            [str(binaries[label]), "--ignored", "--exact", test_paths[label], "--nocapture"],
             env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, timeout=180, check=True,
         )

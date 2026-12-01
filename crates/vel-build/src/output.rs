@@ -576,7 +576,7 @@ mod tests {
     }
 
     #[test]
-    fn round18_final_spill_is_bounded_lossless_and_ordered() {
+    fn spill_is_bounded_lossless_and_ordered() {
         for (count, width) in [(80, 65536), (1000, 1)] {
             let (output, events) = channel(
                 ResultParser::new(None, None, "/tmp".into()).unwrap(),

@@ -1614,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn r40_perl_incremental_find_next_previous_and_all() {
+    fn perl_incremental_find_next_previous_and_all() {
         let (mut w, mut p) = setup("ab ac ab");
         p.options.regex = true;
         action(
@@ -1636,7 +1636,7 @@ mod tests {
     }
 
     #[test]
-    fn r40_perl_replace_next_and_scoped_replace_all() {
+    fn perl_replace_next_and_scoped_replace_all() {
         let (mut w, mut p) = setup("abc abc\nabc\n");
         p.options.regex = true;
         action(
@@ -1673,7 +1673,7 @@ mod tests {
     }
 
     #[test]
-    fn r40_invalid_perl_query_is_status_only() {
+    fn invalid_perl_query_is_status_only() {
         let (mut w, mut p) = setup("abc");
         p.options.regex = true;
         action(

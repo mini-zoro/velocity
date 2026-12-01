@@ -453,7 +453,7 @@ fn lazy_clone_snapshot_uses_the_actual_owner_after_several_activation_transfers(
 }
 
 #[test]
-fn review15_lazy_labels_and_first_load_indentation_survive_appearance_setup() {
+fn lazy_labels_and_first_load_indentation_survive_appearance_setup() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("lazy.rs");
     let new = dir.path().join("new.rs");
@@ -489,7 +489,7 @@ fn review15_lazy_labels_and_first_load_indentation_survive_appearance_setup() {
 
 #[cfg(unix)]
 #[test]
-fn review15_dirty_lazy_history_never_reads_unreadable_or_invalid_disk_text() {
+fn dirty_lazy_history_never_reads_unreadable_or_invalid_disk_text() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("unsaved.txt");

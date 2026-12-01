@@ -313,7 +313,7 @@ mod tests {
         }
     }
     #[test]
-    fn r35_append_translates_tabs_unless_disabled() {
+    fn append_translates_tabs_unless_disabled() {
         let mut host = Fixture::new("αx");
         host.settings.tab_size = 4;
         host.settings.translate_tabs_to_spaces = true;

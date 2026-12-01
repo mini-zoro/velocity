@@ -2729,7 +2729,7 @@ mod tests {
     }
 
     #[test]
-    fn ascii_wrap_positions_match_round_25_fixture() {
+    fn ascii_wrap_positions_match_fixture() {
         let fixture = include_str!("../fixtures/intel-project/tools.rs");
         assert!(fixture.is_ascii());
         let b = Buffer::new(fixture);
@@ -2811,7 +2811,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod round20_tests {
+mod incremental_wrap_tests {
     use super::*;
     use vel_buffer::Change;
     fn random(seed: &mut u64, bound: usize) -> usize {
@@ -3125,7 +3125,7 @@ mod round20_tests {
 }
 
 #[cfg(test)]
-mod review20_tests {
+mod incremental_geometry_tests {
     use super::*;
     use vel_buffer::Change;
     #[test]
