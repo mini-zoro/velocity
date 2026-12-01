@@ -1,0 +1,150 @@
+<p align="center">
+  <img src="docs/images/icon.png" width="112" alt="Velocity 图标">
+</p>
+
+<h1 align="center">Velocity</h1>
+
+<p align="center">
+  <b>用 Rust 编写的快速、原生文本编辑器，支持 macOS 和 Windows。</b><br>
+  兼容 Sublime Text 的包格式，现有的语法、配色方案和快捷键可以直接使用。
+</p>
+
+<p align="center">
+  <a href="https://github.com/mini-zoro/velocity/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mini-zoro/velocity/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/mini-zoro/velocity/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/mini-zoro/velocity?sort=semver"></a>
+  <img alt="平台：macOS 14+ 与 Windows 10/11" src="https://img.shields.io/badge/platform-macOS%2014%2B%20%7C%20Windows%2010%2F11-6e40c9">
+  <a href="#许可证"><img alt="许可证：MIT 或 Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue"></a>
+</p>
+
+<p align="center">
+  <a href="#安装">安装</a> ·
+  <a href="#亮点">亮点</a> ·
+  <a href="#性能">性能</a> ·
+  <a href="docs/README.md">文档</a> ·
+  <a href="CONTRIBUTING.md">参与贡献</a>
+  <br>
+  <a href="README.md">English</a> · 简体中文
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/velocity-dark.png">
+    <img alt="Velocity 正在编辑一个 Rust 项目，侧边栏显示文件树和 Git 状态" src="docs/images/velocity-light.png" width="860">
+  </picture>
+</p>
+
+> [!NOTE]
+> **早期版本（0.1）。** macOS 版已经可以日常使用。Windows x64 版由 CI 构建、测试和打包，
+> 但还没有在真实的 Windows 电脑上试用过，详见 [docs/windows-port.md](docs/windows-port.md)。
+
+## 亮点
+
+| | |
+|---|---|
+| ⚡ **速度优先**<br>打字、启动、大文件和多光标编辑都有 CI 性能测试，内存占用也有单独的 CI 门禁。 | 🧩 **兼容 Sublime 格式**<br>语法、配色方案、主题、快捷键、菜单、代码片段、补全、构建系统、宏和项目文件都可以直接加载。 |
+| 🖥️ **各平台原生体验**<br>通过 wgpu 进行 GPU 渲染（Metal、DX12），使用原生菜单和窗口，支持中日韩输入法。 | 🔎 **项目智能**<br>Goto Anything、跳转到定义、符号搜索和补全，由占用很小的后台索引提供。 |
+| 📄 **大文件**<br>流式打开、只高亮可见区域、专门处理超长行，几百 MB 的文件也能流畅编辑。 | 🧰 **更多功能**<br>Vintage（类 Vim）模式、Git 状态与差异标记、拼写检查、导出 HTML、热退出（Hot Exit），界面支持英文和简体中文。 |
+
+Velocity 逐项跟踪与 Sublime Text 4 的功能对照：**已完成 380 项，部分完成 55 项，缺失 1 项**，
+清单见 [docs/parity.md](docs/parity.md)。1.0 版本不计划支持 Python 插件 API 和 Linux。
+
+## 安装
+
+从 [GitHub Releases](https://github.com/mini-zoro/velocity/releases/latest) 下载最新版本。
+
+<details open>
+<summary><b>macOS</b> 14 Sonoma 及以上，Apple 芯片或 Intel</summary>
+
+1. 下载 `Velocity-<版本>-universal.dmg`（或 `.app.zip`），把 Velocity 拖进“应用程序”。
+2. 应用使用临时签名（ad-hoc），没有经过苹果公证。首次打开前运行一次：
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/Velocity.app
+   ```
+
+</details>
+
+<details>
+<summary><b>Windows</b> 10 或 11，x64</summary>
+
+- `Velocity-<版本>-windows-x64-setup.exe`：为当前用户安装，带开始菜单项、资源管理器“打开方式”
+  和可选的 PATH 设置。
+- `Velocity-<版本>-windows-x64.zip`：免安装版，运行 `velocity.exe`；`vel.exe` 是命令行客户端。
+
+安装包没有代码签名，首次运行时 SmartScreen 可能会提示。
+
+</details>
+
+Velocity 会自己检查新版本，并用 `SHA256SUMS` 和它的 Ed25519 签名校验每个下载文件，
+详见[更新说明](docs/releases.md)。
+
+## 性能
+
+除特别注明外，均在 Apple M1 Pro 上测量。测量方法和历史数据见
+[docs/performance.md](docs/performance.md)。
+
+| 指标 | 结果 |
+|---|---|
+| 补全列表打开时，每次按键的 CPU 耗时（中位数） | 0.32 ms |
+| 启动到第一个画面，预热后（无界面测试） | ≈ 53 ms |
+| 一个空闲窗口的内存占用（CI 门禁，macOS 15） | 81 MiB |
+| 索引一个约 450 个文本文件的应用包（16 MB，主要是 JavaScript） | ≈ 4.3 s |
+
+## 文档
+
+| | |
+|---|---|
+| [设置](docs/settings.md) | 编辑、输入、查找和补全相关的设置 |
+| [行为](docs/behavior.md) | Velocity 在哪些地方与 Sublime Text 4 一致，哪些地方有意不同 |
+| [功能对照](docs/parity.md) | 逐项功能状态 |
+| [架构](docs/architecture.md) | crate 结构和数据流，面向贡献者 |
+| [全部文档](docs/README.md) | 完整目录 |
+
+文档正文目前只有英文版。
+
+## 从源码构建
+
+需要 `rust-toolchain.toml` 中固定的 Rust 工具链，以及包含语法包的 git 子模块：
+
+```sh
+git clone --recursive https://github.com/mini-zoro/velocity
+cd velocity
+cargo build --release
+cargo test --workspace
+```
+
+- **macOS：** 需要 Xcode 命令行工具。`scripts/package-macos.sh` 生成 app、DMG 和 zip。
+- **Windows：** 需要 MSVC 构建工具和 Windows SDK。`scripts/package-windows.ps1` 生成免安装版
+  zip；装有 Inno Setup 时还会生成安装程序。
+
+<details>
+<summary><b>目录结构</b></summary>
+
+| 路径 | 内容 |
+|---|---|
+| `crates/velocity` | 应用本体：窗口、面板、命令和设置界面 |
+| `crates/vel-platform`、`vel-render`、`vel-ui` | 原生外壳（AppKit、Win32）、wgpu 渲染器和界面控件 |
+| `crates/vel-text`、`vel-buffer`、`vel-fileio` | 文本存储、带撤销的编辑模型、文件读写 |
+| `crates/vel-syntax`、`vel-regex`、`vel-highlight` | `.sublime-syntax` 语法引擎、多模式正则和增量高亮 |
+| `crates/vel-index`、`vel-search`、`vel-complete` | 项目索引、查找与 Goto Anything、补全 |
+| `crates/vel-config`、`vel-theme`、`vel-color-scheme` | 设置与资源、主题和配色方案 |
+| `docs/` | 用户与贡献者文档 |
+| `scripts/` | 打包、发布和 GUI 端到端测试 |
+
+全部 34 个 crate 的说明见 [docs/architecture.md](docs/architecture.md)。
+
+</details>
+
+## 参与贡献
+
+欢迎提交问题报告和 Pull Request。请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，特别是
+**clean-room（洁净室）规则**：Velocity 只依据公开信息重新实现 Sublime Text 的行为。
+
+## 许可证
+
+可任选 [Apache License 2.0](LICENSE-APACHE) 或 [MIT 许可证](LICENSE-MIT)。除非你另有明确声明，
+你有意提交并被纳入本项目的任何贡献（按 Apache-2.0 许可证的定义）都将按上述方式双重授权，
+不附加任何其他条款或条件。
+
+Velocity 是独立项目，与 Sublime HQ Pty Ltd 没有关联，未获其认可，也不源自其源代码。
+“Sublime Text”是其所有者的商标，此处仅用于说明兼容性。

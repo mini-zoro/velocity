@@ -616,6 +616,23 @@ fn sidebar_folders_only_scene(fixture: &Fixture, dark: bool) -> Result<App, Stri
     Ok(app)
 }
 
+/// The README screenshot: the sample project expanded in the side bar with Git
+/// badges, and main.rs current beside two other tabs.
+fn readme_hero_scene(fixture: &Fixture, dark: bool) -> Result<App, String> {
+    let mut app = project_app(fixture, dark)?;
+    for name in ["src/lib.rs", "src/config.rs", "src/main.rs"] {
+        open(&mut app, &fixture.path(name))?;
+    }
+    settle(&mut app);
+    app.panels
+        .reveal_sidebar_path(&mut app.workspace, fixture.path("src/main.rs"))?;
+    settle(&mut app);
+    inject_git(&mut app, fixture);
+    // The fixture's package report is not part of the picture.
+    app.panels.message.clear();
+    Ok(app)
+}
+
 /// A synthetic, in-memory Git publication; no repository is created on disk.
 fn inject_git(app: &mut App, fixture: &Fixture) {
     use vel_git::{Badge, FileStatus, Head, StatusSnapshot};
@@ -1583,6 +1600,11 @@ const SCENARIOS: &[Scenario] = &[
         name: "sidebar",
         size: (1200., 800.),
         build: sidebar_scene,
+    },
+    Scenario {
+        name: "readme_hero",
+        size: (1280., 800.),
+        build: readme_hero_scene,
     },
     Scenario {
         name: "sidebar_focused",
