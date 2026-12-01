@@ -36,6 +36,18 @@ func mallocZoneTotals(_ pid: pid_t) -> String {
     return "unavailable"
 }
 
+/// Footprint bytes that the kernel may take back at any time (freed malloc
+/// pages waiting in the allocator's deferred-reclaim ring): the TOTAL row's
+/// "Reclaimable" column of `footprint -f bytes`.
+func reclaimableBytes(_ pid: pid_t) -> UInt64 {
+    let text = shell("\(inspector("/usr/bin/footprint")) -f bytes \(pid) 2>&1").out
+    for line in text.split(separator: "\n") where line.hasSuffix("TOTAL") {
+        let fields = line.split(separator: " ", omittingEmptySubsequences: true)
+        if fields.count >= 6, let value = UInt64(fields[4]) { return value }
+    }
+    return 0
+}
+
 func scenarioBundleMemory(_ options: ArraySlice<String>) -> Never {
     let report = Report("bundlemem")
     guard let workPath = options.first else { fail("scenario needs a work directory") }
@@ -101,11 +113,28 @@ func scenarioBundleMemory(_ options: ArraySlice<String>) -> Never {
             report.note("\(name) cycle \(cycle)",
                         detail: "open \(mib(open)) MiB (\(mib(Int64(open) - Int64(base)))) malloc \(openMalloc); after close: \(trail.joined(separator: ", "))")
             report.note("\(name) cycle \(cycle) +90s",
-                        detail: "\(mib(Int64(session.footprint()) - Int64(base))) MiB over the blank window; malloc \(mallocZoneTotals(session.pid)); \(surfaces(session.pid))")
+                        detail: "\(mib(Int64(session.footprint()) - Int64(base))) MiB over the blank window, \(mib(reclaimableBytes(session.pid))) MiB of it reclaimable; malloc \(mallocZoneTotals(session.pid)); \(surfaces(session.pid))")
             if cycle == 1 {
                 session.dump(stacks ? "stacks-closed" : "closed-1", extra: stacks)
                 _ = footprintCategories(session.pid, save: session.logs.appendingPathComponent("footprint-closed-1.txt").path)
             }
+        }
+        // Does an inactive app give the reclaimable pages back? Another app takes
+        // the front for a minute, then Velocity is hidden.
+        if let finder = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder")
+            .first?.processIdentifier {
+            _ = activate(finder)
+            var trail: [String] = []
+            let start = Date()
+            for second in [5.0, 30, 60] {
+                let wait = second - Date().timeIntervalSince(start)
+                if wait > 0 { sleep(seconds: wait) }
+                trail.append("+\(Int(second))s \(mib(Int64(session.footprint()) - Int64(base))) (reclaimable \(mib(reclaimableBytes(session.pid))))")
+            }
+            NSRunningApplication(processIdentifier: session.pid)?.hide()
+            sleep(seconds: 30)
+            trail.append("hidden +30s \(mib(Int64(session.footprint()) - Int64(base))) (reclaimable \(mib(reclaimableBytes(session.pid))))")
+            report.note("\(name) inactive (front=\(frontmostName()))", detail: "over the blank window: " + trail.joined(separator: ", "))
         }
         session.quit()
         session.archive(artifacts, as: name)
