@@ -21,11 +21,25 @@ fn view() -> View {
 fn workspace() -> Workspace {
     Workspace::new(Text::new(), None, None, false).unwrap()
 }
+/// Polls until `ready`. A failed load is reported through `load_failures`, not
+/// `messages`, so the hang guard prints every channel a load can end in.
+#[track_caller]
 fn until(w: &mut Workspace, ready: impl Fn(&Workspace) -> bool) {
     let deadline = Instant::now() + crate::test_timing::HANG_GUARD;
     while !ready(w) {
         w.poll();
-        assert!(Instant::now() < deadline, "{:?}", w.messages);
+        assert!(
+            Instant::now() < deadline,
+            "messages {:?}; load failures {:?}; load notices {:?}; resource reports {:?}; \
+             active tab: loading {}, binary loading {}, binary {}",
+            w.messages,
+            w.load_failures,
+            w.load_notices,
+            w.resource_reports,
+            w.tabs[w.active].loading.is_some(),
+            w.tabs[w.active].binary_loading.is_some(),
+            w.editor().binary.is_some(),
+        );
         std::thread::park_timeout(Duration::from_millis(1));
     }
 }
