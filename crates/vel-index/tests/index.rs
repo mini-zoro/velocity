@@ -435,6 +435,202 @@ fn replacement_index_matches_a_simple_file_model() {
 }
 
 #[test]
+fn mixed_language_queries_match_a_file_based_reference_through_updates() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use vel_index::SymbolLocation;
+    use vel_search::fuzzy::LabelMatcher;
+
+    let mut builder = SyntaxSetBuilder::new();
+    for (ext, keyword) in [("rs", "fn"), ("py", "def"), ("js", "function")] {
+        let syntax = format!(
+            r#"name: {ext}
+file_extensions: [{ext}]
+scope: source.{ext}
+contexts:
+  main:
+    - match: '(?<={keyword} )[\p{{L}}_]+'
+      scope: entity.name.function.{ext}
+    - match: '[\p{{L}}_]+(?=\()'
+      scope: variable.function.{ext}
+    - match: '[0-9]+'
+      scope: constant.numeric.{ext}
+    - match: '#.*$'
+      scope: comment.line.{ext}
+"#
+        );
+        builder.add(SyntaxDefinition::load_from_str(&syntax, true, None).unwrap());
+    }
+    let editor = Arc::new(builder.build());
+    let index_syntax = editor.index_runtime();
+    let metadata = MetadataSet::new();
+    let mut index = Index::new();
+    let mut model = BTreeMap::new();
+    for (path, source) in [
+        (
+            "one.rs",
+            Some("fn café() { other(); }\nlet slot render!(café);\n"),
+        ),
+        (
+            "two.py",
+            Some("def café():\n    return other()\nlet slot render(other)\n"),
+        ),
+        (
+            "three.js",
+            Some("function other() { return café(); }\nlet slot render[café];\n"),
+        ),
+        (
+            "two.py",
+            Some("def changed():\n    return café()\nlet slot render(other)\n"),
+        ),
+        ("three.js", None),
+        ("four.js", Some("function other() { return changed(); }\n")),
+    ] {
+        if let Some(source) = source {
+            let reference = analyze(Path::new(path), source, &editor, &metadata).unwrap();
+            let actual = analyze(Path::new(path), source, &index_syntax, &metadata).unwrap();
+            assert_eq!(actual.symbols, reference.symbols);
+            index.replace_file(path, actual);
+            model.insert(path, reference);
+        } else {
+            index.remove_file(Path::new(path));
+            model.remove(path);
+        }
+        for name in ["café", "other", "changed", "missing"] {
+            for definition in [false, true] {
+                let mut expected: Vec<_> = model
+                    .iter()
+                    .flat_map(|(&path, file)| file.symbols.iter().map(move |s| (path, s)))
+                    .filter(|(_, s)| {
+                        s.name == name
+                            && if definition {
+                                s.definition
+                            } else {
+                                s.reference
+                            }
+                    })
+                    .map(|(path, s)| SymbolLocation {
+                        file: path.into(),
+                        name: s.name.clone(),
+                        row: s.row as usize,
+                        column: s.column as usize,
+                        range: s.range.start as usize..s.range.end as usize,
+                        kind: s.kind,
+                    })
+                    .collect();
+                expected
+                    .sort_by(|a, b| a.file.cmp(&b.file).then(a.range.start.cmp(&b.range.start)));
+                if definition {
+                    assert_eq!(index.lookup_definition(name), expected);
+                    let ranked = index.fuzzy_symbols(name, 10);
+                    let score = LabelMatcher::new(name).score(name, None).unwrap();
+                    assert_eq!(
+                        ranked
+                            .into_iter()
+                            .map(|hit| (hit.location, hit.score))
+                            .collect::<Vec<_>>(),
+                        expected
+                            .into_iter()
+                            .map(|location| (location, score))
+                            .collect::<Vec<_>>()
+                    );
+                } else {
+                    assert_eq!(index.lookup_references(name), expected);
+                }
+            }
+        }
+        let mut words = BTreeMap::<&str, u32>::new();
+        let mut sequences = BTreeMap::<&[String], u32>::new();
+        let mut trailing = BTreeMap::<(&str, &str), u32>::new();
+        let mut definitions = BTreeSet::new();
+        for file in model.values() {
+            for (word, count) in &file.words.words {
+                *words.entry(word).or_default() += count;
+            }
+            for (sequence, count) in &file.words.sequences {
+                *sequences.entry(sequence).or_default() += count;
+            }
+            for ((word, punct), count) in &file.words.trailing {
+                *trailing.entry((word, punct)).or_default() += count;
+            }
+            definitions.extend(
+                file.symbols
+                    .iter()
+                    .filter(|s| s.definition)
+                    .map(|s| s.name.as_str()),
+            );
+        }
+        for (word, count) in &words {
+            assert_eq!(index.word_count(word), *count);
+        }
+        for (sequence, count) in &sequences {
+            assert_eq!(
+                index.sequence_count(&sequence.iter().map(String::as_str).collect::<Vec<_>>()),
+                *count
+            );
+        }
+        assert_eq!(index.sequence_count(&["slot", "missing"]), 0);
+        for query in ["re", "cf", "oth", "ch"] {
+            let mut expected = BTreeMap::new();
+            let candidates: BTreeSet<_> = words
+                .keys()
+                .copied()
+                .chain(definitions.iter().copied())
+                .collect();
+            for word in candidates {
+                let Some(score) = vel_index::fuzzy_score(word, query) else {
+                    continue;
+                };
+                let frequency = words.get(word).copied().unwrap_or(0);
+                let context: u32 = sequences
+                    .iter()
+                    .filter_map(|(key, &count)| match *key {
+                        [slot, tail] if slot == "slot" && tail == word => Some(count),
+                        [let_, slot, tail] if let_ == "let" && slot == "slot" && tail == word => {
+                            Some(count)
+                        }
+                        _ => None,
+                    })
+                    .sum();
+                let punct = trailing
+                    .iter()
+                    .filter(|((w, _), _)| *w == word)
+                    .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.1.cmp(a.0.1)))
+                    .map_or("", |((_, punct), _)| *punct);
+                let kind = if definitions.contains(word) {
+                    SymbolKind::Function
+                } else {
+                    SymbolKind::Other
+                };
+                expected.insert(
+                    word.to_owned(),
+                    (
+                        frequency,
+                        context,
+                        punct.to_owned(),
+                        kind,
+                        score
+                            + i64::from(frequency.max(1).ilog2()) * 3
+                            + i64::from(context.min(50)) * 8,
+                    ),
+                );
+            }
+            let actual: BTreeMap<_, _> = index
+                .suggest_words(query, &["let", "slot"], 50, || false)
+                .unwrap()
+                .into_iter()
+                .map(|s| {
+                    (
+                        s.word,
+                        (s.frequency, s.context_count, s.trailing, s.kind, s.score),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "completion query {query}");
+        }
+    }
+}
+
+#[test]
 fn notify_changes_or_reported_watcher_fallback_update_the_index() {
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();

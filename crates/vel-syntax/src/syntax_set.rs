@@ -288,7 +288,10 @@ impl SyntaxSet {
 
     pub(crate) fn cold_index_runtime(&self) -> Self {
         Self {
-            matcher_backend: self.matcher_backend.clone(),
+            matcher_backend: self
+                .matcher_backend
+                .for_index()
+                .unwrap_or_else(|| self.matcher_backend.clone()),
             pattern_contexts: self.pattern_contexts.clone(),
             index_patterns: Some(Mutex::default()),
             index_cache: OnceLock::new(),

@@ -94,6 +94,7 @@ pub struct MultiDfa(Arc<Shared>);
 #[derive(Debug)]
 struct Shared {
     config: MultiDfaConfig,
+    index_only: bool,
     pool: Mutex<Pool>,
 }
 impl Shared {
@@ -233,7 +234,7 @@ struct Tuning {
 }
 #[derive(Debug)]
 struct Machine {
-    dfa: DfaRegex,
+    dfa: Option<DfaRegex>,
     /// Created on first use; an idle trim drops it (its sparse sets alone are sized
     /// by the NFA).
     cache: Option<Cache>,
@@ -290,12 +291,14 @@ fn first_ascii_bytes(hir: &Hir) -> u128 {
 }
 impl Machine {
     fn nfa_states(&self) -> usize {
-        self.dfa.forward().get_nfa().states().len() + self.dfa.reverse().get_nfa().states().len()
+        self.dfa.as_ref().map_or(0, |dfa| {
+            dfa.forward().get_nfa().states().len() + dfa.reverse().get_nfa().states().len()
+        })
     }
     fn bytes(&self) -> usize {
-        self.dfa.forward().memory_usage()
-            + self.dfa.reverse().memory_usage()
-            + self.cache.as_ref().map_or(0, Cache::memory_usage)
+        self.dfa.as_ref().map_or(0, |dfa| {
+            dfa.forward().memory_usage() + dfa.reverse().memory_usage()
+        }) + self.cache.as_ref().map_or(0, Cache::memory_usage)
             + (self.map.capacity() + self.fallback.capacity()) * size_of::<usize>()
             + self.exact.capacity()
             + self.first_bytes.capacity() * size_of::<u128>()
@@ -303,7 +306,11 @@ impl Machine {
                 ac.memory_usage() + map.capacity() * size_of::<usize>()
             })
     }
-    fn compile(patterns: &[PatternSpec], config: &MultiDfaConfig) -> Option<Self> {
+    fn compile(
+        patterns: &[PatternSpec],
+        config: &MultiDfaConfig,
+        index_only: bool,
+    ) -> Option<Self> {
         if patterns.len() < config.minimum_patterns || config.memory_limit == 0 {
             return None;
         }
@@ -357,47 +364,35 @@ impl Machine {
                     .ok()
                     .map(|ac| (ac, map))
             });
-        let nfa = NFA::compiler()
-            .configure(
-                NFA::config()
-                    .which_captures(WhichCaptures::None)
-                    .utf8(false)
-                    .nfa_size_limit(Some(config.context_cache_limit)),
-            )
-            .build_many_from_hir(&hirs)
-            .ok()?;
-        let forward = DFA::builder()
-            .configure(
-                DFA::config()
-                    .match_kind(MatchKind::LeftmostFirst)
-                    .cache_capacity(config.context_cache_limit)
-                    .minimum_cache_clear_count(Some(1))
-                    .minimum_bytes_per_state(Some(10)),
-            )
-            .build_from_nfa(nfa)
-            .ok()?;
-        let reverse_nfa = NFA::compiler()
-            .configure(
-                NFA::config()
-                    .which_captures(WhichCaptures::None)
-                    .utf8(false)
-                    .reverse(true)
-                    .nfa_size_limit(Some(config.context_cache_limit)),
-            )
-            .build_many_from_hir(&hirs)
-            .ok()?;
-        let reverse = DFA::builder()
-            .configure(
-                DFA::config()
-                    .match_kind(MatchKind::All)
-                    .cache_capacity(config.context_cache_limit)
-                    .minimum_cache_clear_count(Some(1))
-                    .minimum_bytes_per_state(Some(10)),
-            )
-            .build_from_nfa(reverse_nfa)
-            .ok()?;
-        let dfa = DfaRegex::builder().build_from_dfas(forward, reverse);
-        let cache = Some(dfa.create_cache());
+        // Literal-only index contexts always nominate through Aho-Corasick.
+        // They do not need either direction of the lazy DFA or its scratch.
+        let dfa = if index_only && literals.is_some() {
+            None
+        } else {
+            let nfa = NFA::config()
+                .which_captures(WhichCaptures::None)
+                .utf8(false)
+                .shrink(index_only)
+                .nfa_size_limit(Some(config.context_cache_limit));
+            let dfa = DFA::config()
+                .cache_capacity(config.context_cache_limit)
+                .minimum_cache_clear_count(Some(1))
+                .minimum_bytes_per_state(Some(10));
+            let build = |reverse, kind| {
+                let nfa = NFA::compiler()
+                    .configure(nfa.clone().reverse(reverse))
+                    .build_many_from_hir(&hirs)
+                    .ok()?;
+                DFA::builder()
+                    .configure(dfa.clone().match_kind(kind))
+                    .build_from_nfa(nfa)
+                    .ok()
+            };
+            let forward = build(false, MatchKind::LeftmostFirst)?;
+            let reverse = build(true, MatchKind::All)?;
+            Some(DfaRegex::builder().build_from_dfas(forward, reverse))
+        };
+        let cache = dfa.as_ref().map(DfaRegex::create_cache);
         Some(Self {
             dfa,
             cache,
@@ -416,9 +411,9 @@ impl Machine {
                 .find(aho_corasick::Input::new(line).span(start..line.len()))
                 .map(|hit| (map[hit.pattern().as_usize()], hit.start(), hit.end())))
         } else {
-            let cache = self.cache.get_or_insert_with(|| self.dfa.create_cache());
-            self.dfa
-                .try_search(cache, &Input::new(line).span(start..line.len()))
+            let dfa = self.dfa.as_ref().expect("nonliteral candidate machine");
+            let cache = self.cache.get_or_insert_with(|| dfa.create_cache());
+            dfa.try_search(cache, &Input::new(line).span(start..line.len()))
                 .map(|hit| hit.map(|hit| (hit.pattern().as_usize(), hit.start(), hit.end())))
         }
     }
@@ -518,8 +513,13 @@ pub fn wake_idle_trim() {
 impl MultiDfa {
     /// Creates an independent bounded pool; clones share its machines and limits.
     pub fn new(config: MultiDfaConfig) -> Self {
+        Self::make(config, false)
+    }
+
+    fn make(config: MultiDfaConfig, index_only: bool) -> Self {
         let shared = Arc::new(Shared {
             config,
+            index_only,
             pool: Mutex::new(Pool::default()),
         });
         let mut backends = BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -546,6 +546,12 @@ impl MultiDfa {
 impl MatcherBackend for MultiDfa {
     fn stats(&self) -> Option<MultiDfaStats> {
         Some(MultiDfa::stats(self))
+    }
+    fn for_index(&self) -> Option<Arc<dyn MatcherBackend>> {
+        let mut config = self.0.config.clone();
+        config.memory_limit = config.memory_limit.min(24 * 1024 * 1024);
+        config.context_cache_limit = config.context_cache_limit.min(512 * 1024);
+        Some(Arc::new(Self::make(config, true)))
     }
     fn build(&self, patterns: Vec<PatternSpec>) -> PatternSet {
         if patterns.len() < self.0.config.minimum_patterns {
@@ -687,8 +693,12 @@ impl MultiSet {
         if !pool.machines.contains_key(&id) {
             let start = Instant::now();
             let limit = self.shared.config.memory_limit;
-            let machine = Machine::compile(&self.patterns.0, &self.shared.config)
-                .filter(|machine| machine.bytes() <= limit);
+            let machine = Machine::compile(
+                &self.patterns.0,
+                &self.shared.config,
+                self.shared.index_only,
+            )
+            .filter(|machine| machine.bytes() <= limit);
             let elapsed = start.elapsed().as_secs_f64() * 1000.;
             pool.stats.compilations += 1;
             if pool.stats.compile_ms.len() < 8192 {

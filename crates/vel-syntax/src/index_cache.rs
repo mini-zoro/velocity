@@ -15,18 +15,41 @@ pub(crate) struct IndexCache(Mutex<State>);
 #[derive(Debug, Default)]
 struct State {
     runtime: Option<Arc<SyntaxSet>>,
-    activity: Arc<()>,
+    batches: usize,
+    retired: bool,
 }
 
 /// Keeps the index cache warm across queued tasks, without creating a runtime.
 #[derive(Debug)]
 #[must_use]
 pub struct IndexActivity {
-    _activity: Arc<()>,
+    cache: Arc<IndexCache>,
+}
+
+impl Drop for IndexActivity {
+    fn drop(&mut self) {
+        let mut state = self.cache.0.lock().unwrap();
+        state.batches -= 1;
+        let last_batch = state.batches == 0;
+        if last_batch
+            && state
+                .runtime
+                .as_ref()
+                .is_some_and(|r| Arc::strong_count(r) == 1)
+        {
+            let retired = state.runtime.take();
+            state.retired = true;
+            drop(state);
+            drop(retired);
+            // The usual idle pass can prune shared dynamic regexes and request
+            // allocator relief. Do not touch those caches on the index writer.
+            vel_regex::wake_idle_trim();
+        }
+    }
 }
 
 impl SyntaxSet {
-    fn index_cache(&self) -> &IndexCache {
+    fn index_cache(&self) -> &Arc<IndexCache> {
         self.index_cache.get_or_init(|| {
             let cache = Arc::new(IndexCache::default());
             CACHES.lock().unwrap().push(Arc::downgrade(&cache));
@@ -37,14 +60,15 @@ impl SyntaxSet {
     /// Marks a batch active until its queued and running tasks finish. Pressure
     /// may still retire the runtime if there is no parser lease.
     pub fn index_activity(&self) -> IndexActivity {
-        IndexActivity {
-            _activity: self.index_cache().0.lock().unwrap().activity.clone(),
-        }
+        let cache = self.index_cache().clone();
+        cache.0.lock().unwrap().batches += 1;
+        IndexActivity { cache }
     }
 
     /// Pins grammar data and matchers for one index parse. It shares context IDs
     /// and decoded grammars with the editor, but does not extend the lifetime of
-    /// index-only data beyond the next idle pass. Hold it only while parsing.
+    /// index-only data beyond the end of the batch or the next idle pass.
+    /// Hold it only while parsing.
     pub fn index_runtime(&self) -> Arc<Self> {
         let mut state = self.index_cache().0.lock().unwrap();
         state
@@ -61,11 +85,12 @@ impl SyntaxSet {
 impl IndexCache {
     fn trim(&self, pressure: bool) -> (bool, bool) {
         let mut state = self.0.lock().unwrap();
+        let retired = std::mem::take(&mut state.retired);
         let Some(leased) = state.runtime.as_ref().map(|r| Arc::strong_count(r) > 1) else {
-            return (false, false);
+            return (false, retired);
         };
-        if leased || (!pressure && Arc::strong_count(&state.activity) > 1) {
-            return (true, false);
+        if leased || (!pressure && state.batches != 0) {
+            return (true, retired);
         }
         let old = state.runtime.take();
         drop(state);
@@ -125,9 +150,10 @@ mod tests {
     }
 
     #[test]
-    fn index_contexts_reload_on_first_idle_pass_and_never_evict_a_lease() {
+    fn index_contexts_retire_at_batch_end_and_never_evict_a_lease() {
         let set = fixture();
         let activity = set.index_activity();
+        let second_batch = set.index_activity();
         let cache = set.index_cache();
         assert_eq!(cache.trim(false), (false, false));
         let lease = set.index_runtime();
@@ -143,8 +169,12 @@ mod tests {
         drop(lease);
         assert_eq!(cache.trim(false), (true, false));
         drop(activity);
-        assert_eq!(cache.trim(false), (false, true));
+        assert!(weak.upgrade().is_some());
+        assert_eq!(cache.trim(false), (true, false));
+        drop(second_batch);
         assert!(weak.upgrade().is_none());
+        assert_eq!(cache.trim(false), (false, true));
+        assert_eq!(cache.trim(false), (false, false));
 
         let _activity = set.index_activity();
         let lease = set.index_runtime();

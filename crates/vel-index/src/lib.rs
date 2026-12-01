@@ -1,11 +1,14 @@
 //! Scope/metadata-driven project symbols, persistent background indexing and completion statistics.
 #![doc = include_str!("../README.md")]
+mod changes;
 mod data;
 mod names;
 mod sequences;
 mod service;
 mod slab;
 mod store;
+mod text_pool;
+mod trailing;
 pub use data::{
     FileAnalysis, Index, IndexedSymbol, SymbolKind, SymbolLocation, SymbolMatch, WordStatistics,
     WordSuggestion,

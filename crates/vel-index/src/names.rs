@@ -1,3 +1,4 @@
+use crate::{slab::Slab, text_pool::TextPool};
 use std::hash::{Hash, Hasher};
 pub(crate) const NONE: u32 = u32::MAX;
 const PLAIN_ASCII: u32 = 1 << 31;
@@ -11,13 +12,19 @@ pub(crate) struct Name {
     pub(crate) definitions: u32,
     pub(crate) frequency: u32,
 }
+#[derive(Debug)]
+pub(crate) struct Details {
+    length: u32,
+    uses: u32,
+    pub(crate) bigrams: u32,
+    pub(crate) trailing: u32,
+}
 /// Compact string interner: a UTF-8 arena and open-addressed u32 IDs, no per-name allocations.
 #[derive(Debug, Default)]
 pub(crate) struct Names {
-    arena: Vec<String>,
-    lengths: crate::slab::Slab<u32>,
-    pub(crate) records: crate::slab::Slab<Name>,
-    uses: crate::slab::Slab<u32>,
+    arena: TextPool,
+    pub(crate) records: Slab<Name>,
+    pub(crate) details: Slab<Details>,
     table: Vec<u32>,
     pub(crate) dead: usize,
     pub(crate) dead_bytes: usize,
@@ -38,9 +45,7 @@ impl Names {
     }
     pub(crate) fn label(&self, id: u32) -> (&str, Option<usize>) {
         let n = &self.records[id as usize];
-        let chunk = (n.start >> 20) as usize;
-        let offset = (n.start & ((1 << 20) - 1)) as usize;
-        let packed = self.lengths[id as usize];
+        let packed = self.details[id as usize].length;
         let (len, core) = if packed & PLAIN_ASCII != 0 {
             (
                 (packed & SHORT_LENGTH_MASK) as usize,
@@ -49,16 +54,17 @@ impl Names {
         } else {
             (packed as usize, None)
         };
-        (&self.arena[chunk][offset..offset + len], core)
+        (self.arena.get(n.start, len), core)
     }
     pub(crate) fn find(&self, text: &str) -> Option<u32> {
-        self.probe(text).filter(|&id| self.uses[id as usize] != 0)
+        self.probe(text, hash(text))
+            .filter(|&id| self.details[id as usize].uses != 0)
     }
-    fn probe(&self, text: &str) -> Option<u32> {
+    fn probe(&self, text: &str, hash: usize) -> Option<u32> {
         if self.table.is_empty() {
             return None;
         }
-        let mut slot = hash(text) & (self.table.len() - 1);
+        let mut slot = hash & (self.table.len() - 1);
         loop {
             let id = self.table[slot];
             if id == NONE {
@@ -71,8 +77,9 @@ impl Names {
         }
     }
     pub(crate) fn intern(&mut self, text: &str) -> u32 {
-        if let Some(id) = self.probe(text) {
-            let uses = &mut self.uses[id as usize];
+        let key_hash = hash(text);
+        if let Some(id) = self.probe(text, key_hash) {
+            let uses = &mut self.details[id as usize].uses;
             if *uses == 0 {
                 self.dead -= 1;
                 self.dead_bytes -= Self::entry_bytes(text.len());
@@ -90,34 +97,14 @@ impl Names {
                 self.table[slot] = id;
             }
         }
-        const CHUNK: usize = 1 << 20;
-        if self
-            .arena
-            .last()
-            .is_none_or(|chunk| chunk.len().saturating_add(text.len()) > CHUNK)
-        {
-            assert!(
-                self.arena.len() < 4096,
-                "index spelling arena exceeds 4 GiB of chunks"
-            );
-            // Labels are (chunk, offset) pairs, so the first chunk may grow in place
-            // like a String; later chunks start whole and never reallocate.
-            self.arena.push(if self.arena.is_empty() {
-                String::with_capacity(text.len())
-            } else {
-                String::with_capacity(CHUNK.max(text.len()))
-            });
-        }
-        let chunk = self.arena.len() - 1;
-        let offset = self.arena[chunk].len();
-        let start = ((chunk as u32) << 20) | offset as u32;
         assert!(
             text.len() < PLAIN_ASCII as usize,
             "index name exceeds 2 GiB"
         );
         let length = text.len() as u32;
         let id = u32::try_from(self.records.len()).expect("index name ID overflow");
-        self.arena[chunk].push_str(text);
+        assert_ne!(id, NONE, "index name ID overflow");
+        let start = self.arena.push(text);
         // Use the spare bits of a short label's length for its numeric
         // suffix boundary. Querying the interner needs no extra allocation.
         let packed = if length <= SHORT_LENGTH_MASK
@@ -130,15 +117,19 @@ impl Names {
         } else {
             length
         };
-        self.lengths.push(packed);
-        self.uses.push(1);
+        self.details.push(Details {
+            length: packed,
+            uses: 1,
+            bigrams: NONE,
+            trailing: NONE,
+        });
         self.records.push(Name {
             start,
             mask: mask(text),
             head: NONE,
             ..Name::default()
         });
-        let mut slot = hash(text) & (self.table.len() - 1);
+        let mut slot = key_hash & (self.table.len() - 1);
         while self.table[slot] != NONE {
             slot = (slot + 1) & (self.table.len() - 1);
         }
@@ -146,20 +137,20 @@ impl Names {
         id
     }
     pub(crate) fn release(&mut self, id: u32) {
-        self.uses[id as usize] -= 1;
-        if self.uses[id as usize] == 0 {
+        self.details[id as usize].uses -= 1;
+        if self.details[id as usize].uses == 0 {
             self.dead += 1;
             self.dead_bytes += Self::entry_bytes(self.text(id).len());
         }
     }
     fn entry_bytes(length: usize) -> usize {
-        size_of::<Name>() + 3 * size_of::<u32>() + length
+        size_of::<Name>() + size_of::<Details>() + size_of::<u32>() + length
     }
     pub(crate) fn compact(&mut self) -> Vec<u32> {
         let mut compact = Self::default();
         let ids = (0..self.records.len())
             .map(|old| {
-                let uses = self.uses[old];
+                let uses = self.details[old].uses;
                 if uses == 0 {
                     return NONE;
                 }
@@ -169,7 +160,7 @@ impl Names {
                 n.head = source.head;
                 n.frequency = source.frequency;
                 n.definitions = source.definitions;
-                compact.uses[id as usize] = uses;
+                compact.details[id as usize].uses = uses;
                 id
             })
             .collect();
@@ -177,9 +168,8 @@ impl Names {
         ids
     }
     pub(crate) fn storage_bytes(&self) -> usize {
-        self.arena.iter().map(String::capacity).sum::<usize>()
-            + self.lengths.capacity() * 4
-            + self.uses.capacity() * 4
+        self.arena.storage_bytes()
+            + self.details.capacity() * size_of::<Details>()
             + self.records.capacity() * std::mem::size_of::<Name>()
             + self.table.capacity() * 4
     }

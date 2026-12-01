@@ -1471,7 +1471,7 @@ impl Coordinator {
                                 if let Err(e) = journal.append(
                                     result.path.clone(),
                                     result.stamp,
-                                    Some(analysis.clone()),
+                                    Some(&analysis),
                                 ) {
                                     self.log(format!("persist: {e}"));
                                 }

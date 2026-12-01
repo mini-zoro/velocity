@@ -34,10 +34,10 @@ thread_local! {
     pub(crate) static STAT_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 #[derive(Debug, Serialize, Deserialize)]
-struct Record {
-    path: PathBuf,
+struct Record<P, A> {
+    path: P,
     stamp: Option<Stamp>,
-    analysis: Option<FileAnalysis>,
+    analysis: Option<A>,
 }
 #[derive(Debug)]
 pub(crate) struct Journal {
@@ -120,7 +120,7 @@ impl Journal {
                 {
                     break;
                 }
-                let record: Record = match bincode::deserialize(&bytes) {
+                let record: Record<PathBuf, FileAnalysis> = match bincode::deserialize(&bytes) {
                     Ok(record) => record,
                     Err(_) => break,
                 };
@@ -163,7 +163,7 @@ impl Journal {
         &mut self,
         path: PathBuf,
         stamp: Option<Stamp>,
-        analysis: Option<FileAnalysis>,
+        analysis: Option<&FileAnalysis>,
     ) -> io::Result<()> {
         #[cfg(any(unix, windows))]
         if self.lock.is_none() {
@@ -173,7 +173,7 @@ impl Journal {
             return Err(io::Error::other(error.clone()));
         }
         let bytes = bincode::serialize(&Record {
-            path: path.clone(),
+            path: &path,
             stamp,
             analysis,
         })
@@ -347,7 +347,7 @@ mod tests {
                 .append(
                     source.clone(),
                     Some(Stamp { modified, len: 10 }),
-                    Some(FileAnalysis::default()),
+                    Some(&FileAnalysis::default()),
                 )
                 .unwrap();
             journal.compact(&stop).unwrap();
