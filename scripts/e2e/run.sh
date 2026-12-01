@@ -40,7 +40,8 @@ build() {
     swiftc -O -wmo -o "$E2E_BIN/e2e" \
         "$VELOCITY_E2E/main.swift" "$VELOCITY_E2E/ax-support.swift" "$VELOCITY_E2E/scenarios.swift" \
         "$VELOCITY_E2E/tabdrag.swift" "$VELOCITY_E2E/startup.swift" "$VELOCITY_E2E/memory.swift" \
-        "$VELOCITY_E2E/update.swift" "$VELOCITY_E2E/problems.swift" "$VELOCITY_E2E/openfront.swift"
+        "$VELOCITY_E2E/update.swift" "$VELOCITY_E2E/problems.swift" "$VELOCITY_E2E/openfront.swift" \
+        "$VELOCITY_E2E/bundle_memory.swift"
     echo "driver: $E2E_BIN/e2e"
 }
 
@@ -145,6 +146,7 @@ scenario() {
     [ "$name" = tabdrag ] && limit=1200
     [ "$name" = startup ] && limit=1800
     [ "$name" = memory ] && limit=1800
+    [ "$name" = bundlemem ] && limit=2400
     [ "$name" = update ] && limit=150
     E2E_SUMMARY="$E2E_RESULTS/$name.summary" \
         run_with_timeout "$limit" "$E2E_BIN/e2e" scenario "$name" "$work/data" 2>&1 | tee "$log" || status=$?

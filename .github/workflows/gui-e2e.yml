@@ -14,10 +14,15 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "auto = probe then every supported scenario; probe only; scenarios only; startup or tab drag scenario only; memory gate only"
+        description: "auto = probe then every supported scenario; probe only; scenarios only; startup or tab drag scenario only; memory gate only; bundle memory only"
         type: choice
         default: auto
-        options: [auto, probe, scenarios, startup, tabdrag, memory]
+        options: [auto, probe, scenarios, startup, tabdrag, memory, bundle]
+      runner:
+        description: "runner image (macOS 26 runs xzone malloc, macOS 15 the magazine allocator)"
+        type: choice
+        default: macos-15
+        options: [macos-15, macos-26]
       startup_cases:
         description: "startup scenario: comma-separated cases to run (empty = all)"
         type: string
@@ -43,7 +48,7 @@ on:
         type: string
         default: "2"
       memory_compare_ref:
-        description: "memory scenario: also build this ref (e.g. main) and run both builds interleaved on this runner"
+        description: "memory or bundle scenario: also build this ref (e.g. main) and run both builds on this runner"
         type: string
         default: ""
       memory_diagnostics:
@@ -52,7 +57,8 @@ on:
         default: false
 
 concurrency:
-  group: gui-e2e-${{ github.workflow }}-${{ github.ref }}
+  # Manual runs of different suites or runners on one branch do not cancel each other.
+  group: gui-e2e-${{ github.workflow }}-${{ github.ref }}-${{ inputs.suite || 'auto' }}-${{ inputs.runner || 'macos-15' }}
   cancel-in-progress: true
 
 env:
@@ -60,8 +66,8 @@ env:
 
 jobs:
   gui:
-    name: gui e2e (macos-15 arm64)
-    runs-on: macos-15
+    name: gui e2e (${{ inputs.runner || 'macos-15' }} arm64)
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
@@ -101,12 +107,12 @@ jobs:
       # Step 1: capability table (csrutil, GUI session, TCC, HID keyboard/pointer,
       # Pinyin selection, screencapture). Also decides which scenarios run below.
       - name: Probe runner capabilities
-        if: inputs.suite != 'scenarios' && inputs.suite != 'startup' && inputs.suite != 'tabdrag' && inputs.suite != 'memory'
+        if: inputs.suite != 'scenarios' && inputs.suite != 'startup' && inputs.suite != 'tabdrag' && inputs.suite != 'memory' && inputs.suite != 'bundle'
         continue-on-error: true
         run: scripts/e2e/run.sh probe
 
       - name: Scenarios (probe-gated)
-        if: github.event_name == 'pull_request' || (inputs.suite != 'probe' && inputs.suite != 'startup' && inputs.suite != 'tabdrag' && inputs.suite != 'memory')
+        if: github.event_name == 'pull_request' || (inputs.suite != 'probe' && inputs.suite != 'startup' && inputs.suite != 'tabdrag' && inputs.suite != 'memory' && inputs.suite != 'bundle')
         continue-on-error: true
         run: scripts/e2e/run.sh scenarios
 
@@ -158,7 +164,7 @@ jobs:
       # it also builds that ref in this checkout (resource paths are compiled in, so both
       # binaries read the same packages) and runs both builds interleaved.
       - name: Memory gate
-        if: inputs.suite != 'probe' && inputs.suite != 'startup' && inputs.suite != 'tabdrag'
+        if: inputs.suite != 'probe' && inputs.suite != 'startup' && inputs.suite != 'tabdrag' && inputs.suite != 'bundle'
         continue-on-error: true
         env:
           COMPARE_REF: ${{ inputs.memory_compare_ref }}
@@ -182,6 +188,46 @@ jobs:
             export E2E_MEMORY_LAUNCHERS="before=$ab/before/velocity,after=$ab/after/velocity"
           fi
           scripts/e2e/run.sh scenario memory
+
+      # Opens a bundle-like folder (minified and plain JavaScript, TypeScript types,
+      # JSON and Markdown from pinned npm packages) in a second window, closes it, and
+      # follows the footprint. Informational: it reports, and gates nothing yet.
+      - name: Bundle memory
+        if: github.event_name == 'workflow_dispatch' && inputs.suite == 'bundle'
+        continue-on-error: true
+        env:
+          COMPARE_REF: ${{ inputs.memory_compare_ref }}
+          E2E_MEMORY_DIAG: ${{ inputs.memory_diagnostics && '1' || '' }}
+        run: |
+          set -euo pipefail
+          git submodule update --init --depth 1 third_party/sublime-packages \
+            || git submodule update --init third_party/sublime-packages
+          cargo build --release --locked -p velocity
+          if [ -n "${COMPARE_REF:-}" ]; then
+            ab="$RUNNER_TEMP/memory-ab"
+            mkdir -p "$ab/before" "$ab/after"
+            cp target/release/velocity "$ab/after/velocity"
+            git fetch --no-tags --depth=1 origin "$COMPARE_REF"
+            git checkout FETCH_HEAD -- crates Cargo.toml Cargo.lock
+            cargo build --release --locked -p velocity
+            cp target/release/velocity "$ab/before/velocity"
+            git checkout HEAD -- crates Cargo.toml Cargo.lock
+            echo "before: $(git rev-parse FETCH_HEAD)  after: $(git rev-parse HEAD)"
+            export E2E_MEMORY_LAUNCHERS="before=$ab/before/velocity,after=$ab/after/velocity"
+          fi
+          bundle="$RUNNER_TEMP/Fixture.app"
+          modules="$bundle/Contents/Resources/app/node_modules"
+          mkdir -p "$modules" "$bundle/Contents/MacOS" "$RUNNER_TEMP/packs"
+          cp /bin/ls "$bundle/Contents/MacOS/Fixture"
+          printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict><key>CFBundleExecutable</key><string>Fixture</string></dict></plist>' >"$bundle/Contents/Info.plist"
+          for spec in react@18.3.1 react-dom@18.3.1 moment@2.30.1 lodash@4.17.21 rxjs@7.8.1; do
+            name=${spec%@*}
+            tarball=$(cd "$RUNNER_TEMP/packs" && npm pack --silent "$spec" | tail -1)
+            mkdir -p "$modules/$name"
+            tar -xzf "$RUNNER_TEMP/packs/$tarball" -C "$modules/$name" --strip-components 1
+          done
+          export E2E_BUNDLE_DIR="$bundle"
+          scripts/e2e/run.sh scenario bundlemem
 
       - name: Summarise
         if: always()
