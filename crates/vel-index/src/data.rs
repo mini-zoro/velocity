@@ -1,9 +1,16 @@
-use crate::names::{NONE, Names, mask};
+use crate::{
+    changes::{Changes, FileChanges},
+    names::{NONE, Names, mask},
+    sequences::Sequences,
+    slab::Slab,
+    trailing::Trailing,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Public scope-derived symbol category. Unknown custom scopes stay `Other`.
@@ -339,7 +346,11 @@ impl WordStatistics {
     }
 
     pub(crate) fn from_text_cancellable(text: &str, cancelled: &dyn Fn() -> bool) -> Option<Self> {
-        let mut out = Self::default();
+        // Count with borrowed keys. Only distinct keys need an owned copy for
+        // FileAnalysis (which can outlive the source and is journaled).
+        let mut words = BTreeMap::<&str, u32>::new();
+        let mut sequences = BTreeMap::<[&str; 3], u32>::new();
+        let mut trailing = BTreeMap::<(&str, &str), u32>::new();
         for line in text.lines() {
             let mut check_at = 0;
             let mut start = None;
@@ -362,15 +373,12 @@ impl WordStatistics {
                     continue;
                 };
                 let word = &line[a..b];
-                *out.words.entry(word.into()).or_default() += 1;
+                *words.entry(word).or_default() += 1;
                 if let Some(previous) = previous {
-                    *out.sequences
-                        .entry(vec![previous.into(), word.into()])
-                        .or_default() += 1;
+                    // Tokens cannot be empty; this sorts a bigram before its extensions.
+                    *sequences.entry([previous, word, ""]).or_default() += 1;
                     if let Some(before) = before_previous {
-                        *out.sequences
-                            .entry(vec![before.into(), previous.into(), word.into()])
-                            .or_default() += 1;
+                        *sequences.entry([before, previous, word]).or_default() += 1;
                     }
                 }
                 before_previous = previous;
@@ -380,13 +388,31 @@ impl WordStatistics {
                     .find(|(_, c)| c.is_whitespace() || c.is_alphanumeric() || *c == '_')
                     .map_or(line.len(), |(at, _)| b + at);
                 if end > b {
-                    *out.trailing
-                        .entry((word.into(), line[b..end].into()))
-                        .or_default() += 1;
+                    *trailing.entry((word, &line[b..end])).or_default() += 1;
                 }
             }
         }
-        Some(out)
+        if cancelled() {
+            return None;
+        }
+        Some(Self {
+            words: words
+                .into_iter()
+                .map(|(word, count)| (word.into(), count))
+                .collect(),
+            sequences: sequences
+                .into_iter()
+                .map(|(key, count)| {
+                    let len = if key[2].is_empty() { 2 } else { 3 };
+                    let key = key[..len].iter().map(|word| (*word).into()).collect();
+                    (key, count)
+                })
+                .collect(),
+            trailing: trailing
+                .into_iter()
+                .map(|((word, punct), count)| ((word.into(), punct.into()), count))
+                .collect(),
+        })
     }
 }
 /// Analysis payload accepted by the in-memory index and stored in the journal.
@@ -449,30 +475,24 @@ struct Slot {
     flags: u8,
     kind: SymbolKind,
 }
-#[derive(Debug, Default)]
-struct Contributions {
-    symbols: Vec<u32>,
-    words: Vec<(u32, u32)>,
-    sequences: Vec<([u32; 3], u32)>,
-    trailing: Vec<((u32, String), u32)>,
-}
 #[derive(Debug)]
 struct File {
-    path: PathBuf,
-    data: Contributions,
+    path: Arc<Path>,
+    changes: FileChanges,
 }
 /// Compact, mutable in-memory index. The background service serializes writes; queries need only
 /// a shared lock. Deleted slots are reused and exact lookup follows name-local posting chains.
 #[derive(Debug, Default)]
 pub struct Index {
     names: Names,
-    slots: crate::slab::Slab<Slot>,
+    slots: Slab<Slot>,
     free: Vec<u32>,
     files: Vec<Option<File>>,
     free_files: Vec<u32>,
-    paths: HashMap<PathBuf, u32>,
-    sequences: crate::sequences::Sequences,
-    trailing: HashMap<u32, Vec<(String, u32)>>,
+    paths: HashMap<Arc<Path>, u32>,
+    changes: Changes,
+    sequences: Sequences,
+    trailing: Trailing,
     symbols: usize,
 }
 impl Index {
@@ -483,14 +503,19 @@ impl Index {
     /// Replaces one file's complete contributions, removing old definitions, references and stats.
     pub fn replace_file(&mut self, path: impl Into<PathBuf>, analysis: FileAnalysis) {
         let path = path.into();
-        let file = if let Some(&id) = self.paths.get(&path) {
+        let file = if let Some(&id) = self.paths.get(path.as_path()) {
             self.remove_contributions(id);
             id
         } else {
-            let id = self.free_files.pop().unwrap_or(self.files.len() as u32);
+            let id = self.free_files.pop().unwrap_or_else(|| {
+                let id = u32::try_from(self.files.len()).expect("index file ID overflow");
+                assert_ne!(id, NONE);
+                id
+            });
+            let path = Arc::<Path>::from(path);
             let file = Some(File {
-                path: path.clone(),
-                data: Contributions::default(),
+                path: Arc::clone(&path),
+                changes: FileChanges::default(),
             });
             if id as usize == self.files.len() {
                 self.files.push(file);
@@ -500,14 +525,18 @@ impl Index {
             self.paths.insert(path, id);
             id
         };
-        let mut data = Contributions::default();
+        let start = self.changes.offset();
         for symbol in analysis.symbols {
             if !symbol.definition && !symbol.reference || symbol.name.trim().is_empty() {
                 continue;
             }
             let name = self.names.intern(&symbol.name);
             let entry = &mut self.names.records[name as usize];
-            let id = self.free.pop().unwrap_or(self.slots.len() as u32);
+            let id = self.free.pop().unwrap_or_else(|| {
+                let id = u32::try_from(self.slots.len()).expect("index symbol ID overflow");
+                assert_ne!(id, NONE);
+                id
+            });
             let slot = Slot {
                 name,
                 file,
@@ -526,9 +555,10 @@ impl Index {
             }
             entry.head = id;
             entry.definitions += u32::from(symbol.definition);
-            data.symbols.push(id);
+            self.changes.push_symbol(id);
             self.symbols += 1;
         }
+        let symbols = self.changes.offset();
         for (word, count) in analysis.words.words {
             if count == 0 {
                 continue;
@@ -537,8 +567,9 @@ impl Index {
             self.names.records[id as usize].frequency = self.names.records[id as usize]
                 .frequency
                 .saturating_add(count);
-            data.words.push((id, count));
+            self.changes.push_count(id, count);
         }
+        let words = self.changes.offset();
         for (sequence, count) in analysis.words.sequences {
             if count == 0 || !(2..=3).contains(&sequence.len()) {
                 continue;
@@ -547,23 +578,21 @@ impl Index {
             for (i, word) in sequence.iter().enumerate() {
                 ids[i] = self.names.intern(word);
             }
-            self.sequences.add(ids, count);
-            data.sequences.push((ids, count));
+            let id = self.sequences.add(ids, count, &mut self.names);
+            self.changes.push_count(id, count);
         }
+        let sequences = self.changes.offset();
         for ((word, punct), count) in analysis.words.trailing {
             if count == 0 {
                 continue;
             }
-            let key = (self.names.intern(&word), punct);
-            let variants = self.trailing.entry(key.0).or_default();
-            if let Some((_, total)) = variants.iter_mut().find(|(punct, _)| punct == &key.1) {
-                *total += count;
-            } else {
-                variants.push((key.1.clone(), count));
-            }
-            data.trailing.push((key, count));
+            let word = self.names.intern(&word);
+            let head = &mut self.names.details[word as usize].trailing;
+            let id = self.trailing.add(word, &punct, count, head);
+            self.changes.push_count(id, count);
         }
-        self.files[file as usize].as_mut().unwrap().data = data;
+        self.files[file as usize].as_mut().unwrap().changes =
+            FileChanges([start, symbols, words, sequences, self.changes.offset()]);
         self.compact_if_needed();
     }
     /// Removes file contributions; other files containing the same name remain indexed.
@@ -581,11 +610,12 @@ impl Index {
         self.compact_if_needed();
     }
     fn remove_contributions(&mut self, file: u32) {
-        let data = std::mem::take(&mut self.files[file as usize].as_mut().unwrap().data);
-        let names: std::collections::HashSet<_> = data
-            .symbols
-            .iter()
-            .map(|&id| self.slots[id as usize].name)
+        let data = std::mem::take(&mut self.files[file as usize].as_mut().unwrap().changes);
+        self.changes.dead += data.len();
+        let names: std::collections::HashSet<_> = self
+            .changes
+            .symbols(data)
+            .map(|id| self.slots[id as usize].name)
             .collect();
         for name in names {
             let record = &mut self.names.records[name as usize];
@@ -609,55 +639,60 @@ impl Index {
                 cursor = old.next;
             }
         }
-        for id in data.symbols {
+        for id in self.changes.symbols(data) {
             self.names.release(self.slots[id as usize].name);
         }
-        for (id, count) in data.words {
+        let [_, symbols, words, sequences, end] = data.0;
+        for (id, count) in self.changes.counts(symbols, words) {
             let frequency = &mut self.names.records[id as usize].frequency;
             *frequency = frequency.saturating_sub(count);
             self.names.release(id);
         }
-        for (key, count) in data.sequences {
-            self.sequences.subtract(key, count);
-            for id in key.into_iter().filter(|&id| id != NONE) {
+        for (id, count) in self.changes.counts(words, sequences) {
+            for id in self
+                .sequences
+                .subtract(id, count)
+                .into_iter()
+                .filter(|&id| id != NONE)
+            {
                 self.names.release(id);
             }
         }
-        for ((word, punct), count) in data.trailing {
-            if let Some(variants) = self.trailing.get_mut(&word) {
-                if let Some(at) = variants.iter().position(|(p, _)| p == &punct) {
-                    variants[at].1 -= count;
-                    if variants[at].1 == 0 {
-                        variants.swap_remove(at);
-                    }
-                }
-                if variants.is_empty() {
-                    self.trailing.remove(&word);
-                }
-            }
-            self.names.release(word);
+        for (id, count) in self.changes.counts(sequences, end) {
+            self.trailing.subtract(id, count, &mut self.names);
         }
     }
     fn compact_if_needed(&mut self) {
-        let dead = self.names.dead + self.sequences.dead + self.free.len() + self.free_files.len();
-        let total =
-            self.names.records.len() + self.sequences.len() + self.slots.len() + self.files.len();
+        let dead = self.names.dead
+            + self.sequences.dead
+            + self.trailing.dead
+            + self.free.len()
+            + self.free_files.len();
+        let total = self.names.records.len()
+            + self.sequences.len()
+            + self.trailing.len()
+            + self.slots.len()
+            + self.files.len();
         let bytes = self.names.dead_bytes
             + self.sequences.dead_bytes()
+            + self.trailing.dead_bytes
+            + self.changes.dead
             + self.free.len() * (size_of::<Slot>() + size_of::<u32>())
             + self.free_files.len() * (size_of::<Option<File>>() + size_of::<u32>());
-        if dead * 4 <= total && bytes < 32 * 1024 * 1024 {
+        if dead <= total / 4 && bytes < 32 * 1024 * 1024 {
+            // Repeated saves can leave an almost unchanged vocabulary but still
+            // append a new undo span. Reclaim that independently of the tables.
+            if self.changes.dead > (self.changes.len() / 4).max(1024) {
+                self.compact_changes();
+            }
             return;
         }
 
         // Runs on the index writer. Remap in original order (including posting links
         // and name-ID tie breaks); nothing partially remapped is visible to readers.
         let names = self.names.compact();
-        self.sequences.compact(&names);
-        self.trailing = std::mem::take(&mut self.trailing)
-            .into_iter()
-            .map(|(id, variants)| (names[id as usize], variants))
-            .collect();
+        let sequences = self.sequences.compact(&names, &mut self.names);
+        let trailing = self.trailing.compact(&names, &mut self.names);
 
         let mut files = Vec::with_capacity(self.paths.len());
         let mut file_ids = Vec::with_capacity(self.files.len());
@@ -676,7 +711,7 @@ impl Index {
         }
         self.paths.shrink_to_fit();
 
-        let mut slots = crate::slab::Slab::default();
+        let mut slots = Slab::default();
         let slot_ids: Vec<_> = self
             .slots
             .iter()
@@ -707,19 +742,23 @@ impl Index {
                 *head = slot_ids[*head as usize];
             }
         }
+        let old = std::mem::take(&mut self.changes);
         for file in self.files.iter_mut().flatten() {
-            for id in &mut file.data.symbols {
-                *id = slot_ids[*id as usize];
-            }
-            for (id, _) in &mut file.data.words {
-                *id = names[*id as usize];
-            }
-            for (key, _) in &mut file.data.sequences {
-                *key = crate::sequences::remap(*key, &names);
-            }
-            for ((id, _), _) in &mut file.data.trailing {
-                *id = names[*id as usize];
-            }
+            file.changes = old.rewrite(
+                file.changes,
+                &mut self.changes,
+                &slot_ids,
+                [&|id| names[id as usize], &|id| sequences.get(id), &|id| {
+                    trailing[id as usize]
+                }],
+            );
+        }
+    }
+
+    fn compact_changes(&mut self) {
+        let old = std::mem::take(&mut self.changes);
+        for file in self.files.iter_mut().flatten() {
+            file.changes = old.copy(file.changes, &mut self.changes);
         }
     }
     /// Number of active definition/reference locations.
@@ -733,29 +772,15 @@ impl Index {
             + self.free.capacity() * 4
             + self.free_files.capacity() * 4
             + self.files.capacity() * size_of::<Option<File>>()
-            + self.paths.capacity() * (size_of::<(PathBuf, u32)>() + 1)
-            + self.paths.keys().map(|p| p.capacity()).sum::<usize>()
+            + self.paths.capacity() * (size_of::<(Arc<Path>, u32)>() + 1)
             + self
-                .files
-                .iter()
-                .flatten()
-                .map(|file| {
-                    file.data.symbols.capacity() * 4
-                        + file.data.words.capacity() * 8
-                        + file.data.sequences.capacity() * 16
-                        + file.data.trailing.capacity()
-                            * std::mem::size_of::<((u32, String), u32)>()
-                        + file
-                            .data
-                            .trailing
-                            .iter()
-                            .map(|((_, punct), _)| punct.capacity())
-                            .sum::<usize>()
-                        + file.path.capacity()
-                })
+                .paths
+                .keys()
+                .map(|p| p.as_os_str().len() + 2 * size_of::<usize>())
                 .sum::<usize>()
+            + self.changes.storage_bytes()
             + self.sequences.storage_bytes()
-            + self.trailing.capacity() * 64
+            + self.trailing.storage_bytes()
     }
     fn location(&self, slot: Slot) -> SymbolLocation {
         SymbolLocation {
@@ -763,7 +788,7 @@ impl Index {
                 .as_ref()
                 .unwrap()
                 .path
-                .clone(),
+                .to_path_buf(),
             name: self.names.text(slot.name).into(),
             row: slot.row as usize,
             column: slot.column as usize,
@@ -910,7 +935,7 @@ impl Index {
                             .as_ref()
                             .unwrap()
                             .path
-                            .as_path(),
+                            .as_ref(),
                         record.start,
                         slot,
                     );
@@ -981,9 +1006,7 @@ impl Index {
             .rev()
             .map(|word| self.names.find(word))
             .collect();
-        let context_counts = self
-            .sequences
-            .context_counts(&context, self.names.records.len());
+        let context_counts = self.sequences.context_counts(&context, &self.names);
         use std::{cmp::Reverse, collections::BinaryHeap};
         if k == 0 {
             return Some(Vec::new());
@@ -1033,15 +1056,7 @@ impl Index {
         Some(
             hits.into_iter()
                 .map(|(score, id, context_count)| {
-                    let trailing = self
-                        .trailing
-                        .get(&id)
-                        .and_then(|variants| {
-                            variants
-                                .iter()
-                                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-                        })
-                        .map_or_else(String::new, |(punct, _)| punct.clone());
+                    let trailing = self.trailing.best(self.names.details[id as usize].trailing);
                     let mut slot = self.names.records[id as usize].head;
                     let mut kind = SymbolKind::Other;
                     while slot != NONE {
@@ -1057,7 +1072,7 @@ impl Index {
                         frequency: self.names.records[id as usize].frequency,
                         context_count,
                         kind,
-                        trailing,
+                        trailing: trailing.into(),
                         score,
                     }
                 })
@@ -1090,12 +1105,83 @@ mod reclamation_tests {
             index.remove_file(&path);
             assert_eq!(index.sequence_count(&["common", &word]), 0);
             assert!(index.names.find(&word).is_none());
-            assert!(!index.paths.contains_key(&path));
+            assert!(!index.paths.contains_key(path.as_path()));
         }
         assert!(index.storage_bytes() <= baseline + 4096);
         assert_eq!(index.word_count("word"), 2);
         assert_eq!(index.sequence_count(&["common", "word"]), 1);
         index.remove_file(Path::new("live"));
         assert_eq!(index.storage_bytes(), 0);
+    }
+
+    #[test]
+    fn replacement_and_removal_remap_records_across_slabs() {
+        const COUNT: u32 = (1 << 16) + 2;
+        let mut index = Index::new();
+        index.replace_file("other.rs", analysis("keep shared!(right)"));
+        let mut large = FileAnalysis::default();
+        for i in 0..COUNT {
+            let word = format!("name_{i:05}");
+            large.symbols.push(IndexedSymbol {
+                name: word.clone(),
+                row: i,
+                column: 2,
+                range: i * 12..i * 12 + 10,
+                kind: SymbolKind::Function,
+                definition: true,
+                reference: i % 2 != 0,
+            });
+            large.words.words.insert(word.clone(), i + 1);
+            large
+                .words
+                .sequences
+                .insert(vec![word.clone(), "shared".into()], 2);
+            large.words.trailing.insert((word, "!(".into()), 2);
+        }
+        index.replace_file("large.rs", large);
+        let last = "name_65537";
+        assert!(index.changes.len() > 1 << 19);
+        assert_eq!(index.lookup_references(last)[0].row, (COUNT - 1) as usize);
+        assert_eq!(index.lookup_definition(last)[0].file, Path::new("large.rs"));
+        assert_eq!(index.word_count(last), COUNT);
+        assert_eq!(index.sequence_count(&[last, "shared"]), 2);
+        let hits = index.suggest_words(last, &[], 1, || false).unwrap();
+        assert_eq!((&*hits[0].word, &*hits[0].trailing), (last, "!("));
+        index.replace_file("large.rs", analysis("keep shared tail"));
+        assert!(index.lookup_definition(last).is_empty());
+        assert_eq!(index.sequence_count(&[last, "shared"]), 0);
+        assert_eq!(index.sequence_count(&["keep", "shared"]), 2);
+        index.remove_file(Path::new("other.rs"));
+        assert_eq!(index.word_count("shared"), 1);
+        assert_eq!(index.sequence_count(&["keep", "shared", "tail"]), 1);
+        index.remove_file(Path::new("large.rs"));
+        assert_eq!(index.storage_bytes(), 0);
+    }
+
+    #[test]
+    fn trigram_only_contexts_and_saturated_contributions_survive_compaction() {
+        let sequence = ["lhs", "rhs", "result"];
+        let mut trigram = FileAnalysis::default();
+        trigram
+            .words
+            .sequences
+            .insert(sequence.map(str::to_owned).to_vec(), u32::MAX);
+        let mut index = Index::new();
+        index.replace_file("a", trigram.clone());
+        index.replace_file("b", trigram);
+        index.replace_file(
+            "trigger",
+            analysis("a b c d e f g h i j k l m n o p q r s t"),
+        );
+        assert_eq!(index.sequence_count(&sequence[..2]), 0);
+        assert_eq!(index.sequence_count(&sequence), u32::MAX);
+        index.remove_file(Path::new("a"));
+        index.remove_file(Path::new("trigger"));
+        assert_eq!(index.sequence_count(&sequence), 0);
+        index.replace_file("word", analysis("lhs rhs result"));
+        assert_eq!(index.sequence_count(&sequence), 1);
+        index.remove_file(Path::new("b"));
+        assert_eq!(index.sequence_count(&sequence), 0);
+        assert_eq!(index.sequence_count(&sequence[..2]), 1);
     }
 }

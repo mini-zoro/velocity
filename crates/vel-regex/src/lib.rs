@@ -913,6 +913,11 @@ pub trait MatcherBackend: fmt::Debug + Send + Sync {
     fn stats(&self) -> Option<MultiDfaStats> {
         None
     }
+    /// Optional private backend for index-only contexts. Custom backends can
+    /// keep their existing matcher by returning `None`.
+    fn for_index(&self) -> Option<Arc<dyn MatcherBackend>> {
+        None
+    }
 }
 impl MatcherBackend for OnigBackend {
     fn build(&self, patterns: Vec<PatternSpec>) -> PatternSet {
