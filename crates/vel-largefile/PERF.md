@@ -134,8 +134,7 @@ No blanket speedup or zero-noise claim is made. Gate details: [regression-gate.j
 
 The first implementation had several >5% estimates and was not accepted as the final gate.
 The unused append/owned-slice APIs were removed and progressive construction moved out of the
-ordinary tree module. Earlier measurements, including all outliers, remain in
-[experiments](experiments/README.md). A 51-pair baseline-against-itself control
+ordinary tree module. A 51-pair baseline-against-itself control
 ([undo-aa.jsonl](undo-aa.jsonl)) has CI [0.86258, 1.12528], illustrating this one-operation probe's
 noise floor. That control is not used to subtract or hide candidate measurements.
 
@@ -146,10 +145,10 @@ for each large chunk were investigated. Their five-pair experiment
 ([raw data](loader-experiment.jsonl); A=one-MiB serial, B=per-chunk parallel) was inconsistent
 and did not establish the load budget. The retained implementation publishes completed subtree
 batches inside one bounded pipeline, preserving ordinary loader paths. The final structural
-cleanup was followed by a complete fresh paired pass; earlier tail misses (1.258 s load, 3.765 ms typing) are preserved in experiments.
+cleanup was followed by a complete fresh paired pass; earlier tail misses (1.258 s load, 3.765 ms typing) were superseded by it.
 The last mailbox fix makes prefix polling nonblocking and drops retired trees after releasing
 the publisher lock; its focused contention test and full workspace checks pass. All feature
-probes above were retaken after that fix, with earlier results in experiments/pre-mailbox-*.
+probes above were retaken after that fix.
 The final five feature pairs do not establish hard latency guarantees or cold-cache bounds.
 No optional C++ parser/cache optimization was attempted in this round.
 

@@ -86,7 +86,7 @@ The example exits automatically and reports JSONL: 100k prepared paths/top 100, 
 queries including prefix/reset/backspace, 90 worker queue+scoring queries, five literal searches
 over exactly 100,000,000 bytes and 100 sixty-line viewport searches. Indexing/text construction
 is outside timing; there are no full-buffer copies in timed searches. Budgets are 10/200/5 ms.
-Final observations and hardware limits are in velocity/RESULTS.md. GUI scanout is a separate
+GUI scanout is a separate
 reviewer measurement; CPU results do not establish an input-to-display budget.
 
 Sources: [public API](https://www.sublimetext.com/docs/api_reference.html),

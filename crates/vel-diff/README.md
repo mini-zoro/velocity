@@ -38,4 +38,4 @@ snapshots. Version IDs alone cannot validate a descriptor from another buffer.
 `set_reference_document` selects saved-file/HEAD/index content supplied by fileio/vel-git;
 `reset_reference_document` captures current content after a successful save.
 
-Round-seven budget, validation and raw timing evidence: [engine report](../vel-git/ROUND7.md).
+Current measurements and gates: [docs/performance.md](../../docs/performance.md).

@@ -51,7 +51,7 @@ and resource limits in the fallback. Unicode DFA execution is a remaining optimi
 fresh Onig query. Optional `adaptive` selection compares 64 warm context queries and
 can retain Onig; it is disabled by default because short initial samples can mispredict
 later parser traffic. Measured limitations and all performance budgets are explicit in
-[PERF.md](PERF.md). No disk cache is needed for the measured small lazy compile costs.
+[docs/performance.md](../../docs/performance.md). No disk cache is needed for the measured small lazy compile costs.
 
 `Regex` is lazy, Arc-shared and Send + Sync. Broken patterns never match; resource-limit
 errors count in `metrics()`. Onig defaults are 10,000,000 retries and an 8 MiB match stack.

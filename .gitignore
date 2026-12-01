@@ -14,6 +14,12 @@ __pycache__/
 /prototypes/
 /tools/
 crates/*/MANUAL_TEST.md
+crates/*/ROUND*.md
+crates/*/RUNBOOK.md
+crates/*/perf-round*.json
+crates/*/perf-round*.jsonl
+crates/*/validation-round*.json
+crates/*/experiments/
 crates/*/round[0-9]*.json
 crates/*/round[0-9]*.jsonl
 crates/*/round[0-9]*.log
@@ -22,3 +28,6 @@ crates/*/timings-*.json
 crates/*/*-checks.json
 # Design review screenshots: commit only an image a document references (git add -f).
 docs/design/**/*.png
+docs/design/before/
+docs/design/after/
+docs/review/

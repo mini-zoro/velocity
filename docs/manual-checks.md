@@ -104,7 +104,7 @@ not instructions to inspect an installed Sublime Text copy.
 | Merge handoff | Point `sublime_merge_path` at the test integration executable. Use a repository with a spaced path, a modified file, a nested folder and several commits on one line. Test Open Repository, File History, Folder History (descendants included), Line History (one-based requested line) and Blame; record the actual view for each action. |
 | Update dialog theming | Use a local update fixture with current, available and failed responses. Open Check for Updates under a legacy-style theme and check labels, version, changelog link, button states and legibility without installing anything. |
 
-Record results in `crates/velocity/MANUAL_TEST.md` (section "Live checks") or tell the agent.
+Record results in the pull request or issue the check belongs to.
 
 ## Finder New Text File (round 45)
 
