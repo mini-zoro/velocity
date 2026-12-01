@@ -5521,7 +5521,7 @@ mod tests {
 mod package_tests;
 
 #[cfg(test)]
-mod round15_tests {
+mod document_lifecycle_tests {
     use super::*;
     use vel_config::{json, settings::Layer};
     fn location(path: PathBuf) -> FileLocation {
@@ -6123,7 +6123,7 @@ mod round15_tests {
 }
 
 #[cfg(test)]
-mod review15_tests {
+mod preview_lifecycle_tests {
     use super::*;
     use vel_config::json;
     fn workspace(watch: bool) -> Workspace {
@@ -6242,7 +6242,7 @@ mod review15_tests {
         assert!(w.closed_files.is_empty());
     }
     #[test]
-    fn r41_retarget_reuses_sheet_and_only_committed_files_are_watched() {
+    fn retarget_reuses_sheet_and_only_committed_files_are_watched() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let mut w = workspace(false);
@@ -6366,7 +6366,7 @@ mod review15_tests {
 }
 
 #[cfg(test)]
-mod review15_indentation_tests {
+mod indentation_restore_tests {
     use super::*;
     use vel_config::json;
     #[test]

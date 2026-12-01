@@ -163,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn r35_remote_cache_enforces_weighted_lru_without_pinning_evictions() {
+    fn remote_cache_enforces_weighted_lru_without_pinning_evictions() {
         let mut remote = Remote::new(Arc::new(|_| None));
         let a = pixel(1);
         let b = pixel(2);
@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn r35_remote_requests_coalesce_and_bound_active_and_queued_jobs() {
+    fn remote_requests_coalesce_and_bound_active_and_queued_jobs() {
         use std::sync::{Condvar, Mutex};
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_gate = gate.clone();

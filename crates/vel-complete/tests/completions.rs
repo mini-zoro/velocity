@@ -39,7 +39,7 @@ fn view(text: &str) -> ViewSnapshot {
     ViewSnapshot::new(1, ChangeId(7), Text::from(text))
 }
 #[test]
-fn r36_tab_delimits_annotation_not_inserted_text() {
+fn tab_delimits_annotation_not_inserted_text() {
     let mut engine = CompletionEngine::new();
     engine
         .add_completions(

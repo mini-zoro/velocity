@@ -232,7 +232,7 @@ fn cache_settings_platform_state_and_replacement() {
     assert_eq!(r.resolve(&path, &a, Platform::Mac).iter().count(), 0);
 }
 #[test]
-fn original_theme_registry_and_lane_a_coverage() {
+fn original_theme_registry_covers_editor_styles() {
     for appearance in [Appearance::Dark, Appearance::Light] {
         let scheme = if appearance == Appearance::Dark {
             vel_color_scheme::ColorScheme::velocity_dark()

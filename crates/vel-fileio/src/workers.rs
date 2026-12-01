@@ -138,7 +138,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn r35_worker_limit_controls_real_job_admission() {
+    fn worker_limit_controls_real_job_admission() {
         let pool = IoWorkers::default();
         let (done, finished) = mpsc::channel();
         let (stop, release) = mpsc::channel();

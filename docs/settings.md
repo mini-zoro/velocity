@@ -102,7 +102,7 @@ while the same panel, query, document revision and caret remain active.
 
 ## Implementation and headless coverage
 
-Application regressions live in `crates/velocity/src/app_round18_tests.rs` and use named
+Application regressions live in `crates/velocity/src/app_tests/editor_input_tests.rs` and use named
 commands, key dispatch, text input, real resource loading and existing panel workers.
 
 | Item | Implementation | Regression |

@@ -199,7 +199,7 @@ fn project_comments_relative_rules_and_fresh_workspace_destination() {
     );
 }
 #[test]
-fn r36_foreign_workspace_survives_velocity_checkpoints() {
+fn foreign_workspace_survives_velocity_checkpoints() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("project.sublime-project");
     let source = project.with_extension("sublime-workspace");

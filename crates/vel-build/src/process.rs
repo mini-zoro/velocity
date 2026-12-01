@@ -529,7 +529,7 @@ mod input_tests {
     }
 
     #[test]
-    fn r33_child_that_never_reads_does_not_block_input_cancel_or_restart() {
+    fn child_that_never_reads_does_not_block_input_cancel_or_restart() {
         crate::test_login::install();
         let exec = |cmd: serde_json::Value| {
             crate::BuildSystem::from_value(

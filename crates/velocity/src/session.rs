@@ -1170,7 +1170,7 @@ mod tests {
         workspace.snapshot().unwrap()
     }
     #[test]
-    fn r19_checkpoint_repairs_previous_window_without_blocking_next_publish() {
+    fn checkpoint_repairs_previous_window_without_blocking_next_publish() {
         let dir = tempfile::tempdir().unwrap();
         let mut sessions = Sessions::new(Some(dir.path()));
         let first = sessions.register();
@@ -1411,7 +1411,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod round15_tests {
+mod recents_and_project_switch_tests {
     use super::*;
     #[test]
     fn clear_recents_survives_other_window_autosave_and_can_remember_a_reopened_item() {
@@ -1527,7 +1527,7 @@ mod round15_tests {
 }
 
 #[cfg(test)]
-mod review15_tests {
+mod project_switch_retention_tests {
     use super::*;
     use crate::{cli::FileLocation, workspace::Workspace};
     use vel_text::Text;

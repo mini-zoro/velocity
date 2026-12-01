@@ -15,27 +15,27 @@ set -u
 
 CONTRACTS=(
     # velocity (bin unit tests)
-    app::lane_b_round18_tests::verification::final_verification::round18_final_continuous_daemon_finishes_and_cancels_promptly
-    app::lane_b_round18_tests::verification::final_verification::third_verification::round18_third_burst_is_bounded_and_publishes_tail_after_exit
-    app::lane_b_round18_tests::verification::final_verification::third_verification::round18_third_cancel_after_producer_exit_discards_retained_tail
-    app::lane_b_round18_tests::verification::final_verification::third_verification::round18_third_cancel_discards_burst_backlog_immediately
-    app::lane_b_round19_tests::r19_app_sustained_build_output_has_steady_progress_and_lossless_tail
-    app::lane_b_round19_tests::recovery::special::r19_special_restore_watchdog_backs_up_and_keeps_dirty_text
-    app::round18_tests::find_files_tests::find_results_tab_streams_while_typing_within_frame_budget
-    app::round18_tests::long_wrap_tests::wrapped_four_mib_repaints_row_slices_and_matches_fresh_layout_after_typing
-    app::round18_tests::round20_review::r20_pure_insert_minimap_width_is_refreshed_by_next_publication
-    app::round22::hot_exit_quits_without_loading_twenty_hidden_documents
-    panels::round19_tests::r19_hover_stale_embedded_pointer_moves_never_parse
+    app::build_output_tests::continuous_daemon_finishes_and_cancels_promptly
+    app::build_output_tests::build_output_burst_is_bounded_and_publishes_tail_after_exit
+    app::build_output_tests::cancel_after_producer_exit_discards_retained_tail
+    app::build_output_tests::cancel_discards_burst_backlog_immediately
+    app::sustained_build_output_tests::sustained_build_output_has_steady_progress_and_lossless_tail
+    app::tab_groups_tests::restore_recovery::special_file_tests::restore_watchdog_backs_up_and_keeps_dirty_text
+    app::find_files_tests::find_results_tab_streams_while_typing_within_frame_budget
+    app::long_wrap_tests::wrapped_four_mib_repaints_row_slices_and_matches_fresh_layout_after_typing
+    app::minimap_edit_tests::pure_insert_minimap_width_is_refreshed_by_next_publication
+    app::hot_exit_tests::hot_exit_quits_without_loading_twenty_hidden_documents
+    panels::goto_and_reference_tests::hover_stale_embedded_pointer_moves_never_parse
     # vel-build (unit and integration tests)
-    environment::tests::round18_final_login_cache_shared_across_build_overrides
-    environment::tests::round18_login_detached_pipe_obeys_deadline_and_retries
-    environment::tests::round18_login_failure_and_timeout_are_bounded_and_do_not_block_the_caller
-    environment::tests::round18_verify_login_failure_backoff_slow_success_and_profile_edit
+    environment::tests::login_cache_shared_across_build_overrides
+    environment::tests::login_detached_pipe_obeys_deadline_and_retries
+    environment::tests::login_failure_and_timeout_are_bounded_and_do_not_block_the_caller
+    environment::tests::login_failure_backoff_slow_success_and_profile_edit
     cancel_reaps_process_tree_and_unblocks_inherited_pipes
     dropping_a_build_with_full_output_queue_reaps_its_tree_without_a_consumer
-    round18_detached_output_pipe_finishes_cancels_and_restarts_without_waiting
-    round18_restart_kills_child_and_grandchild_before_new_process_starts
-    round19_sustained_output_keeps_ui_polling_progress_with_regex
+    detached_output_pipe_finishes_cancels_and_restarts_without_waiting
+    restart_kills_child_and_grandchild_before_new_process_starts
+    sustained_output_keeps_ui_polling_progress_with_regex
     # vel-fileio, vel-session
     regular::tests::checked_document_opens_reject_a_special_file_swapped_after_stat
     generations::tests::session_writer_makes_progress_during_continuous_changes

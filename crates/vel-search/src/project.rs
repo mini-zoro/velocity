@@ -1278,7 +1278,7 @@ mod tests {
     }
     #[test]
     #[ignore = "400,000 deterministic comparisons against the scalar oracle"]
-    fn round20_random_file_pattern_comparison() {
+    fn randomized_file_patterns_match_reference() {
         // Test every candidate component substring using simple wildcard DP,
         // independently of the production regex or greedy basename matcher.
         fn whole(pattern: &str, candidate: &str, path: bool) -> bool {
@@ -1506,7 +1506,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod round15_tests {
+mod search_walk_tests {
     use super::*;
     #[test]
     fn searchable_walk_ignores_gitignore_but_applies_includes_and_excludes() {
@@ -1769,7 +1769,7 @@ mod incremental_tests {
 }
 
 #[cfg(test)]
-mod review15_tests {
+mod walk_exclusion_tests {
     use super::*;
     /// Hang guard: stops a wait that would otherwise never end. It is not a latency
     /// bound; the test checks the condition it waits for.
@@ -1899,7 +1899,7 @@ mod review15_tests {
 }
 
 #[cfg(test)]
-mod lane_b_round18_tests {
+mod file_list_update_tests {
     use super::*;
     fn folder(root: &Path, binary: &[&str]) -> Folder {
         Folder {
@@ -1919,7 +1919,7 @@ mod lane_b_round18_tests {
         "*.swf", "*.jar", "*.zip",
     ];
     #[test]
-    fn round18_binary_patterns_cover_file_lists_but_leave_sidebar_entries() {
+    fn binary_patterns_cover_file_lists_but_leave_sidebar_entries() {
         let dir = tempfile::tempdir().unwrap();
         for extension in DOCUMENTED {
             std::fs::write(
@@ -1937,7 +1937,7 @@ mod lane_b_round18_tests {
         }
     }
     #[test]
-    fn round18_file_events_are_local_and_ignore_rules_do_not_hide_target_from_search() {
+    fn file_events_are_local_and_ignore_rules_do_not_hide_target_from_search() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("target")).unwrap();
         std::fs::write(dir.path().join(".gitignore"), "target/\n").unwrap();
@@ -1965,7 +1965,7 @@ mod lane_b_round18_tests {
     }
     #[test]
     #[ignore = "paired cold project walk on 60,000 files; run explicitly"]
-    fn round18_project_walk_timing() {
+    fn project_walk_timing() {
         let dir = tempfile::tempdir().unwrap();
         for directory in 0..300 {
             let path = dir.path().join(format!("target/d{directory}"));

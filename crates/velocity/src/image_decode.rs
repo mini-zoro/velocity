@@ -319,7 +319,7 @@ mod tests {
     ];
 
     #[test]
-    fn r33_tga_preview_and_bounded_bad_headers() {
+    fn tga_preview_and_bounded_bad_headers() {
         let valid = decode(TGA).expect("TGA");
         assert_eq!(valid.source, (2, 1));
         assert_eq!(valid.image.as_raw(), &[255, 0, 0, 255, 0, 0, 255, 255]);
@@ -344,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn r33_webp_preview_and_bounded_bad_headers() {
+    fn webp_preview_and_bounded_bad_headers() {
         assert_eq!(webp_dimensions(WEBP_FIXTURE), Some((240, 144)));
         #[cfg(target_os = "macos")]
         {
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn r35_psd_stays_in_byte_view() {
+    fn psd_stays_in_byte_view() {
         // PSD v1, 1x1 RGB, empty resources/layers, raw merged red pixel.
         let psd = b"8BPS\0\x01\0\0\0\0\0\0\0\x03\0\0\0\x01\0\0\0\x01\0\x08\0\x03\0\0\0\0\0\0\0\0\0\0\0\0\0\0\xff\0\0";
         assert!(image::ImageFormat::from_extension("psd").is_none());
@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn r33_fuzz_preview_headers_and_truncated_packets() {
+    fn fuzz_preview_headers_and_truncated_packets() {
         let mut rng = 0x072b_0349u32;
         let mut next = || {
             rng ^= rng << 13;
@@ -403,7 +403,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn r33_preview_worker_kills_a_stalled_child() {
+    fn preview_worker_kills_a_stalled_child() {
         use std::{process::Command, time::Duration};
         assert!(
             crate::codec_process::bounded_reply(

@@ -260,7 +260,7 @@ mod windows_tests {
 }
 
 #[cfg(all(test, unix))]
-mod review15_tests {
+mod project_path_tests {
     use super::*;
     use std::os::unix::fs::symlink;
     #[test]
