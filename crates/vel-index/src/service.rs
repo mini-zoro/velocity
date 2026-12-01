@@ -921,6 +921,9 @@ impl Coordinator {
             }
         };
         *self.index.write().unwrap() = local;
+        // Files the analyzer declined (binary, too large), by the stamp they had:
+        // a catch-up or polling scan leaves them alone until they change.
+        let mut skipped: HashMap<PathBuf, Stamp> = HashMap::new();
         let pool = SharedPool::get();
         let workers = if self.options.index_workers == 0 {
             pool.workers
@@ -1192,6 +1195,7 @@ impl Coordinator {
                             observed_files.remove(&path);
                             self.index.write().unwrap().remove_file(&path);
                             stamps.remove(&path);
+                            skipped.remove(&path);
                             if let Err(e) = journal.append(path, None, None) {
                                 self.log(format!("persist: {e}"));
                             }
@@ -1390,9 +1394,11 @@ impl Coordinator {
                     observed_files.remove(path);
                 }
                 for path in &seen {
-                    let stamp = (self.options.watch || stamps.contains_key(path))
-                        .then(|| Stamp::read(path).ok())
-                        .flatten();
+                    let stamp = (self.options.watch
+                        || stamps.contains_key(path)
+                        || skipped.contains_key(path))
+                    .then(|| Stamp::read(path).ok())
+                    .flatten();
                     // Keep membership even without watching. A subtree scan only
                     // replaces the entries it visited, not the project's total.
                     observed_files.insert(path.clone(), stamp);
@@ -1403,6 +1409,9 @@ impl Coordinator {
                         self.status.lock().unwrap().cached_files += 1;
                         continue;
                     }
+                    if stamp.is_some_and(|stamp| skipped.get(path) == Some(&stamp)) {
+                        continue;
+                    }
                     retire(&running, path);
                     generation += 1;
                     desired.insert(path.clone(), generation);
@@ -1411,6 +1420,7 @@ impl Coordinator {
                 for path in stamps
                     .keys()
                     .chain(desired.keys())
+                    .chain(skipped.keys())
                     .filter(|path| {
                         (under_scan(path) || retired.contains(*path))
                             && !seen.contains(*path)
@@ -1425,6 +1435,7 @@ impl Coordinator {
                     observed_files.remove(&path);
                     self.index.write().unwrap().remove_file(&path);
                     stamps.remove(&path);
+                    skipped.remove(&path);
                     let _ = journal.append(path, None, None);
                 }
                 scan = false;
@@ -1478,6 +1489,7 @@ impl Coordinator {
                                 if let Some(stamp) = result.stamp {
                                     stamps.insert(result.path.clone(), stamp);
                                 }
+                                skipped.remove(&result.path);
                             }
                             self.index
                                 .write()
@@ -1491,6 +1503,10 @@ impl Coordinator {
                             self.status.lock().unwrap().skipped_files += 1;
                             if result.disk {
                                 stamps.remove(&result.path);
+                                match result.stamp {
+                                    Some(stamp) => skipped.insert(result.path.clone(), stamp),
+                                    None => skipped.remove(&result.path),
+                                };
                                 if let Err(e) = journal.append(result.path, None, None) {
                                     self.log(format!("persist: {e}"));
                                 }
@@ -2030,6 +2046,49 @@ mod idle_tests {
         wait_for("subtreeword");
         index.flush().unwrap();
         assert_eq!(index.status().total_files, 3);
+    }
+    #[test]
+    fn rescans_do_not_reanalyze_unchanged_skipped_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("one.txt"), "word").unwrap();
+        fs::write(root.join("blob.txt"), b"binary\0data").unwrap();
+        let mut builder = vel_syntax::SyntaxSetBuilder::new();
+        builder.add_plain_text_syntax();
+        let options = IndexOptions {
+            watch: false,
+            index_skip_unknown_extensions: false,
+            ..Default::default()
+        };
+        let index = ProjectIndex::open(
+            &root,
+            Arc::new(builder.build()),
+            Arc::new(MetadataSet::default()),
+            options,
+        )
+        .unwrap();
+        index.flush().unwrap();
+        let counts = |index: &ProjectIndex| {
+            let status = index.status();
+            (status.indexed_files, status.skipped_files)
+        };
+        assert_eq!(counts(&index), (1, 1), "{:?}", index.status());
+        for _ in 0..3 {
+            index.rescan();
+            index.flush().unwrap();
+        }
+        assert_eq!(counts(&index), (1, 1), "{:?}", index.status());
+        // A changed file is read again, and a removed one leaves the project.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(root.join("blob.txt"), b"still\0binary, but longer").unwrap();
+        index.rescan();
+        index.flush().unwrap();
+        assert_eq!(counts(&index), (1, 2), "{:?}", index.status());
+        fs::remove_file(root.join("blob.txt")).unwrap();
+        index.rescan();
+        index.flush().unwrap();
+        assert_eq!(index.status().total_files, 1, "{:?}", index.status());
     }
     #[test]
     fn worker_count_and_debounce_keep_cache_hits() {
