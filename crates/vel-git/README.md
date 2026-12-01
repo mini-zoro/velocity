@@ -52,4 +52,4 @@ native events; use native notifications for large repositories. Tests exercise a
 worktree/index delivery, coalescing and `.git` canonical path aliases. Native FSEvents delivery
 was unavailable in the sandbox and remains an integration check on an unrestricted machine.
 
-Round-seven budget, validation and raw timing evidence: [engine report](../vel-git/ROUND7.md).
+Current measurements and gates: [docs/performance.md](../../docs/performance.md).

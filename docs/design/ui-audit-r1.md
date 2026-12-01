@@ -317,7 +317,7 @@ The remaining +30K instructions (≈ 3 µs) in side-bar scenes come from the ext
 
 Round 2 replaced these images to stay within the 40-image budget; the round-1 set is in git
 history (`git show f5f0f8a:docs/design/after/01-window-tabs-dark.png`, and likewise for every
-name below). The current `before/`/`after/` images belong to `ui-audit-r2.md`.
+name below). Later review images live outside the repository.
 
 Round-1 names, `before/` and `after/` (1x images are native 1x renders, 2x crops are scaled to 60–70%):
 `01-window-tabs-dark`, `02-window-tabs-light`, `03-command-palette-dark`,

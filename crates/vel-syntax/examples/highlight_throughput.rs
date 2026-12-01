@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::env::args_os()
         .nth(1)
         .map(PathBuf::from)
-        .unwrap_or_else(|| root.join("crates/vel-regex/round9-highlight.json"));
+        .unwrap_or_else(|| std::env::temp_dir().join("highlight-throughput.json"));
     let filter = std::env::var("VEL_BENCH_LANGUAGE").ok();
     let set = Arc::new(SyntaxSet::load_directories(&[
         root.join("third_party/sublime-packages")

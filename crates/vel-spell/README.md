@@ -51,4 +51,4 @@ The spellbook 0.4.2 library dependency is MPL-2.0, separately from the dictionar
 crate's MIT OR Apache-2.0 code. Its full license and exact-source notice are included in
 `LICENSES/`; retain these when packaging the dependency.
 
-Five-run budgets and reproducible commands: [round-seven evidence](../vel-git/ROUND7.md).
+Current measurements and gates: [docs/performance.md](../../docs/performance.md).

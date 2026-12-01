@@ -62,4 +62,4 @@ actual print file after the writer drops, reject invalid coordinates/highlights,
 exercise CSS/HTML injection escaping, alpha/decorations, tab columns, EOF and empty
 input. `cargo run --release -p vel-export --example export_bench` exports 10k lines
 with 30k resolved spans and validates the generated print file. Paired measurements
-and 95% CIs are recorded in [ROUND13.md](../vel-regex/ROUND13.md).
+and 95% CIs are recorded in [docs/performance.md](../../docs/performance.md).

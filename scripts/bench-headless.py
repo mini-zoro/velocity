@@ -16,7 +16,7 @@ import time
 
 
 def counters_reader(env):
-    # Same public own-child accounting as crates/velocity/scripts/round21-cpu.py.
+    # Counts the process's own CPU time plus that of its children.
     sdk = subprocess.check_output(
         ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True, env=env
     ).strip()

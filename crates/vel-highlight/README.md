@@ -218,8 +218,7 @@ before parsing/recoloring. Renderers that slice `Text::line()` must clip run/sty
 body length. This also restores newline-sensitive context transitions and contiguous multiline
 scope/symbol regions. A line above 4 GiB is rejected explicitly instead of truncating run offsets.
 
-New regression/performance evidence is in [../vel-index/ROUND6.md](../vel-index/ROUND6.md), with
-raw five-run measurements in `round6-timings.json`. Previous round evidence remains intact.
+Current performance measurements are in [docs/performance.md](../../docs/performance.md).
 
 ## Round 11: sparse huge-document integration
 
@@ -284,5 +283,3 @@ arbitrary viewport subranges and cloned snapshots. Existing edit, rewind, palett
 and sparse viewport tests still exercise the real snapshot construction paths.
 `cargo run --release -p vel-highlight --example completeness_bench` measures the
 old and new query against the actual 10 MB fixture in nine alternating pairs.
-Results and paired application benches are in
-tools/scroll-gate/RESULTS.md.

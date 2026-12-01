@@ -1,8 +1,7 @@
 # velocity
 
-Native macOS editor, lane A round 13. MIT OR Apache-2.0; macOS 14+.
-See [RUNBOOK.md](RUNBOOK.md) for exact checks and hardware measurements, and
-MANUAL_TEST.md for native input/editing acceptance.
+The Velocity application. MIT OR Apache-2.0; macOS 14+ and Windows 10/11.
+Native acceptance checks are listed in [docs/manual-checks.md](../../docs/manual-checks.md).
 
 ```sh
 cargo build --release -p velocity
@@ -36,8 +35,7 @@ long watchdog. `--headless-smoke --carets 1|1000` tests the keymap/command/buffe
 without AppKit/Metal initialization. Benchmarks retain the bundled 5,000-line workload;
 interactive launch starts with an empty document.
 
-[RESULTS.md](RESULTS.md) contains CPU evidence and the hardware review template. GUI startup,
-input-to-present, GPU timing, footprint and native behavior are still pending reviewer runs.
+Measured results and the GUI gates are described in [docs/performance.md](../../docs/performance.md).
 
 Round 5 adds Goto Anything, the command palette, find/replace and incremental find, streaming
 Find in Files, an ignore-aware project side bar, scrolling/reorderable tabs and a status bar.
@@ -73,8 +71,7 @@ CJK/emoji graphemes and visual Up/Down/Page movement. Indentation/bracket/block-
 uses tracked buffer regions; fold markers, Fold by Level, Unfold All and Fold Tag Attributes
 are available. The minimap paints styled token rectangles, tracks the viewport and supports
 click/drag scrolling. Settings control whitespace, guides, rulers, line padding/numbers,
-caret animations, margins and scrolling. See the round-6 section of RUNBOOK.md for exact
-CPU and reviewer GUI commands, evidence boundaries and lane-B API requests.
+caret animations, margins and scrolling.
 
 `--headless-view-features` automatically measures the actual 10 MB Rust first screen, a
 3840×2160 logical CPU viewport with highlighting/minimap, typing, 100k-line rewrap and real
@@ -110,7 +107,7 @@ restore, and 300 typing/scroll samples with four highlighted Rust viewports. It 
 native fonts, window or GPU. `scripts/measure-workbench.py --runs 5` retains one binary, source
 fingerprints, raw JSONL, individual runs and pooled quantiles. `--groups 4` also applies to native
 typing/scroll modes; `--bench-startup --restore-session --data-dir PATH` measures actual session
-startup scanout outside the sandbox. Exact commands and pending native checks are in RUNBOOK.md.
+startup scanout outside the sandbox.
 
 
 Round 8 shares the highlighter's versioned scopes and symbol list with editing, folds, brackets,
@@ -133,8 +130,7 @@ undo history; field/popup sessions are transient and reconstructed by the next u
 `--headless-parse-memory` measures ten 1,000-line Rust files; `--headless-intelligence` measures
 500 real typing commands with a visible popup and a 100k-word project vocabulary plus 100
 cross-file definition jumps. `--bench-intelligence` is the automatic native counterpart with
-actual drawable scanout, submit timing and footprint. No GUI/Metal measurement was run in the
-sandbox. See RUNBOOK.md for reviewer commands and RESULTS.md for measured limits.
+actual drawable scanout, submit timing and footprint.
 
 
 Round 9 retains complete native text and soft-undo history across Hot Exit, including clone
@@ -156,8 +152,7 @@ Keep `resources/LICENSES` with application redistribution.
 
 `--headless-review-history` measures 50 dirty files with 100 native steps and two views each.
 `--review-ui on|off` enables the disposable Git/diff/spelling fixture in both automatic
-intelligence modes. See the round-nine RUNBOOK section for exact CPU/native commands and
-MANUAL_TEST for the tester's pending Hot Exit and UI cases.
+intelligence modes.
 
 
 Round 10 replaces hardcoded widget chrome with the original Velocity theme engine, live dark/light
@@ -167,16 +162,14 @@ minihtml. Named phantom sets reserve text space, annotations align at region end
 errors use annotations. Read-only HTML sheets retain their name/content through Hot Exit.
 
 `--headless-theme-ui` measures a 2 KiB popup, 200 visible annotations and dark/light switching;
-`--bench-theme-ui` is the bounded automatic native counterpart. See [ROUND10.md](ROUND10.md),
-RUNBOOK.md and MANUAL_TEST.md for evidence boundaries, exact commands and pending native checks.
+`--bench-theme-ui` is the bounded automatic native counterpart.
 
 
 Vintage is off by default. Enable `vintage_enabled` in User preferences (or Ctrl+Alt+V in a view);
 `vintage_start_in_command_mode`, `vintage_ctrl_keys`, and `vintage_use_clipboard` default to false.
 Vi modes, counts, operators, multiple carets, registers/macros/dot and engine undo now reach the
 editor. The status bar and block caret show mode/prefixes; Ex and search use the input panel.
-Insert-mode IME retains native preedit and commits once through the engine. See [ROUND11.md](ROUND11.md)
-for host completions, file behavior and engine compatibility limits.
+Insert-mode IME retains native preedit and commits once through the engine.
 
 User YAML/XML/JSON TextMate grammars load in place from `<data>/Packages/**` after the bundled
 root using `load_cached_roots`, with existing Installed Packages archive support. Editing, adding
@@ -191,6 +184,5 @@ Resources reload live through a shared ignored-package filter while documents an
 The default package index is unset. The native accessibility bridge exposes a bounded UTF-16
 text area plus tabs, project/quick rows, panel controls, completions, status and popup links;
 Cmd+F6 / Cmd+Shift+F6 traverses controls. System Reduce Motion and stronger chrome boundaries
-follow live accessibility preferences. See [ROUND13.md](ROUND13.md) for evidence/commands and
-MANUAL_TEST.md
-for native release and VoiceOver acceptance.
+follow live accessibility preferences. Native release and VoiceOver checks are in
+[docs/manual-checks.md](../../docs/manual-checks.md).

@@ -90,6 +90,4 @@ measured and rejected: it copied fewer bytes but cost 47-69% more CPU per frame 
 unchanged / indicator-only cases, and the native gate did not show a net gain.
 
 `cargo run --release -p vel-render --example scroll_costs` alternates the baseline and
-candidate caches. Native paired runs, exact reviewer
-commands and remaining app-level findings are in
-tools/scroll-gate and its RESULTS.md.
+candidate caches.

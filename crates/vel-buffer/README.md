@@ -168,4 +168,4 @@ missed multiple steps and lacks the matching intermediate snapshots, reset it fr
 text. The session crate can replace its command-replay adapter with this native payload next
 round; no session/application sources were changed in this lane.
 
-Round-seven budget, validation and raw timing evidence: [engine report](../vel-git/ROUND7.md).
+Current measurements and gates: [docs/performance.md](../../docs/performance.md).

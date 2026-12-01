@@ -1,4 +1,4 @@
-//! A persistent worker benchmark process, driven by paired-round10.py over stdin.
+//! A persistent worker benchmark process, driven over stdin by a paired-comparison script.
 use std::{
     io::{self, BufRead, Write},
     path::PathBuf,
