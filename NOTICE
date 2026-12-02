@@ -15,3 +15,9 @@ third_party/sublime-packages/Rust/LICENSE.txt covers the Rust code excerpts.
 
 Sublime Text is a trademark of Sublime HQ Pty Ltd. Velocity is an independent
 project, not affiliated with or endorsed by Sublime HQ.
+
+The bundled "One Dark" and "One Light" themes use the One Dark and One Light
+color palettes by the Atom contributors
+(https://github.com/atom/one-dark-syntax, https://github.com/atom/one-light-syntax),
+used under the MIT license. The full text ships with the package in
+crates/velocity/resources/Packages/Theme - One/LICENSE.txt.
