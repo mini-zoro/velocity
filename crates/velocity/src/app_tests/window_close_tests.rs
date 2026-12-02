@@ -240,33 +240,40 @@ fn closing_clean_window_then_quitting_only_restores_survivor_and_keeps_reopen_pa
 }
 
 #[test]
-fn dirty_window_cancels_and_saves_before_closing_with_hot_exit() {
+fn dirty_window_closes_with_a_hot_exit_draft_without_a_prompt() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     let profile = sessions(root);
     let mut a = app(root, &profile, None);
     a.run_named(None, "insert", &json!({"characters":"unsaved text"}));
-    a.checkpoint(false).unwrap();
-    a.close_decisions
-        .push_back(tab_adapter::CloseDecision::Cancel);
-    assert!(!a.prepare_window_close(None));
-    assert_eq!(a.workspace.editor().text, "unsaved text");
-    assert_eq!(profile.borrow().test_snapshot().windows.len(), 1);
-    assert!(!profile.borrow().has_closed_window_files());
-
-    let path = root.join("saved.txt");
-    a.close_decisions
-        .push_back(tab_adapter::CloseDecision::Save(Some(path.clone())));
     assert!(a.prepare_window_close(None));
-    assert!(a.close_decisions.is_empty());
-    assert_eq!(fs::read_to_string(path).unwrap(), "unsaved text");
+    assert!(
+        a.close_decisions.is_empty(),
+        "closing a window must not ask to save"
+    );
     let saved = vel_session::load(&session_path(root)).session;
     assert!(saved.windows.is_empty());
     assert!(saved.documents.is_empty());
+    // The unsaved buffer is kept as a detached draft for the next launch.
+    let mut drafts: Vec<_> = fs::read_dir(root.join("Sessions/Detached"))
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    drafts.sort();
+    assert_eq!(drafts.len(), 1, "{drafts:?}");
+    let draft = vel_session::load(&drafts[0]).session;
+    assert_eq!(draft.windows.len(), 1);
+    assert_eq!(draft.documents.len(), 1);
+    assert!(draft.documents[0].dirty);
+    assert!(draft.documents[0].history.as_ref().is_some_and(|history| {
+        history
+            .current_text()
+            .is_ok_and(|text| text == "unsaved text")
+    }));
 }
 
 #[test]
-fn closing_last_window_leaves_nothing_to_restore_in_each_hot_exit_mode() {
+fn closing_last_window_restores_only_what_hot_exit_retains() {
     for hot in ["always", "only_on_quit", "disabled"] {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
@@ -278,13 +285,18 @@ fn closing_last_window_leaves_nothing_to_restore_in_each_hot_exit_mode() {
         let disk = fixture_file(root, "keep.txt");
         a.workspace.open(location(&disk)).unwrap();
         a.run_named(None, "insert", &json!({"characters":"unsaved edit"}));
-        a.checkpoint(false).unwrap();
-        a.close_decisions
-            .push_back(tab_adapter::CloseDecision::Cancel);
-        assert!(!a.prepare_window_close(None), "{hot}");
-        a.close_decisions
-            .push_back(tab_adapter::CloseDecision::Discard);
-        assert!(a.prepare_window_close(None), "{hot}");
+        let retains = hot == "always";
+        if retains {
+            assert!(a.prepare_window_close(None), "{hot}");
+            assert!(a.close_decisions.is_empty(), "{hot}");
+        } else {
+            a.close_decisions
+                .push_back(tab_adapter::CloseDecision::Cancel);
+            assert!(!a.prepare_window_close(None), "{hot}");
+            a.close_decisions
+                .push_back(tab_adapter::CloseDecision::Discard);
+            assert!(a.prepare_window_close(None), "{hot}");
+        }
         // Native Quit visits live handlers only, so a windowless Quit cannot
         // republish the closed template.
         assert!(profile.borrow().active_window.is_none());
@@ -292,8 +304,22 @@ fn closing_last_window_leaves_nothing_to_restore_in_each_hot_exit_mode() {
         drop((a, profile));
         let restored = sessions(root);
         let saved = &restored.borrow().restored;
-        assert!(saved.windows.is_empty(), "{hot}");
-        assert!(saved.documents.is_empty(), "{hot}");
+        if retains {
+            assert_eq!(saved.windows.len(), 1, "{hot}");
+            assert_eq!(saved.documents.len(), 1, "{hot}");
+            assert!(saved.documents[0].dirty, "{hot}");
+            assert!(
+                saved.documents[0].history.as_ref().is_some_and(|history| {
+                    history
+                        .current_text()
+                        .is_ok_and(|text| text.to_string().contains("unsaved edit"))
+                }),
+                "{hot}"
+            );
+        } else {
+            assert!(saved.windows.is_empty(), "{hot}");
+            assert!(saved.documents.is_empty(), "{hot}");
+        }
         assert_eq!(saved.closed_window_files, std::slice::from_ref(&disk));
         assert_eq!(fs::read_to_string(disk).unwrap(), "keep.txt");
     }

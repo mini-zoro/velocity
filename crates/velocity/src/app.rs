@@ -1040,11 +1040,35 @@ impl App {
         let project = self.workspace.project_path().is_some()
             && self.sessions.borrow().persist_project_workspaces;
         let project_hot_exit = project && policy.project_hot_exit && policy.hot.retain(true);
+        // A project with `hot_exit_projects` off has nowhere to keep dirty
+        // buffers, so it keeps the prompt.
+        let retain_close = project_hot_exit || (!project && policy.hot.retain(false));
         let indices: Vec<_> = (0..self.workspace.tabs.len()).collect();
-        // The last macOS window is not a Quit. Only an explicit project has
-        // somewhere to keep unsaved buffers other than the application session.
-        if !project_hot_exit && !self.can_close_many(window, &indices) {
+        // Hot exit keeps dirty buffers in the session, so closing a window does
+        // not ask to save them. Only a setting that does not retain (hot exit
+        // off, or only on quit) still asks before discarding edits.
+        if !retain_close && !self.can_close_many(window, &indices) {
             return false;
+        }
+        if retain_close && !project_hot_exit {
+            // Publish the latest text, then keep the window's dirty documents as
+            // detached drafts. The next launch restores them, so closing a file
+            // that already has a path never forces a save.
+            let staged = self.checkpoint_reason(false, true).and_then(|()| {
+                let mut sessions = self.sessions.borrow_mut();
+                sessions.flush()?;
+                sessions.stage_departure(self.session_id, true, policy.remember_layout)
+            });
+            if let Err(error) = staged {
+                self.data_loss_error(
+                    window,
+                    UiText::tr_fmt(
+                        "Could not keep this window's unsaved buffers: {detail}",
+                        [("detail", error)],
+                    ),
+                );
+                return false;
+            }
         }
         if project {
             let result = self.capture_session_window().and_then(|(snapshot, docs)| {
