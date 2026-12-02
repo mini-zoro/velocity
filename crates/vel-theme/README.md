@@ -113,9 +113,8 @@ RUSTDOCFLAGS='-D warnings' cargo doc -p vel-theme --no-deps
 cargo run --release -p vel-theme --example resolve_bench
 ```
 
-The benchmark performs seven independent 100,000-call runs over all registry entries and asserts
-zero allocations after warming the cache. Raw final samples and environment are in `timings.jsonl`.
-Final median: **360.47 ns/call** (range 340.58–372.02 ns), zero allocations in every run.
+The benchmark performs seven independent 100,000-call runs over all registry entries, reports
+its samples to standard output, and asserts zero allocations after warming the cache.
 No `sysctl` call is used. Property tests exercise later-rule precedence and ancestor ordering;
 tests also cover merge rebinding, settings/cache invalidation, typed properties, aliases, original
 theme states, file icons, PNG color types, density fallback and nine-slice metadata.

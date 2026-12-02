@@ -114,26 +114,21 @@ rendering (including corrected lines) and checkpoints, plus render reuse counts.
 It is compiled out of production and throughput builds. The vel-syntax
 `worker_probe` example forwards this feature and adds per-context regex timers
 and Rust allocation counts. Those diagnostic times include timer/atomic overhead;
-allocation totals omit C allocations. Paired production results and reproduction
-commands are in [../vel-regex/PERF.md](../vel-regex/PERF.md).
+allocation totals omit C allocations. See the [performance guide](../../docs/performance.md#headless-measurements)
+for end-to-end highlighting measurements.
 
 Tests compare incremental output with a fresh parse over 100 deterministic Unicode/newline/
 comment edits, multiple queued edits, multi-range edits, branch rewinds after line insertion,
 scheme changes during pending edits, stale results, zero-budget fallback, and syntax detection.
-The official syntax corpus and metadata/reindent evidence remain in vel-syntax/RESULTS.md.
+The [vel-syntax README](../vel-syntax/README.md) describes the pinned corpus runner.
 
-Measurements use release on arm64 macOS, five runs, the actual 10 MB Rust fixture, no sysctl. The default matcher is now MultiDfa, and stable parser transitions are memoized. Backend-isolated comparisons and compile/memory evidence are in ../vel-regex/PERF.md.
-`timings.json` contains 500 core edit samples, another 500 edits through the real worker
-service, and five runs each of core and actual background full-file highlighting. The edit case starts
-with a fully highlighted 10k-line snapshot, changes one ASCII letter on line 5000, then
-requests lines 4950..5050. Timing includes applying the ChangeSet and constructing the batch;
-Text replacement happens before the timer. All 500 edits converged after one parsed line.
-This stable edit case is not a worst-case multiline syntax change.
-
-The final medians/p95s are recorded in RESULTS.md. `timings-before-interning.json` preserves the
-five-run comparison preceding operation/scope interning. Style-cache-only throughput and its
-allocation check live in vel-color-scheme/timings.jsonl; parser-only comparisons live in
-vel-syntax/tests/timings.json.
+`highlight_bench` measures core and worker edit costs and full-file highlighting. The edit
+case starts from a highlighted 10,000-line snapshot, replaces one ASCII letter on line 5000,
+then requests lines 4950..5050. Timing covers applying the ChangeSet and constructing the
+batch, not replacing text. This stable edit is not a worst-case multiline syntax change.
+The worker-only and background-only modes append to `timings.json`; preserve the tracked
+file when running the example. For parser and style-resolution microbenchmarks, see the
+[vel-syntax](../vel-syntax/README.md) and [vel-color-scheme](../vel-color-scheme/README.md) crates.
 
 ```sh
 cargo fmt -p vel-highlight --check
@@ -262,8 +257,8 @@ by default) and 1024 memoized transitions. `apply_change(after, new_version, cha
 lengths/boundaries, drops checkpoints after the first changed line, and restarts exact work from
 a retained stable state, without a document-tail scan. A palette swap increments scheme_revision,
 discards styled records and reparses. All old-coordinate/undo/redo integration rules above still
-apply. New tests and paired construction/viewport measurements are linked from
-[vel-largefile/PERF.md](../vel-largefile/PERF.md).
+apply. For reproducing application-level large-file measurements, see the
+[performance guide](../../docs/performance.md#headless-measurements).
 
 ## Round 14: constant-time snapshot completeness
 

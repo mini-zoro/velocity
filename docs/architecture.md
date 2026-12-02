@@ -117,6 +117,31 @@ into a build-time index. The default settings, key bindings, menus, theme and co
 `crates/velocity/resources/Packages` are Velocity's own, written from scratch under the
 [clean-room policy](../CONTRIBUTING.md).
 
+## Rendering UI states offscreen
+
+Use the release `velocity` binary to render real application scenes from synthetic fixtures.
+This produces PNGs in `DIR` without opening or activating a window. It exercises the
+renderer, not native input, window activation, or display timing.
+
+```text
+velocity --render-scenes DIR [--only a,b] [--scale N] [--appearance light|dark|both]
+```
+
+By default it renders every scene in both appearances at 2×. Use `--scale 1` for 1× or
+`--scale 2` for 2×. `--only` takes exact comma-separated scene names (not globs).
+The full scene list is `SCENARIOS` in [render_scenes.rs](../crates/velocity/src/render_scenes.rs).
+It includes `editor`, `tabs`, `sidebar`, `find`, `command_palette`, `completion`, and
+`settings_ui` (which also selects its detail scenes). To compare tab divider styles:
+
+```sh
+velocity --render-scenes /tmp/velocity-scenes \
+    --only tab-dividers-rounded,tab-dividers-angled,tab-dividers-square --scale 2 --appearance both
+```
+
+Outputs are named like `tab-dividers-rounded-dark@2x.png`. Use `--first-frames N` to
+capture frames before the scene settles, or `--bench-scene N` to time `App::scene`
+instead of writing PNGs. See the [CLI help source](../crates/velocity/src/cli.rs) for the flags.
+
 ## Where to look
 
 | To change… | Start in |

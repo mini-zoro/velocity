@@ -74,8 +74,7 @@ word 后空白属于前一组，下一 word 开新组；尚未出现 word 的前
 `history_retained_bytes()` 和 `HistoryBudget::retained_bytes()` 分别读取 buffer 和共享预算
 的当前记账值，不代表 RSS；活跃正文、未被历史引用的选区及独立导出的会话快照不计入。
 用户启动配置见 [settings.md](../../docs/settings.md#undo-history-memory)。
-`last_undo_metadata_bytes()` 是基准用的元数据诊断，包含两个选区数组和区间索引；
-计时、内存公式、共享内存边界见 [PERF.md](PERF.md)。
+`last_undo_metadata_bytes()` 是基准用的元数据诊断，包含两个选区数组和区间索引。
 
 ## 编辑操作与布局
 
@@ -101,14 +100,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
 RUSTDOCFLAGS=-D\ warnings cargo doc --workspace --no-deps
 PROPTEST_CASES=1024 cargo test -p vel-buffer --release --test model
-cargo bench -p vel-buffer --bench perf -- --runs 5 > crates/vel-buffer/perf-final.jsonl
-python3 crates/vel-buffer/benches/report.py crates/vel-buffer/perf-final.jsonl
+cargo bench -p vel-buffer --bench perf -- --runs 5 > "${TMPDIR:-/tmp}/vel-buffer-bench.jsonl"
 ```
 
 模型测试覆盖 String 顺序编辑、全历史正文与选区往返、交错的软撤销、随机位置映射、
 选区并集和 named-region 偏置；操作测试覆盖多 caret、CJK、ZWJ emoji、组合音标、CR、
 空缓冲区和缺少尾 LF。库用 `#![forbid(unsafe_code)]`；只有基准的 OS 记账 FFI 使用有 SAFETY 注释的 unsafe。
-中间测量置于 `.perf-local/`，不随 crate 交付。最终结果与局限见 [PERF.md](PERF.md)。
+测量方法和应用级预算见 [性能指南](../../docs/performance.md)。原始基准输出不提交。
 
 ## Round thirteen: text operations
 

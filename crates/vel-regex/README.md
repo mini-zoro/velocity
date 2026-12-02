@@ -50,8 +50,8 @@ and resource limits in the fallback. Unicode DFA execution is a remaining optimi
 `MultiDfaConfig::verify_matches` asserts full spans, priority and captures against a
 fresh Onig query. Optional `adaptive` selection compares 64 warm context queries and
 can retain Onig; it is disabled by default because short initial samples can mispredict
-later parser traffic. Measured limitations and all performance budgets are explicit in
-[docs/performance.md](../../docs/performance.md). No disk cache is needed for the measured small lazy compile costs.
+later parser traffic. See the [performance guide](../../docs/performance.md) for application-level
+measurements and regression budgets. The lazy matcher does not use a disk cache.
 
 `Regex` is lazy, Arc-shared and Send + Sync. Broken patterns never match; resource-limit
 errors count in `metrics()`. Onig defaults are 10,000,000 retries and an 8 MiB match stack.
@@ -68,11 +68,9 @@ application-private binaries, code, syntaxes or themes are used.
 ```sh
 cargo test --release -p vel-regex -p vel-syntax -p vel-highlight
 python3 crates/vel-regex/scripts/measure.py
-python3 crates/vel-regex/scripts/report.py
 ```
 
-Every timing phase uses at least five runs; profiling is separate from throughput.
-The differential uses all 242 official test files, all 202 loaded syntaxes and all eight
-complete large fixtures. It compares LineOps, corrections, rewinds and diagnostic
-matches/captures. The release integration test additionally compares memoized stable
-parser transitions against the uncached Onig path.
+The measurement script generates local JSON output; profiling is separate from throughput.
+The differential compares LineOps, corrections, rewinds and diagnostic matches/captures
+over the pinned corpus and local large fixtures. The release integration test additionally
+compares memoized stable parser transitions against the uncached Onig path.

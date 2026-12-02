@@ -17,14 +17,6 @@
 |---|---|
 | [Architecture](architecture.md) | Crate map, threads and data flow, and where to start for a change |
 | [Performance](performance.md) | Measurement methods, results, and the memory and latency gates in CI |
-| [Manual checks](manual-checks.md) | Checks that need a person at a real Mac |
 | [Contributing](../CONTRIBUTING.md) | Clean-room policy and engineering rules |
-
-## Design notes
-
-| Document | What it covers |
-|---|---|
-| [UI audit](design/ui-audit-r1.md) | The first full UI review and how to render UI states offscreen with `velocity --render-scenes` |
-| [Tab dividers](design/tab-dividers.md) | Why rounded tabs have dividers, with comparison renders |
 
 Each crate also has a `README.md` describing its API and limits.

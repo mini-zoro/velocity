@@ -71,7 +71,7 @@ fn typing_undo_and_soft_undo_keep_their_boundaries() {
 
 // The exact same timing harness is injected into clean 385dcdd for comparison.
 #[test]
-#[ignore = "1000 full App keys, code with spaces and CJK, wrapped/unwrapped, 1/10000 carets; see docs/manual-checks.md"]
+#[ignore = "1000 full App keys, code with spaces and CJK, wrapped/unwrapped, 1/10000 carets; requires a recorded baseline or record mode"]
 fn typing_cost_stays_flat() {
     let record = std::env::var_os("VELOCITY_R20_TYPING_RECORD");
     let baseline: Value = std::env::var_os("VELOCITY_R20_TYPING_BASELINE")
@@ -79,7 +79,7 @@ fn typing_cost_stays_flat() {
         .unwrap_or(Value::Null);
     assert!(
         record.is_some() || baseline.is_object(),
-        "supply matching main measurements; see docs/manual-checks.md"
+        "supply matching main measurements via VELOCITY_R20_TYPING_BASELINE or set VELOCITY_R20_TYPING_RECORD to record them"
     );
     let filter = std::env::var("VELOCITY_R20_TYPING_FILTER").unwrap_or_default();
     let mut report = serde_json::Map::new();

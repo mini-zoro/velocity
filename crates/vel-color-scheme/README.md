@@ -46,10 +46,8 @@ and again to the chosen gradient color. Warm `style_for` lookups intern the acti
 scheme-local ID, allocate nothing, and take no scope-interner locks. IDs belong to their
 creating resolver; replace the resolver when changing schemes.
 
-Five measured runs (release, arm64 macOS, no sysctl): median **63.78M scope-stack lookups/s**
-against the 20M/s budget; all five runs measured **zero allocations** over 5M warm lookups each.
-Direct IDs exceeded 1B/s in this microbenchmark, which is not an end-to-end rendering rate.
-Raw observations: `timings.jsonl`.
+The release microbenchmark reports scope-stack and direct-ID lookup throughput and checks
+allocations on the warm path. These are resolver measurements, not end-to-end rendering rates.
 
 ```sh
 cargo fmt -p vel-color-scheme --check

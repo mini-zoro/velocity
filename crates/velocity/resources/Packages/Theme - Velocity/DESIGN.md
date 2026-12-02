@@ -32,7 +32,7 @@ tabs (`tab_rule`: `line` in the light theme, the rounded tabs' `divider` in the 
 the focused group's tab. Inactive
 tab labels are muted. Close buttons appear on the selected and hovered tab; a dirty tab shows a
 dot in their place until hovered. Group and Split View dividers use `grid_layout_control`.
-Comparison renders: `docs/design/tab-dividers.md`.
+For comparison renders, select the `tab-dividers-*` scenes by name with `velocity --render-scenes`.
 
 Shapes follow one set of tokens in `generate.py` (`RADIUS`): 6-point controls (buttons, inputs,
 dropdowns, toggles, row pills), 8-point tab cards, 10-point popups (completion, hover, tool tips)
@@ -85,5 +85,5 @@ root to reproduce the JSON and PNG resources, then list any new PNG in `theme_ui
 Existing outputs are backed up to `/tmp/velocity-round8-backups` (or the platform temporary
 directory) and replaced atomically. Neither application-only resources nor third-party
 artwork/themes are inputs. Public third-party themes are used only by runtime compatibility tests
-in `vel-theme`; no textures were copied. `velocity --render-scenes <dir>` renders the UI states
-used to review this theme (see `docs/design/ui-audit-r1.md`).
+in `vel-theme`; no textures were copied. Review this theme with `velocity --render-scenes <dir>`;
+for example, select `editor,tabs,sidebar,settings_ui` with `--only`.
