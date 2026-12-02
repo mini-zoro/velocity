@@ -1,0 +1,17 @@
+Velocity
+Copyright 2026 the Velocity contributors
+
+This product includes syntax definitions, syntax tests and related metadata from
+sublimehq/Packages (https://github.com/sublimehq/Packages), a public repository by
+Sublime HQ Pty Ltd.
+
+  path:     third_party/sublime-packages
+  revision: 3f8b2c544e8f74a76e7212da449dcfe3f01b2245
+  license:  third_party/sublime-packages/LICENSE
+
+That license permits copying, use, modification, sale and distribution of those
+files. Files that carry their own license remain under it; for example,
+third_party/sublime-packages/Rust/LICENSE.txt covers the Rust code excerpts.
+
+Sublime Text is a trademark of Sublime HQ Pty Ltd. Velocity is an independent
+project, not affiliated with or endorsed by Sublime HQ.
