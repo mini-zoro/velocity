@@ -928,6 +928,7 @@
     "Could not save: {detail}": "无法保存：{detail}",
     "Could not save project workspace: {detail}": "无法保存项目工作区：{detail}",
     "Could not save Hot Exit session: {detail}. Save documents or repair the data directory before quitting.": "无法保存热退出会话：{detail}。请先保存文档或修复数据目录，再退出。",
+    "Could not keep this window's unsaved buffers: {detail}": "无法保留此窗口中未保存的内容：{detail}",
     "Package or release action failed: {detail}": "软件包或发布操作失败：{detail}",
     "missing encoding": "未指定编码",
     "Could not copy the path": "无法复制路径",

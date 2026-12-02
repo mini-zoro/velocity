@@ -370,3 +370,47 @@ fn the_first_frame_waits_for_the_highlighting_of_its_rows() {
     );
     assert!(app.startup_services_pending, "the wait starts no services");
 }
+
+#[test]
+fn closing_a_window_keeps_unsaved_text_without_a_save_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture_file(dir.path());
+    let mut app = first_action_app(dir.path(), Some(&path), true);
+    app.workspace
+        .editor_mut()
+        .text_input(vel_platform::TextInput::Insert {
+            text: "x".into(),
+            replacement: None,
+        });
+    app.handle_named_actions(None).unwrap();
+    assert!(app.workspace.tabs[app.workspace.active].dirty());
+    assert!(
+        app.prepare_window_close(None),
+        "closing a window must not require a save decision"
+    );
+    assert!(
+        app.close_decisions.is_empty(),
+        "no close decision should be consumed"
+    );
+    let detached = dir.path().join("Sessions/Detached");
+    let mut records: Vec<_> = fs::read_dir(&detached)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .collect();
+    records.sort();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let saved = vel_session::load(&records[0]);
+    assert!(saved.messages.is_empty(), "{:?}", saved.messages);
+    assert_eq!(saved.session.windows.len(), 1);
+    assert_eq!(saved.session.documents.len(), 1);
+    assert!(saved.session.documents[0].dirty);
+    assert!(
+        saved.session.documents[0]
+            .history
+            .as_ref()
+            .is_some_and(|history| history
+                .current_text()
+                .is_ok_and(|text| text.to_string().contains('x'))),
+        "the draft keeps the edited text"
+    );
+}
