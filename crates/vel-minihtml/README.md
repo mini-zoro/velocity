@@ -102,12 +102,9 @@ cargo run --release -p vel-minihtml --example layout_bench
 The benchmark uses the original 2043-byte LSP hover fixture and 200 separate diagnostic annotation
 documents. It reports seven runs for both retained-document layout and parse+layout, with 100
 hover iterations and ten 200-annotation batches per run. The enforced layout budgets are 0.5 ms
-per hover and 5 ms per 200 annotations. `timings.jsonl` records every final sample and environment.
+per hover and 5 ms per 200 annotations. The benchmark prints measurements to standard output.
 The deterministic metrics callback isolates engine time; native shaping, image decoding and GPU
-painting are not included. No `sysctl` is used. Final medians: **0.060616 ms** hover layout
-(max 0.074715) and **0.833408 ms** per 200 annotations (max 0.980263). Including parsing gives
-0.081868 ms per hover and 1.120779 ms per annotation batch; all seven runs satisfy both
-budgets even with parsing included.
+painting are not included. No `sysctl` is used.
 
 Golden lists cover a hover, nested inline formatting, lists, inline blocks, borders/radii, images,
 command links and tooltips. Additional geometry/state tests exercise selectors/backtracking,

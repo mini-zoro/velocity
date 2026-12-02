@@ -16,18 +16,28 @@ __pycache__/
 crates/*/MANUAL_TEST.md
 crates/*/ROUND*.md
 crates/*/RUNBOOK.md
-crates/*/perf-round*.json
-crates/*/perf-round*.jsonl
+crates/*/perf-*.json*
 crates/*/validation-round*.json
 crates/*/experiments/
 crates/*/round[0-9]*.json
 crates/*/round[0-9]*.jsonl
 crates/*/round[0-9]*.log
 crates/*/round[0-9]*.txt
-crates/*/timings-*.json
+crates/*/timings*.json*
+# The highlight benchmark reads this tracked data before appending new runs.
+!crates/vel-highlight/timings.json
 crates/*/*-checks.json
-# Design review screenshots: commit only an image a document references (git add -f).
-docs/design/**/*.png
-docs/design/before/
-docs/design/after/
+crates/vel-largefile/*-pairs.jsonl
+crates/vel-largefile/loader-experiment.jsonl
+crates/vel-largefile/measurement-environment.json
+crates/vel-largefile/paired-summary.json
+crates/vel-largefile/regression-gate.json
+crates/vel-largefile/undo-aa.jsonl
+crates/vel-largefile/validation.json
+crates/vel-regex/compile.json
+crates/vel-regex/contexts.json
+crates/vel-regex/differential.json
+crates/vel-regex/focused-contexts.json
+crates/vel-regex/large-differential.json
+crates/vel-regex/throughput.json
 docs/review/

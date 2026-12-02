@@ -1,7 +1,7 @@
 # velocity
 
 The Velocity application. Apache-2.0; macOS 14+ and Windows 10/11.
-Native acceptance checks are listed in [docs/manual-checks.md](../../docs/manual-checks.md).
+Verify native macOS behavior on a real Mac.
 
 ```sh
 cargo build --release -p velocity
@@ -184,5 +184,4 @@ Resources reload live through a shared ignored-package filter while documents an
 The default package index is unset. The native accessibility bridge exposes a bounded UTF-16
 text area plus tabs, project/quick rows, panel controls, completions, status and popup links;
 Cmd+F6 / Cmd+Shift+F6 traverses controls. System Reduce Motion and stronger chrome boundaries
-follow live accessibility preferences. Native release and VoiceOver checks are in
-[docs/manual-checks.md](../../docs/manual-checks.md).
+follow live accessibility preferences. Verify VoiceOver and native release behavior on a real Mac.

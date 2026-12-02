@@ -1,7 +1,7 @@
 # vel-text
 
 Velocity 的持久化 UTF-8 文本存储。自行实现 B-tree；不包装其他 rope。
-许可证随 workspace：Apache-2.0。性能结果及未达标项见 [PERF.md](PERF.md)。
+许可证随 workspace：Apache-2.0。
 
 ```rust
 use vel_text::{Edit, PointUtf16, Text};
@@ -103,8 +103,7 @@ cargo test -p vel-text --no-default-features
 # 2,048 seeds × 24 batches, all coordinates and retained snapshots:
 cargo test -p vel-text --release batch_string_model_and_immutable_snapshots_over_2048_seeds
 RUSTDOCFLAGS='-D warnings' cargo doc -p vel-text --no-deps
-cargo bench -p vel-text --bench perf -- --runs 5 > crates/vel-text/perf-final.jsonl
-python3 crates/vel-text/benches/report.py crates/vel-text/perf-final.jsonl
+cargo bench -p vel-text --bench perf -- --runs 5 > "${TMPDIR:-/tmp}/vel-text-bench.jsonl"
 ```
 
 基准默认读取 `spikes/data/text-{100mb,1gb}.txt`；可传 `--data DIR`。
@@ -138,7 +137,7 @@ ropey、xi-rope、Zed rope/sum_tree）；没有改编代码需要逐段归属。
 memchr、simdutf8、unicode-segmentation，以及可选的 regex-cursor；crop、ropey、proptest、
 libc 仅作测试/性能对照。库内不使用 unsafe；基准中的 getrusage / proc_pid_rusage FFI 有 SAFETY 注释。
 
-探索阶段数据已移至 gitignored 的 `.perf-local/perf-data/`；发布结果只保留 `perf-final.jsonl` 与 `perf-summary.json`。
+原始基准输出不提交；测量方法见 [性能指南](../../docs/performance.md)。
 本轮新增并行/串行、非 Send reader、2 MiB 分界及多个在途任务后的错误传播测试。
 
 ## Round 11: progressive engine integration
@@ -155,4 +154,3 @@ pipeline is isolated in its own module; the ordinary rope API and node layout ar
 Lane A should normally use [vel-largefile](../vel-largefile/README.md), which adds cancellation,
 a coalescing worker mailbox, strict BOM/binary/fallback routing, progress and prefix measurements.
 Its LongLineIndex supplies optional grapheme/cell/word metrics without enlarging every rope node.
-The paired text/buffer regression gate is recorded in [../vel-largefile/PERF.md](../vel-largefile/PERF.md).

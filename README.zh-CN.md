@@ -76,7 +76,7 @@ Velocity 会自己检查新版本，并用 `SHA256SUMS` 和它的 Ed25519 签名
 
 ## 性能
 
-除特别注明外，均在 Apple M1 Pro 上测量。测量方法和历史数据见
+除特别注明外，均在 Apple M1 Pro 上测量。测量方法见
 [docs/performance.md](docs/performance.md)。
 
 | 指标 | 结果 |
@@ -100,10 +100,11 @@ Velocity 会自己检查新版本，并用 `SHA256SUMS` 和它的 Ed25519 签名
 
 ## 从源码构建
 
-需要 `rust-toolchain.toml` 中固定的 Rust 工具链，以及包含语法包的 git 子模块：
+需要 `rust-toolchain.toml` 中固定的 Rust 工具链。语法包已包含在仓库中，直接 clone 即可构建、
+测试和打包：
 
 ```sh
-git clone --recursive https://github.com/mini-zoro/velocity
+git clone https://github.com/mini-zoro/velocity
 cd velocity
 cargo build --release
 cargo test --workspace
@@ -135,6 +136,16 @@ cargo test --workspace
 
 欢迎提交问题报告和 Pull Request。请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)，特别是
 **clean-room（洁净室）规则**：Velocity 只依据公开信息重新实现 Sublime Text 的行为。
+
+## 致谢
+
+Velocity 在 `third_party/sublime-packages` 中附带 Sublime HQ Pty Ltd 的公开仓库
+[sublimehq/Packages](https://github.com/sublimehq/Packages) 里的语法定义、语法测试和元数据。
+该副本未经修改，并保留其原有许可；该许可允许复制、修改、出售和分发。钉定的版本和完整的
+署名信息见 [NOTICE](NOTICE)。
+
+编辑器本身是独立实现。Sublime Text、它自带的 `Default` 包、主题、配色方案、图标和美术资源
+都不在本仓库中，也没有被使用。
 
 ## 许可证
 

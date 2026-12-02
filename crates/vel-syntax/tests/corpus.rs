@@ -9,7 +9,7 @@ fn official_assertions_never_regress() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/sublime-packages");
     assert!(
         root.is_dir(),
-        "initialize the pinned sublime-packages submodule before testing"
+        "the vendored third_party/sublime-packages tree is missing"
     );
     let set = SyntaxSet::load_directories(&[&root]).unwrap();
     assert_eq!(

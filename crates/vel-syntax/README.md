@@ -1,7 +1,7 @@
 # vel-syntax
 
 Sublime YAML syntax loading and line interpretation, with official corpus tests.
-The locked assertion results for the original 202 syntaxes are in [RESULTS.md](RESULTS.md).
+Pinned corpus: 203 syntaxes, 242 test files, 126,600 assertions passed (125,877 scope, 688 symbol, 35 reindent), 0 failed, 0 skipped.
 TextMate loading adds the existing Plain Text definition to the index (203 syntaxes).
 
 ```rust
@@ -138,7 +138,6 @@ cargo run --release -p vel-syntax --bin syntax-tests
 cargo run --release -p vel-syntax --bin syntax-tests -- Python
 cargo run --release -p vel-syntax --bin syntax-tests -- --update-baseline
 cargo run --release -p vel-syntax --bin syntax-bench
-python3 crates/vel-syntax/scripts/report.py
 ```
 
 The runner evaluates assertion **spans**: all asserted columns must match for a
@@ -167,16 +166,13 @@ both TextMate forms. The public fetch-at-test-time check loads the MIT-licensed
 VS Code 1.105.0 JSON, Diff and Log grammars and verifies emitted scopes; transport
 failures print an explicit offline skip. CSS in that version requires capture
 retokenization and is currently rejected with the documented diagnostic.
-The official corpus now includes the existing public Plain
-Text.tmLanguage, bringing the loaded index to 203 syntaxes; assertion counts are
-unchanged. `tests/tm_language.rs` has local semantic/cache fixtures and downloads
+The official corpus includes the public Plain Text.tmLanguage. `tests/tm_language.rs` has
+local semantic/cache fixtures and downloads
 three MIT VS Code grammars plus their license at test time, explicitly skipping
 when curl/network is unavailable.
-All 688 symbol assertions pass. Unparseable annotation tails use the general longest
-parseable selector prefix; `() {}` has no special handling and negative selectors remain strict.
-Reindentation remains partially compatible; the exact failing variants and first mismatches
-are recorded in RESULTS.md. Numeric selector scores
-remain an approximation of public specificity rules.
+Unparseable annotation tails use the general longest parseable selector prefix;
+`() {}` has no special handling and negative selectors remain strict. Numeric selector
+scores remain an approximation of public specificity rules.
 
 The loader, linker and interpreter adapt MIT-licensed syntect source, including
 PR #705 at `3eea6bf27014e260d00e99552d4b861410457dd8`. Original contributors include
@@ -205,8 +201,7 @@ retry a nonempty match at the same position, including TOML's reluctant whitespa
 `indent::reindent(text, &spans, &metadata, IndentOptions { tab_size: 4, spaces: true })` returns
 reindented text. It uses scope-selected Oniguruma patterns, excludes comment/string brackets,
 tracks continuation and brace contexts, preserves configured text, and respects tab stops.
-It is not yet fully ST-compatible for the remaining complex cases in RESULTS.md. The runner
-counts each requested whole-file variant once and reparses stripped text for
+The runner counts each requested whole-file variant once and reparses stripped text for
 reindent-unindented; it never infers success from the input's existing whitespace.
 
 `evaluate_with_metadata` supports independently supplied fixtures. `syntest::run` loads package
@@ -240,8 +235,8 @@ comparisons; branch corrections and warnings are never memoized.
 
 `tests/differential.rs` compares every official LineOps, correction and rewind with Oniguruma,
 and separately checks memoized transitions. `regex-bench --diff-only --verify-matches` also
-compares every regex match/capture and all eight complete large fixtures. Measurements and
-limits are in [../vel-regex/PERF.md](../vel-regex/PERF.md).
+compares every regex match/capture and exercises local large fixtures. See the
+[vel-regex README](../vel-regex/README.md) for the measurement driver.
 
 `MetadataSet::fingerprint()` returns a stable digest of preference rule text, settings and
 resource order for the project index cache. Runtime metadata/regex caches and process-local

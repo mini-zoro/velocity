@@ -108,7 +108,7 @@ language. The extension never writes the file. It opens the request in its conta
 with running-app substitution disabled. Velocity accepts only a single absolute `dir`
 argument from the Apple-event audit token of that bundle's exact extension executable.
 Unauthenticated links, including direct opens from a browser or Terminal, do not create files.
-See [native checks](../../../docs/manual-checks.md#finder-new-text-file-round-45).
+Verify the Finder action and rejection of unauthenticated links on a real Mac.
 
 DMGs use a read-only HFS+ filesystem built by DiscRecording (`hdiutil makehybrid -hfs`), then
 UDZO compression. The root contains only the app and `Applications -> /Applications`.
@@ -141,10 +141,11 @@ scripts/package-macos.sh
 
 Keep identities/credentials in the user's Keychain/environment, never in tracked files. No
 signing identity or notarization credentials were present for this lane; only local ad-hoc
-signing was exercised. The release-artifacts workflow triggers on `v*` tags and manual dispatch,
-installs both architectures, runs the same checks, and retains workflow artifacts only. It
-has read-only repository permissions and never invokes a release/publish action. CI runs
-the native packaging path as well. Rust checks use the default test parallelism. The earlier
+signing was exercised. The **Release** workflow installs both architectures and runs the same
+packaging checks. A pushed `v*` tag runs the release checks and produces a GitHub Release
+draft. Manual dispatch retains the packages as Actions artifacts. See [Publishing a
+release](../../../docs/releases.md#publishing-a-release) for the steps to publish the draft.
+CI runs the native packaging path as well. Rust checks use the default test parallelism. The earlier
 IPC fixture flake was resolved with readiness/acknowledgement synchronization and a deadlock
 watchdog; serialization is no longer required. Neither workflow is triggered by this worktree's changes.
 

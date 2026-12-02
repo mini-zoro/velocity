@@ -2,7 +2,7 @@
 
 Engine APIs for progressive huge documents, long horizontal lines, feature policy and
 read-only mapped hex rows. No UI, buffer history, encoding preferences or file-save ownership
-moves into this crate. See [PERF.md](PERF.md) for paired results and remaining limits.
+moves into this crate.
 
 ## Lane A: opening a huge file
 
@@ -145,5 +145,5 @@ Run workspace fmt, clippy with `-D warnings`, release tests, and rustdoc with `-
 The new tests compare Unicode edits/columns against a flat grapheme/width model, exercise short
 reads, UTF-8 errors after published prefixes, cancellation, coalescing, binary routing and mapped
 rows. vel-highlight compares corrected sparse output against the dense parser, including branch
-rewinds, skipped long lines, edits, palette changes and evicted checkpoints. Full paired commands,
-raw samples, confidence intervals and budgets are in [PERF.md](PERF.md).
+rewinds, skipped long lines, edits, palette changes and evicted checkpoints. See the
+[performance guide](../../docs/performance.md#headless-measurements) for application-level workloads.

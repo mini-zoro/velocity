@@ -79,7 +79,7 @@ its Ed25519 signature; see [release updates](docs/releases.md).
 
 ## Performance
 
-Measured on an Apple M1 Pro unless noted. Methods and history are in
+Measured on an Apple M1 Pro unless noted. Methods are in
 [docs/performance.md](docs/performance.md).
 
 | Measure | Result |
@@ -101,10 +101,11 @@ Measured on an Apple M1 Pro unless noted. Methods and history are in
 
 ## Building from source
 
-You need the Rust toolchain pinned in `rust-toolchain.toml` and the syntax-package submodule:
+You need the Rust toolchain pinned in `rust-toolchain.toml`. The syntax packages are part of the
+repository, so a plain clone builds, tests and packages:
 
 ```sh
-git clone --recursive https://github.com/mini-zoro/velocity
+git clone https://github.com/mini-zoro/velocity
 cd velocity
 cargo build --release
 cargo test --workspace
@@ -138,6 +139,17 @@ All 34 crates are described in [docs/architecture.md](docs/architecture.md).
 Bug reports and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first,
 in particular the **clean-room policy**: Velocity re-implements Sublime Text's behavior from
 public information only.
+
+## Credits
+
+Velocity ships syntax definitions, syntax tests and metadata from
+[sublimehq/Packages](https://github.com/sublimehq/Packages), a public repository by Sublime HQ Pty
+Ltd, in `third_party/sublime-packages`. That copy is unmodified and keeps its own license, which
+permits copying, modification, sale and distribution. See [NOTICE](NOTICE) for the pinned
+revision and the full attribution.
+
+The editor itself is an independent reimplementation. Sublime Text, its bundled `Default` package,
+themes, color schemes, icons and artwork are not part of this repository and are not used.
 
 ## License
 

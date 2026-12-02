@@ -140,9 +140,9 @@ physical multi-monitor DPI, or precision touchpads. See also
   The embedded language inventory is sorted by those IDs for binary lookup.
   The repository checks out its committed bytes on all platforms; this does not
   constrain user files. CRLF settings, keymaps, menus, localization and syntax
-  definitions are covered by platform-independent tests. The pinned upstream
-  submodule has its own checkout attributes; corpus results use stable relative
-  paths independently of its checkout and of the host path separator.
+  definitions are covered by platform-independent tests. The vendored upstream tree
+  is committed byte-for-byte; corpus results use stable relative paths
+  independently of the checkout and of the host path separator.
   Windows watches user Preferences paths even before they exist, so a first
   atomic write cannot be missed solely because the directory stamp did not tick.
 - **Workspace paths:** Registered Windows folder roots and explicit Find in Files

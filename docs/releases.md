@@ -38,25 +38,48 @@ not overwrite an existing `.old` folder.
 
 ## Publishing a release
 
-Releases are automatic once a version bump reaches main:
+1. Open a version PR. The script updates the workspace version in `Cargo.toml`
+   and refreshes `Cargo.lock` on a branch from `main`.
 
-```sh
-scripts/release.sh 0.1.4
-```
+   ```sh
+   version=0.1.11
+   scripts/release.sh "$version"
+   ```
 
-The script bumps the workspace version on a `release-0.1.4` branch, opens the PR
-and enables auto-merge, so it merges when the required macOS and Windows checks
-pass. The push to main starts **Auto release**
-(`.github/workflows/auto-release.yml`). It does nothing unless the workspace
-version has no `v*` tag yet and is newer than the latest one. It then waits for
-the same commit's required checks, runs the GUI end-to-end suite on it, and only
-when all three pass builds, signs and publishes `v0.1.4` at that commit. A failure
-publishes nothing; fix or re-run the failed check, then re-run the Auto release
-run's failed jobs. Ordinary merges never publish, so users are not offered an
-update for every change.
+2. Review and merge the PR after its required checks pass. Use the merged PR to
+   identify the release commit and wait for the **CI** (macOS) and **Windows**
+   workflows from the push to `main` to report `success` on that SHA.
 
-Pushing a `v*` tag by hand still publishes that tag the same way, without the
-end-to-end gate; prefer the script.
+   ```sh
+   pr=123  # Replace with the merged version PR number.
+   sha=$(gh pr view "$pr" --json mergeCommit --jq '.mergeCommit.oid')
+   gh run list --event push --branch main --commit "$sha" \
+     --json workflowName,headSha,status,conclusion,url
+   ```
+
+3. Once both runs are green, tag that same commit. The **Release** workflow
+   checks the tag and runs GUI end-to-end on the tagged commit before packaging.
+
+   ```sh
+   git fetch origin main
+   git merge-base --is-ancestor "$sha" origin/main &&
+     git tag -a "v$version" "$sha" -m "Velocity v$version" &&
+     git push origin "refs/tags/v$version"
+   ```
+
+4. After the **Release** run succeeds, open the draft in GitHub Releases. Review
+   the generated notes, confirm the macOS app ZIP and DMG, the Windows portable
+   ZIP and installer, and verify `SHA256SUMS` and `SHA256SUMS.sig`. Test installing
+   on both platforms and updating from the previous stable version. Then select
+   **Publish release** in GitHub. Stable updates become available through
+   `releases/latest` after publication. Manual runs of **Release** build Actions
+   artifacts for inspection.
+
+For transient failures, rerun the failed checks on the same SHA. Once main CI is
+green, rerun the tag's **Release** workflow if needed. A successful rerun reuses
+the existing draft for that tag. Keep published versions and tags fixed. If a
+source change is required after tagging, prepare a new version through the same
+process.
 
 ## Provision the signing key before the first updater release
 
@@ -87,7 +110,7 @@ updater-enabled release manually.
    ```
 
 4. Release as described in [Publishing a release](#publishing-a-release). The
-   publish job signs the combined checksums and attaches both checksum files.
+   draft job signs the combined checksums and attaches both checksum files.
    To reproduce the detached signature locally and verify it, with the same
    OpenSSL 3 binary:
 

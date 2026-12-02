@@ -64,8 +64,9 @@ vel-snippet, expand at `list.replace_ranges` (removing the typed prefixes), appl
 edits together, and retain its Session for field navigation/mirrors. A selection transaction
 must not query a different buffer's scope snapshot merely because its change ID happens to match.
 
-Performance measurements are in [docs/performance.md](../../docs/performance.md). The 100k-word fixture
-includes project trigrams and per-word punctuation; preparation is excluded from query timing.
+For application-level popup typing measurements, see [docs/performance.md](../../docs/performance.md).
+The completion microbenchmark's 100k-word fixture includes project trigrams and per-word
+punctuation; preparation is excluded from query timing.
 
 ```sh
 cargo test --release -p vel-complete

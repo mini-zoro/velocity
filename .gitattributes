@@ -1,3 +1,7 @@
 # Fixtures and shipped resources are byte-sensitive. Keep the committed bytes
 # on checkout, regardless of core.autocrlf. User files are handled separately.
 * -text
+
+# Vendored syntax packages from sublimehq/Packages: unmodified upstream files.
+# Keep them out of PR diffs and GitHub language statistics; git grep still works.
+third_party/sublime-packages/** linguist-vendored -diff

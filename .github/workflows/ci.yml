@@ -7,18 +7,30 @@ on:
   # By hand on a branch that has no pull request yet (the Windows workflow has the same).
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
 
 jobs:
+  scope:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/ci-scope.yml
+
   check:
     name: fmt / clippy / test (macOS arm64)
+    needs: scope
+    # A skipped or failed classifier leaves the native checks enabled.
+    if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: true
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -26,9 +38,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Report every failing test in one run instead of stopping at the first crate.
       - run: cargo test --workspace --locked --release --no-fail-fast
-        env:
-          # Native IPC fixtures have short wall-clock deadlines; avoid test-worker contention.
-          {} # Default parallelism; readiness is signalled by the IPC fixture.
       # Performance contracts ("finishes within N ms") are enforced only with
       # VELOCITY_STRICT_TIMING=1; the parallel test step above checks their behaviour.
       # Here they run one at a time on the same build. Informational: a failure shows

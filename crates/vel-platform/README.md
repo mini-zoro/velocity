@@ -68,7 +68,7 @@ is used for candidate windows. Offscreen anchors are clamped to the content area
 Kernel process birth, RSS and TASK_VM_INFO REV1 physical footprint need no window
 server. Their ABIs and error/short-reply checks are tested headlessly, along with
 UTF-16 range handling. Native delivery, press-and-hold, reconversion, resize and
-multi-display behavior require the hardware checklist in docs/manual-checks.md.
+multi-display behavior need verification on a real Mac.
 
 
 WindowHandle exposes current keyboard focus, effective appearance and the last acquired
@@ -169,5 +169,5 @@ cached title before allocating native strings or messaging AppKit.
 Focused verification: `cargo test --locked -p vel-platform --lib`,
 `cargo clippy --locked -p vel-platform --all-targets -- -D warnings`, and
 `RUSTDOCFLAGS='-D warnings' cargo doc --locked -p vel-platform --no-deps`.
-Native behavior and performance require [docs/manual-checks.md](../../docs/manual-checks.md); unit tests create
-no native windows, menus, or Metal resources.
+Native behavior and performance need verification on a real Mac; unit tests create no
+native windows, menus, or Metal resources.
