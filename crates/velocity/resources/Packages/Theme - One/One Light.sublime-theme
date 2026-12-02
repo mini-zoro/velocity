@@ -1,0 +1,50 @@
+// Chrome for the One Light palette. Colors from atom/one-light-syntax (MIT).
+{
+  "extends": "Theme - Velocity/Velocity.sublime-theme",
+  "variables": {
+    "surface": "#fafafa",
+    "overlay": "#ffffff",
+    "inset": "#ffffff",
+    "fg": "#383a42",
+    "muted": "#a0a1a7",
+    "accent": "#4078f2",
+    "line": "#eaeaeb",
+    "border": "#d0d0d2",
+    "shadow": "#00000024",
+    "green": "#50a14f",
+    "amber": "#c18401",
+    "red": "#e45649",
+    "violet": "#a626a4",
+    "teal": "#0184bc",
+    "rose": "#e45649",
+    "selected": "#e5e5e6",
+    "selected_focus": "#d7d7d9",
+    "focus": "#4078f2",
+    "on_focus": "#ffffff",
+    "ring": "color(var(focus) a(0.45))",
+    "card_line": "#0000001f",
+    "card_shadow": "#00000033",
+    "popup_shadow": "#00000038",
+    "wash": "#000000",
+    "divider": "#d0d0d2",
+    "tab_rule": "#eaeaeb"
+  },
+  "rules": [
+    {
+      "class": "title_bar",
+      "style": "light"
+    },
+    {
+      "class": "quick_panel",
+      "dark_content": false
+    },
+    {
+      "class": "auto_complete",
+      "dark_content": false
+    },
+    {
+      "class": "minimap_control",
+      "viewport_opacity": 0.18
+    }
+  ]
+}

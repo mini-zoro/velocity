@@ -20,6 +20,13 @@ impl Panels {
     pub(super) fn open_appearance(&mut self, workspace: &mut Workspace, theme: bool) {
         self.cancel_overlay(workspace);
         let root = if theme { "theme" } else { "color_scheme" };
+        if theme {
+            // Classify on first use: compiling every installed theme is not
+            // worth doing on the startup path.
+            workspace
+                .appearance
+                .classify_themes(&mut workspace.themes, &workspace.settings);
+        }
         let current = workspace.editor().settings.string(root, "auto").to_owned();
         let resources = if theme {
             &workspace.appearance.themes
@@ -52,14 +59,23 @@ impl Panels {
                 path: resource.path.clone(),
             });
             if current == "auto" {
-                for (prefix, key) in if theme {
-                    [("Dark", "dark_theme"), ("Light", "light_theme")]
+                for (prefix, key, wants) in if theme {
+                    [
+                        ("Dark", "dark_theme", vel_theme::Appearance::Dark),
+                        ("Light", "light_theme", vel_theme::Appearance::Light),
+                    ]
                 } else {
                     [
-                        ("Dark", "dark_color_scheme"),
-                        ("Light", "light_color_scheme"),
+                        ("Dark", "dark_color_scheme", vel_theme::Appearance::Dark),
+                        ("Light", "light_color_scheme", vel_theme::Appearance::Light),
                     ]
                 } {
+                    // A light-only theme must not be offered for dark mode; doing so
+                    // writes it into `dark_theme` and the window turns light under a
+                    // dark system. Unclassified resources keep both choices.
+                    if theme && resource.appearance.is_some_and(|a| a != wants) {
+                        continue;
+                    }
                     rows.push(Row {
                         caption: UiText::tr_fmt(
                             if prefix == "Dark" {

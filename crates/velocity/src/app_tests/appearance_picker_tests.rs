@@ -831,3 +831,113 @@ fn commit_keeps_preview_visible_until_write_completes() {
         assert_eq!(a.workspace.editor().settings.get(root), Some(&selected));
     }
 }
+
+#[test]
+fn theme_rows_match_each_theme_appearance() {
+    let dir = profile();
+    let mut a = app("fixture", "Rust", Some(dir.path()));
+    named(&mut a, "select_theme", json!({}));
+    let rows: Vec<(&str, &str)> = a
+        .panels
+        .quick
+        .items
+        .iter()
+        .map(|item| (item.caption.as_str(), item.annotation.as_str()))
+        .collect();
+    assert!(rows.contains(&("Dark: Velocity (applies in Dark mode)", "dark_theme")));
+    assert!(rows.contains(&(
+        "Light: Velocity Light (applies in Light mode)",
+        "light_theme"
+    )));
+    // A light-only theme must not be offered as the dark-mode theme, and the
+    // dark theme must not be offered as the light-mode one.
+    assert!(!rows.iter().any(|(caption, key)| {
+        *key == "dark_theme" && caption.starts_with("Dark: Velocity Light ")
+    }));
+    assert!(!rows.iter().any(|(caption, key)| {
+        *key == "light_theme" && caption.starts_with("Light: Velocity (")
+    }));
+}
+
+#[test]
+fn fixed_light_theme_pairs_the_light_scheme_in_dark_mode() {
+    let dir = profile();
+    let mut a = app("fixture", "Rust", Some(dir.path()));
+    assert!(a.workspace.dark, "the test window starts in dark mode");
+    a.workspace.editor_mut().settings.set(
+        Layer::User,
+        "theme",
+        json!("Velocity Light.sublime-theme"),
+    );
+    a.workspace.set_appearance(true).unwrap();
+    assert_eq!(scheme(&a).name, "Velocity Light");
+
+    a.workspace
+        .editor_mut()
+        .settings
+        .set(Layer::User, "theme", json!("Velocity.sublime-theme"));
+    a.workspace.set_appearance(true).unwrap();
+    assert_eq!(scheme(&a).name, "Velocity Dark");
+}
+
+#[test]
+fn previewing_a_light_theme_recolors_the_editor_light() {
+    let dir = profile();
+    let mut a = app("fixture", "Rust", Some(dir.path()));
+    named(&mut a, "select_theme", json!({}));
+    choose(&mut a, "Velocity Light", "theme");
+    assert_eq!(scheme(&a).name, "Velocity Light");
+    key(&mut a, "escape");
+}
+
+#[test]
+fn one_dark_and_one_light_are_offered_for_their_own_mode() {
+    let dir = profile();
+    let mut a = app("fixture", "Rust", Some(dir.path()));
+    named(&mut a, "select_theme", json!({}));
+    let rows: Vec<(&str, &str)> = a
+        .panels
+        .quick
+        .items
+        .iter()
+        .map(|item| (item.caption.as_str(), item.annotation.as_str()))
+        .collect();
+    for row in [
+        ("One Dark", "theme"),
+        ("Dark: One Dark (applies in Dark mode)", "dark_theme"),
+        ("One Light", "theme"),
+        ("Light: One Light (applies in Light mode)", "light_theme"),
+    ] {
+        assert!(rows.contains(&row), "missing {row:?} in {rows:?}");
+    }
+    assert!(!rows.iter().any(|(caption, key)| {
+        *key == "light_theme" && caption.starts_with("Light: One Dark ")
+    }));
+    assert!(
+        !rows.iter().any(|(caption, key)| {
+            *key == "dark_theme" && caption.starts_with("Dark: One Light ")
+        })
+    );
+    let settings = a.workspace.settings.clone();
+    assert_eq!(
+        a.workspace
+            .themes
+            .appearance("One Dark.sublime-theme", &settings),
+        Some(vel_theme::Appearance::Dark)
+    );
+    assert_eq!(
+        a.workspace
+            .themes
+            .appearance("One Light.sublime-theme", &settings),
+        Some(vel_theme::Appearance::Light)
+    );
+
+    // The theme and the color scheme are separate settings; choosing a fixed
+    // theme keeps the automatic scheme on the theme's own appearance.
+    choose(&mut a, "One Light", "theme");
+    assert_eq!(scheme(&a).name, "Velocity Light");
+    key(&mut a, "escape");
+    named(&mut a, "select_theme", json!({}));
+    choose(&mut a, "One Dark", "theme");
+    assert_eq!(scheme(&a).name, "Velocity Dark");
+}

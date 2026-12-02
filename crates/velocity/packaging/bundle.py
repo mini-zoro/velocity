@@ -252,6 +252,8 @@ def validate(args):
                 "Packages/Default/Preferences.sublime-settings",
                 "Packages/Theme - Velocity/Velocity.sublime-theme",
                 "Packages/Color Scheme - Velocity/Velocity Dark.sublime-color-scheme",
+                "Packages/Theme - One/One Dark.sublime-theme",
+                "Packages/Color Scheme - One/One Light.sublime-color-scheme",
                 "Dictionaries/en_US/en_US.dic", "Dictionaries/en_US/en_US.aff",
                 "Dictionaries/en_US/LICENSE", "Dictionaries/en_US/PROVENANCE.json",
                 "LICENSES/Velocity-LICENSE",

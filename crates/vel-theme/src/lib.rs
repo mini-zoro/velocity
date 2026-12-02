@@ -51,6 +51,16 @@ pub enum Platform {
     Linux,
 }
 impl Platform {
+    /// The platform this binary runs on.
+    pub const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::Mac
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
     fn parse(s: &str) -> Result<Self, Error> {
         match s {
             "osx" => Ok(Self::Mac),
@@ -476,6 +486,27 @@ impl Theme {
         )
         .expect("validated original theme")
     }
+    /// Whether the theme paints a dark or light window.
+    ///
+    /// Reads the foreground of the `window` rule, which complete themes set.
+    /// Text meant for a dark surface is light gray even when its luminance is
+    /// only moderate (`#abb2bf` is 0.44), while text meant for a light surface
+    /// stays near 0.1. Themes that leave the foreground to the color scheme
+    /// return `None`.
+    pub fn appearance(&self) -> Option<Appearance> {
+        let window = Element::new("window", &[]);
+        let style = self.resolve(
+            ElementPath(&[window]),
+            &Settings::default(),
+            Platform::current(),
+        );
+        let foreground = style.color(&Property::Fg)?;
+        Some(if foreground.luminance() < 0.2 {
+            Appearance::Light
+        } else {
+            Appearance::Dark
+        })
+    }
     /// Number of compiled rules, useful for fixture coverage reports.
     pub fn rule_count(&self) -> usize {
         self.rules.len()
@@ -617,5 +648,31 @@ impl Resolver {
             bucket.len() - 1
         };
         &self.cache.get(&key).expect("inserted cache entry")[index].style
+    }
+}
+
+#[cfg(test)]
+mod appearance_tests {
+    use super::*;
+
+    #[test]
+    fn window_foreground_classifies_both_velocity_themes() {
+        for (choice, expected) in [
+            (Appearance::Dark, Appearance::Dark),
+            (Appearance::Light, Appearance::Light),
+        ] {
+            let theme = Theme::velocity(choice, &Palette::default());
+            assert_eq!(theme.appearance(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn theme_without_a_window_foreground_is_unclassified() {
+        let theme = Theme::parse(
+            r##"{"rules":[{"class":"sidebar_container","layer0.tint":"#112233"}]}"##,
+            &Palette::default(),
+        )
+        .unwrap();
+        assert_eq!(theme.appearance(), None);
     }
 }

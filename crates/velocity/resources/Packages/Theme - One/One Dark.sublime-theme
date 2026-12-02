@@ -1,0 +1,32 @@
+// Chrome for the One Dark palette. Colors from atom/one-dark-syntax (MIT).
+{
+  "extends": "Theme - Velocity/Velocity.sublime-theme",
+  "variables": {
+    "surface": "#282c34",
+    "overlay": "#2c313c",
+    "inset": "#21252b",
+    "fg": "#abb2bf",
+    "muted": "#5c6370",
+    "accent": "#61afef",
+    "line": "#21252b",
+    "border": "#3e4451",
+    "shadow": "#000000a0",
+    "green": "#98c379",
+    "amber": "#e5c07b",
+    "red": "#e06c75",
+    "violet": "#c678dd",
+    "teal": "#56b6c2",
+    "rose": "#e06c75",
+    "selected": "#3e4451",
+    "selected_focus": "#4b5263",
+    "focus": "#61afef",
+    "on_focus": "#ffffff",
+    "ring": "color(var(focus) a(0.5))",
+    "card_line": "#ffffff1f",
+    "card_shadow": "#00000070",
+    "popup_shadow": "#000000a0",
+    "wash": "#ffffff",
+    "divider": "#3b4048",
+    "tab_rule": "#3b4048"
+  }
+}

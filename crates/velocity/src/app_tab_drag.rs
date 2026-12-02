@@ -936,14 +936,11 @@ impl App {
         clip: Rect,
     ) {
         let settings = &self.workspace.editor().settings;
+        let dark = self.appearance_dark;
         let mut theme = self.workspace.themes.ui.borrow_mut();
         let mut attrs = ["selected", "focused", "dragging", "", "", ""];
         let mut n = 4;
-        attrs[3] = if self.workspace.dark {
-            "file_dark"
-        } else {
-            "file_light"
-        };
+        attrs[3] = if dark { "file_dark" } else { "file_light" };
         for (enabled, attr) in [(tab.dirty, "dirty"), (tab.transient, "transient")] {
             if enabled {
                 attrs[n] = attr;

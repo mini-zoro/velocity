@@ -54,6 +54,8 @@ Velocity.app/Contents/
     Packages/Default/                  original Velocity settings/keymaps/menu/snippets
     Packages/Theme - Velocity/         original themes, icons and design notes
     Packages/Color Scheme - Velocity/  original light/dark schemes and design notes
+    Packages/Theme - One/              One Dark / One Light chrome and their MIT license
+    Packages/Color Scheme - One/       One Dark / One Light editor palettes
     Dictionaries/en_US/                .aff/.dic, LICENSE and provenance
     LICENSES/                          Velocity and dependency notices, including MPL text
     build-info.json

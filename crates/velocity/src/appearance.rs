@@ -3,6 +3,7 @@ use super::Workspace;
 use std::{collections::BTreeMap, sync::Arc};
 use vel_color_scheme::ColorScheme;
 use vel_config::{Value, resources::Resources, settings::Layer};
+use vel_theme::Appearance;
 
 pub(crate) const KEYS: [&str; 6] = [
     "color_scheme",
@@ -16,6 +17,9 @@ pub(crate) const KEYS: [&str; 6] = [
 pub(crate) struct Resource {
     pub path: String,
     pub value: String,
+    /// Dark or light when the resource declares it; pickers then offer only
+    /// the matching per-mode choice. Unclassified resources keep both rows.
+    pub appearance: Option<Appearance>,
 }
 #[derive(Debug, Default)]
 pub(crate) struct Catalog {
@@ -71,6 +75,7 @@ impl Catalog {
                 catalog.schemes.push(Resource {
                     path: resource.path.clone(),
                     value,
+                    appearance: None,
                 });
             }
         }
@@ -80,10 +85,22 @@ impl Catalog {
                 catalog.themes.push(Resource {
                     path: resource.path.clone(),
                     value: name.into(),
+                    appearance: None,
                 });
             }
         }
         catalog
+    }
+    /// Compiles every listed theme once and records whether it paints a dark or
+    /// light window. Call after the theme set is published.
+    pub fn classify_themes(
+        &mut self,
+        themes: &mut crate::theme_ui::Themes,
+        settings: &vel_config::settings::Settings,
+    ) {
+        for resource in &mut self.themes {
+            resource.appearance = themes.appearance(&resource.value, settings);
+        }
     }
     fn scheme(&self, value: &str) -> Option<Result<Arc<ColorScheme>, String>> {
         self.compiled.get(value).cloned().or_else(|| {
@@ -197,10 +214,29 @@ impl Workspace {
             tab.language_settings_revision = tab.editor.settings.revision();
         }
     }
+    /// Whether chrome, and a scheme left on `auto`, should use dark colors.
+    ///
+    /// A theme chosen for one appearance keeps that appearance in both system
+    /// modes; otherwise the window would mix light content with dark chrome.
+    pub(crate) fn chrome_dark(&mut self) -> bool {
+        let settings = self.settings.clone();
+        self.chrome_dark_for(&settings)
+    }
+    pub(crate) fn chrome_dark_for(&mut self, settings: &vel_config::settings::Settings) -> bool {
+        let request = settings.string("theme", "auto").to_owned();
+        if request != "auto"
+            && let Some(appearance) = self.themes.appearance(&request, settings)
+        {
+            return appearance == Appearance::Dark;
+        }
+        self.dark
+    }
     fn recolor_appearance_at(&mut self, index: usize) {
+        let tab_settings = self.tabs[index].editor.settings.clone();
+        let dark = self.chrome_dark_for(&tab_settings);
         let tab = &mut self.tabs[index];
         let values = Value::Object(tab.editor.settings.effective());
-        let selected = vel_color_scheme::selected_scheme(&values, self.dark);
+        let selected = vel_color_scheme::selected_scheme(&values, dark);
         let name = selected.rsplit('/').next().unwrap_or(selected);
         let scheme = self
             .appearance
@@ -226,7 +262,8 @@ impl Workspace {
             self.recolor_appearance_at(index);
         }
         let settings = self.editor().settings.clone();
-        self.themes.select(&settings, self.dark)
+        let dark = self.chrome_dark_for(&settings);
+        self.themes.select(&settings, dark)
     }
     pub(crate) fn refresh_appearance(&mut self, index: usize) {
         if self.tabs[index].appearance_revision != self.appearance_revision {
@@ -257,18 +294,15 @@ impl Workspace {
                 .ok_or_else(|| format!("Unknown color scheme {value}"))??;
         } else if key.ends_with("theme") {
             let settings = self.editor().settings.clone();
+            let dark = if key.starts_with("dark_") {
+                true
+            } else if key.starts_with("light_") {
+                false
+            } else {
+                self.chrome_dark()
+            };
             self.themes
-                .validate_choice(
-                    value,
-                    &settings,
-                    if key.starts_with("dark_") {
-                        true
-                    } else if key.starts_with("light_") {
-                        false
-                    } else {
-                        self.dark
-                    },
-                )
+                .validate_choice(value, &settings, dark)
                 .map_err(|error| format!("{value}: {error}"))?;
         }
         let Some(mut preview) = self.appearance_preview.take() else {

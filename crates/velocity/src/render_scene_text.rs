@@ -275,6 +275,18 @@ pub(super) fn runs<'a>(name: &str, app: &App, root: &Path, scene: &'a Scene) -> 
     for tab in &app.workspace.tabs {
         labels.extend(words(&tab.name()).map(str::to_owned));
     }
+    // Installed themes and schemes are data, not chrome: their names and paths are
+    // painted verbatim in every language.
+    for resource in app
+        .workspace
+        .appearance
+        .themes
+        .iter()
+        .chain(app.workspace.appearance.schemes.iter())
+    {
+        labels.extend(words(&resource.value).map(str::to_owned));
+        labels.extend(words(&resource.path).map(str::to_owned));
+    }
     // Static fixture resources, query input, scope names, and command/setting keys
     // deliberately painted in development scenes. Keep this in step with fixtures.
     labels.extend(
