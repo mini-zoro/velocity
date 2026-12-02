@@ -1,4 +1,4 @@
-// Clear-only native lower bound, adapted from the MIT/Apache P0 floor.swift.
+// Clear-only native lower bound, adapted from the P0 floor.swift.
 // Unlike P0's console marks, record drawable.presentedTime as well as receipt.
 import AppKit
 import Metal

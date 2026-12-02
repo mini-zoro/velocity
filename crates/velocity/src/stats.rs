@@ -1,4 +1,4 @@
-//! Adapted from Velocity’s MIT OR Apache-2.0 P0 prototype.
+//! Adapted from Velocity’s P0 prototype.
 //! Deterministic statistics and benchmark scheduling, with no clocks or devices.
 use serde::Serialize;
 

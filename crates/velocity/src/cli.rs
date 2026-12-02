@@ -1,4 +1,4 @@
-//! Adapted from Velocity’s MIT OR Apache-2.0 P0 prototype.
+//! Adapted from Velocity’s P0 prototype.
 //! Small, dependency-free command-line parser; modes never require human interaction.
 use std::path::{Path, PathBuf};
 

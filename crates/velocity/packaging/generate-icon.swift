@@ -1,4 +1,4 @@
-// Original Velocity artwork, MIT OR Apache-2.0. No external images, fonts or artwork.
+// Original Velocity artwork, Apache-2.0. No external images, fonts or artwork.
 // A folded cyan V and two motion bars on an indigo rounded square.
 import AppKit
 

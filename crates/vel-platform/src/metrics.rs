@@ -1,5 +1,5 @@
 //! Headless kernel process clocks, resident size and physical footprint.
-//! Adapted from Velocity’s MIT OR Apache-2.0 macOS P0 prototype.
+//! Adapted from Velocity’s macOS P0 prototype.
 use std::time::SystemTime;
 #[cfg(any(target_os = "macos", windows))]
 use std::time::{Duration, UNIX_EPOCH};

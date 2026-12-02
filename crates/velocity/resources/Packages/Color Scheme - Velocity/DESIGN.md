@@ -1,6 +1,6 @@
 # Velocity palettes
 
-Original palettes and rule sets, MIT OR Apache-2.0. Designed from a blue-grey ink/paper pair:
+Original palettes and rule sets, Apache-2.0. Designed from a blue-grey ink/paper pair:
 Dark uses a quiet navy ground and bright mineral accents; Light uses white paper and darker
 versions of the same semantic colors. These are our own numeric palettes, not adaptations of
 another scheme. Comments stay readable and use italics; punctuation retains normal foreground

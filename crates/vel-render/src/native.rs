@@ -1,4 +1,4 @@
-//! CoreText discovery and bitmap fallback, adapted from the MIT/Apache P0 prototype.
+//! CoreText discovery and bitmap fallback, adapted from the P0 prototype.
 #[cfg(windows)]
 pub type NativeFont = vel_platform::fonts::FontDescriptor;
 

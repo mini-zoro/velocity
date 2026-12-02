@@ -1,4 +1,4 @@
-//! Adapted from Velocity’s MIT OR Apache-2.0 P0 prototype.
+//! Adapted from Velocity’s P0 prototype.
 //! JSONL output, startup milestones, and a bounded-run watchdog.
 use crate::cli::{Mode, Options};
 use serde::Serialize;

@@ -1,4 +1,4 @@
-//! Adapted from Velocity’s MIT OR Apache-2.0 P0 prototype.
+//! Adapted from Velocity’s P0 prototype.
 //! A deliberately small Rust-like, single-line lexer, independent of rendering.
 use std::ops::Range;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

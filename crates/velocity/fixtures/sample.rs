@@ -1,4 +1,4 @@
-// Velocity · native AppKit / wgpu demo (MIT OR Apache-2.0).
+// Velocity · native AppKit / wgpu demo (Apache-2.0).
 use std::sync::Arc;
 
 pub struct Document {
