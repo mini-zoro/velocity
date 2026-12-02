@@ -1,0 +1,47 @@
+name: CI scope
+
+on:
+  workflow_call:
+    outputs:
+      docs_only:
+        value: ${{ jobs.classify.outputs.docs_only }}
+
+permissions:
+  contents: read
+
+jobs:
+  classify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v5
+        id: checkout
+        continue-on-error: true
+        with:
+          # Pull request checkout is the merge commit. Its first parent is the base.
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check whether only documentation changed
+        id: diff
+        if: steps.checkout.outcome == 'success'
+        shell: bash
+        run: |
+          changed="$RUNNER_TEMP/velocity-ci-changed-files"
+          # Show both paths of a rename so moving code into docs still runs CI.
+          if ! git diff --no-renames --name-only -z HEAD^1 HEAD -- > "$changed"; then
+            echo '::warning::Could not read the PR diff. Running full CI.'
+            exit 0
+          fi
+          if [[ ! -s "$changed" ]]; then
+            exit 0
+          fi
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              README.md|README.zh-CN.md|CONTRIBUTING.md|docs/*.md|docs/images/*.png) ;;
+              *) exit 0 ;;
+            esac
+          done < "$changed"
+          echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+          echo 'Only documentation changed. Skipping native checks.' >> "$GITHUB_STEP_SUMMARY"
