@@ -1052,8 +1052,8 @@ impl App {
         }
         if retain_close && !project_hot_exit {
             // Publish the latest text, then keep the window's dirty documents as
-            // detached drafts. The next launch restores them; closing a file that
-            // already has a path never forces a save.
+            // detached drafts. The next launch restores them, so closing a file
+            // that already has a path never forces a save.
             let staged = self.checkpoint_reason(false, true).and_then(|()| {
                 let mut sessions = self.sessions.borrow_mut();
                 sessions.flush()?;
