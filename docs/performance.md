@@ -23,8 +23,6 @@ Sublime application or profile is needed for any command here.
 From the repository root, in a fresh shell:
 
 ```sh
-git submodule update --init third_party/sublime-packages
-
 run=$(mktemp -d "${TMPDIR:-/tmp}/velocity-perf.XXXXXX")
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
@@ -338,8 +336,8 @@ not exercise a native window.
 ## Startup and presentation
 
 Use `perf_startup` for model and first-scene work, and the GUI workflow's
-`suite=startup` for actual window and content visibility. `startup_packages=true`
-builds both sides with the public syntax packages. [`startup.swift`](../scripts/e2e/startup.swift)
+`suite=startup` for actual window and content visibility. Both sides include the
+vendored syntax packages. [`startup.swift`](../scripts/e2e/startup.swift)
 compares the first visible pixels and first frame that matches the final frame;
 read the milestones for window creation, first content, highlighting and the
 end of the startup wait. Neither a window-list entry nor a rendered offscreen PNG
