@@ -13,7 +13,7 @@
   <a href="https://github.com/mini-zoro/velocity/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mini-zoro/velocity/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/mini-zoro/velocity/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/mini-zoro/velocity?sort=semver"></a>
   <img alt="Platforms: macOS 14+ and Windows 10/11" src="https://img.shields.io/badge/platform-macOS%2014%2B%20%7C%20Windows%2010%2F11-6e40c9">
-  <a href="#license"><img alt="License: MIT or Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
 </p>
 
 <p align="center">
@@ -32,11 +32,6 @@
     <img alt="Velocity editing a Rust project, with the folder tree and Git status in the side bar" src="docs/images/velocity-light.png" width="860">
   </picture>
 </p>
-
-> [!NOTE]
-> **Early release (0.1).** Velocity is daily-usable on macOS. The Windows x64 build is built,
-> tested and packaged by CI, but it has not yet been tried on a Windows desktop; see
-> [docs/windows-port.md](docs/windows-port.md).
 
 ## Highlights
 
@@ -146,10 +141,9 @@ public information only.
 
 ## License
 
-Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or the
-[MIT license](LICENSE-MIT), at your option. Unless you explicitly state otherwise, any
-contribution intentionally submitted for inclusion in the work by you, as defined in the
-Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
+Licensed under the [Apache License, Version 2.0](LICENSE). Unless you explicitly state
+otherwise, any contribution intentionally submitted for inclusion in the work by you shall be
+licensed as above, without any additional terms or conditions.
 
 Velocity is an independent project. It is not affiliated with, endorsed by, or derived from the
 source code of Sublime HQ Pty Ltd. "Sublime Text" is a trademark of its owner and is used here

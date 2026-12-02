@@ -13,7 +13,7 @@
   <a href="https://github.com/mini-zoro/velocity/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mini-zoro/velocity/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/mini-zoro/velocity/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/mini-zoro/velocity?sort=semver"></a>
   <img alt="平台：macOS 14+ 与 Windows 10/11" src="https://img.shields.io/badge/platform-macOS%2014%2B%20%7C%20Windows%2010%2F11-6e40c9">
-  <a href="#许可证"><img alt="许可证：MIT 或 Apache-2.0" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue"></a>
+  <a href="LICENSE"><img alt="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
 </p>
 
 <p align="center">
@@ -32,10 +32,6 @@
     <img alt="Velocity 正在编辑一个 Rust 项目，侧边栏显示文件树和 Git 状态" src="docs/images/velocity-light.png" width="860">
   </picture>
 </p>
-
-> [!NOTE]
-> **早期版本（0.1）。** macOS 版已经可以日常使用。Windows x64 版由 CI 构建、测试和打包，
-> 但还没有在真实的 Windows 电脑上试用过，详见 [docs/windows-port.md](docs/windows-port.md)。
 
 ## 亮点
 
@@ -142,9 +138,8 @@ cargo test --workspace
 
 ## 许可证
 
-可任选 [Apache License 2.0](LICENSE-APACHE) 或 [MIT 许可证](LICENSE-MIT)。除非你另有明确声明，
-你有意提交并被纳入本项目的任何贡献（按 Apache-2.0 许可证的定义）都将按上述方式双重授权，
-不附加任何其他条款或条件。
+采用 [Apache License 2.0](LICENSE) 授权。除非你另有明确声明，你有意提交并被纳入本项目的任何贡献
+都将按同一许可证授权，不附加任何其他条款或条件。
 
 Velocity 是独立项目，与 Sublime HQ Pty Ltd 没有关联，未获其认可，也不源自其源代码。
 “Sublime Text”是其所有者的商标，此处仅用于说明兼容性。

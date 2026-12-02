@@ -1,6 +1,6 @@
 # vel-render
 
-Velocity's wgpu 30.0.2 Metal renderer, MIT OR Apache-2.0. Font discovery, bitmap
+Velocity's wgpu 30.0.2 Metal renderer, Apache-2.0. Font discovery, bitmap
 fallback, raster plumbing and deferred timestamps are adapted from the repository's
 P0 prototype, under the same license.
 Scene types, page cache and native integration are product implementations.

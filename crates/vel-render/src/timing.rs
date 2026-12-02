@@ -1,4 +1,4 @@
-//! Deferred GPU timestamp readback, adapted from the MIT/Apache P0 prototype.
+//! Deferred GPU timestamp readback, adapted from the P0 prototype.
 use std::{sync::mpsc, time::Duration};
 pub(crate) const MAX_MEASURED_FRAMES: u32 = 600;
 #[derive(Debug)]

@@ -1,4 +1,4 @@
-//! Adapted from Velocity’s MIT OR Apache-2.0 P0 prototype.
+//! Adapted from Velocity’s P0 prototype.
 //! Menlo's ASCII fast path, lazy system fallbacks, swash shaping and rasterization.
 use crate::{native, typography::WideAdvances};
 use serde_json::{Value, json};

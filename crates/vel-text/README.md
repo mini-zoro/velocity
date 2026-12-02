@@ -1,7 +1,7 @@
 # vel-text
 
 Velocity 的持久化 UTF-8 文本存储。自行实现 B-tree；不包装其他 rope。
-许可证随 workspace：MIT OR Apache-2.0。性能结果及未达标项见 [PERF.md](PERF.md)。
+许可证随 workspace：Apache-2.0。性能结果及未达标项见 [PERF.md](PERF.md)。
 
 ```rust
 use vel_text::{Edit, PointUtf16, Text};

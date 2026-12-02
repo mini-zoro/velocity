@@ -1,7 +1,7 @@
 # vel-git
 
 Read-only Git discovery, status, folder aggregation and HEAD/index blobs using pure Rust gix.
-Engine code: MIT OR Apache-2.0. No commit/stage/index write APIs; gix's index-stat suggestions
+Engine code: Apache-2.0. No commit/stage/index write APIs; gix's index-stat suggestions
 are deliberately never written back. Rename tracking is disabled: renames appear as deletion
 plus addition. Linked worktrees and unborn/detached HEAD are supported. Symlink paths retain
 Git's repository-relative meaning; raw path bytes and blob bytes are preserved.

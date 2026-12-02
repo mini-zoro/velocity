@@ -1,7 +1,7 @@
 # vel-diff
 
 Incremental LF line diffs over vel-text snapshots, with histogram anchors, gutter hunks,
-navigation, UTF-8 inline diffs and transaction-ready revert plans. MIT OR Apache-2.0.
+navigation, UTF-8 inline diffs and transaction-ready revert plans. Apache-2.0.
 Initial/reference-reset work belongs on the analysis worker. Each change re-diffs separate
 changed windows expanded through existing hunks to unchanged context. It never tokenizes an
 unchanged tail. An edit inside a large existing hunk can require re-diffing that whole hunk.

@@ -179,8 +179,7 @@ def assemble(args):
     copy_tree(repo / "crates/velocity/resources", resources)
     copy_tree(repo / "crates/vel-spell/dictionaries/en_US", resources / "Dictionaries/en_US")
     copy_tree(repo / "crates/vel-spell/LICENSES", resources / "LICENSES/vel-spell")
-    for license_name in ["LICENSE-MIT", "LICENSE-APACHE"]:
-        shutil.copy2(repo / license_name, resources / "LICENSES" / ("Velocity-" + license_name))
+    shutil.copy2(repo / "LICENSE", resources / "LICENSES/Velocity-LICENSE")
     shutil.copy2(repo / "crates/velocity/fixtures/ime-and-unicode.rs", resources / "ime-and-unicode.rs")
     info = {"version": version, "architectures": args.architectures.split(),
             "revision": args.revision, "source_date_epoch": int(args.epoch)}
@@ -255,7 +254,7 @@ def validate(args):
                 "Packages/Color Scheme - Velocity/Velocity Dark.sublime-color-scheme",
                 "Dictionaries/en_US/en_US.dic", "Dictionaries/en_US/en_US.aff",
                 "Dictionaries/en_US/LICENSE", "Dictionaries/en_US/PROVENANCE.json",
-                "LICENSES/Velocity-LICENSE-MIT", "LICENSES/Velocity-LICENSE-APACHE",
+                "LICENSES/Velocity-LICENSE",
                 "LICENSES/vel-spell/NOTICE.md", "LICENSES/vel-spell/spellbook-MPL-2.0.txt"]
     for name in required:
         assert (resources / name).stat().st_size > 0, name

@@ -1,7 +1,7 @@
 # vel-buffer
 
 Velocity 的共享文档与视图编辑模型，依赖自研 `vel-text`，不包含 UI、语法或像素布局。
-许可证：MIT OR Apache-2.0。仅参考本轮 spec 与 [公开 API 文档](https://www.sublimetext.com/docs/api_reference.html)，
+许可证：Apache-2.0。仅参考本轮 spec 与 [公开 API 文档](https://www.sublimetext.com/docs/api_reference.html)，
 未读取随编辑器分发的代码或二进制。未核实的语义集中列于 [BEHAVIOR.md](BEHAVIOR.md)。
 
 ```rust

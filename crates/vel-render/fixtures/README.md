@@ -1,5 +1,5 @@
 `ligature-fixture.ttf` is an original, deliberately simple test font under the repository's
-MIT OR Apache-2.0 license. Its glyphs are rectangles, not artwork copied from another font.
+Apache-2.0 license. Its glyphs are rectangles, not artwork copied from another font.
 `generate.py` rebuilds it with fontTools. GSUB defines `liga`, `calt` and `ss01`; tests load
 it directly without installation or a system font service. Fira Code, when supplied through
 `VELOCITY_LIGATURE_FONT`, is an external timing input and is not bundled here.

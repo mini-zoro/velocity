@@ -1,6 +1,6 @@
 # vel-platform
 
-Native AppKit platform layer for Velocity (MIT OR Apache-2.0). Requires macOS 14+;
+Native AppKit platform layer for Velocity (Apache-2.0). Requires macOS 14+;
 non-macOS builds expose the coordinate/input API and an unsupported-platform stub.
 No winit, raw-window-handle window creation, renderer dependency or vel-buffer dependency.
 

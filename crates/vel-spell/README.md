@@ -6,7 +6,7 @@ in `dictionaries/en_US/LICENSE`, also available as `ENGLISH_LICENSE` for binary 
 `PROVENANCE.json` pins the exact upstream revision, URLs, SHA-256 hashes and sizes. Dictionary
 terms include Kevin Atkinson's permission notice, public-domain components, Princeton WordNet,
 VarCon and Geoff Kuenning's BSD-style notice (advertising clause removed with permission).
-Keep the entire license/credits file with redistribution. Engine code is MIT OR Apache-2.0.
+Keep the entire license/credits file with redistribution. Engine code is Apache-2.0.
 
 ```rust
 use vel_buffer::ChangeId;
@@ -48,7 +48,7 @@ words. Ignore/add matching uses Unicode lowercase. These are explicit local choi
 black-box golden tests, not claims of observed editor behavior.
 
 The spellbook 0.4.2 library dependency is MPL-2.0, separately from the dictionary and this
-crate's MIT OR Apache-2.0 code. Its full license and exact-source notice are included in
+crate's Apache-2.0 code. Its full license and exact-source notice are included in
 `LICENSES/`; retain these when packaging the dependency.
 
 Current measurements and gates: [docs/performance.md](../../docs/performance.md).

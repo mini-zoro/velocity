@@ -1,6 +1,6 @@
 # velocity
 
-The Velocity application. MIT OR Apache-2.0; macOS 14+ and Windows 10/11.
+The Velocity application. Apache-2.0; macOS 14+ and Windows 10/11.
 Native acceptance checks are listed in [docs/manual-checks.md](../../docs/manual-checks.md).
 
 ```sh

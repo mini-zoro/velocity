@@ -11,7 +11,7 @@ Velocity re-implements the *behavior* of Sublime Text from public information on
 - Files published under a permissive license, notably
   [sublimehq/Packages](https://github.com/sublimehq/Packages) (syntax definitions, syntax tests,
   tmPreferences) — keep their license notices.
-- Any open-source project whose license is compatible with MIT OR Apache-2.0 (e.g. syntect,
+- Any open-source project whose license is compatible with Apache-2.0 (e.g. syntect,
   ropey, crop, Zed's MIT/Apache crates) — credit the source when adapting code.
 
 **Not allowed**

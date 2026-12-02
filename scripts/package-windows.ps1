@@ -93,7 +93,7 @@ try {
     Copy-ResourceTree 'third_party/sublime-packages' (Join-Path $resources 'Syntaxes') -LanguageCorpus
     Copy-ResourceTree 'crates/vel-spell/dictionaries/en_US' (Join-Path $resources 'Dictionaries/en_US')
     Copy-ResourceTree 'crates/vel-spell/LICENSES' (Join-Path $resources 'LICENSES/vel-spell')
-    Copy-Item -LiteralPath 'LICENSE-MIT', 'LICENSE-APACHE' -Destination (Join-Path $resources 'LICENSES')
+    Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $resources 'LICENSES/Velocity-LICENSE')
     Copy-Item -LiteralPath 'crates/velocity/fixtures/ime-and-unicode.rs' -Destination $resources
     Copy-Item -LiteralPath (Join-Path $packaging 'README-Windows.txt') -Destination $payload
     $revision = git rev-parse HEAD
@@ -114,7 +114,7 @@ try {
             'Resources/Packages/Color Scheme - Velocity/Velocity Dark.sublime-color-scheme',
             'Resources/Syntaxes/LICENSE', 'Resources/Syntaxes/Rust/Rust.sublime-syntax',
             'Resources/Dictionaries/en_US/LICENSE', 'Resources/LICENSES/vel-spell/NOTICE.md',
-            'Resources/LICENSES/LICENSE-MIT', 'Resources/LICENSES/LICENSE-APACHE'
+            'Resources/LICENSES/Velocity-LICENSE'
         )) {
             $entry = $archive.GetEntry("Velocity/$item")
             if ($null -eq $entry -or $entry.Length -eq 0) { throw "ZIP is missing $item" }
