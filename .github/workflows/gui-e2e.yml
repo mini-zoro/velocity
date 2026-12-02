@@ -4,13 +4,16 @@ name: GUI end-to-end
 # first-click activation, background launch. Every run starts with the capability
 # probe and only runs the scenarios that probe shows the runner supports.
 #
-# Not a required check: it never gates a merge. auto-release.yml calls it on the
-# commit it is about to publish, so a release needs it green.
+# PR runs provide feedback. The Release workflow requires this suite to pass on
+# the tagged commit before building installers.
 on:
   pull_request:
-    paths-ignore:
-      - "docs/**"
   workflow_call:
+    inputs:
+      release:
+        description: "Require the probe and scenario steps to complete for a release"
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       suite:
@@ -58,15 +61,21 @@ on:
 
 concurrency:
   # Manual runs of different suites or runners on one branch do not cancel each other.
-  group: gui-e2e-${{ github.workflow }}-${{ github.ref }}-${{ inputs.suite || 'auto' }}-${{ inputs.runner || 'macos-15' }}
-  cancel-in-progress: true
+  group: gui-e2e-${{ github.workflow }}-${{ github.ref }}-${{ inputs.suite || 'auto' }}-${{ inputs.runner || 'macos-15' }}-${{ inputs.release && 'release' || 'check' }}
+  cancel-in-progress: ${{ !inputs.release }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  scope:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/ci-scope.yml
+
   gui:
     name: gui e2e (${{ inputs.runner || 'macos-15' }} arm64)
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
     runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 75
     steps:
@@ -108,12 +117,21 @@ jobs:
       # Pinyin selection, screencapture). Also decides which scenarios run below.
       - name: Probe runner capabilities
         if: inputs.suite != 'scenarios' && inputs.suite != 'startup' && inputs.suite != 'tabdrag' && inputs.suite != 'memory' && inputs.suite != 'bundle'
-        continue-on-error: true
-        run: scripts/e2e/run.sh probe
+        continue-on-error: ${{ !inputs.release }}
+        env:
+          RELEASE_GATE: ${{ inputs.release }}
+        run: |
+          scripts/e2e/run.sh probe
+          # FAIL can describe unavailable capabilities. Require a completed probe.
+          if [[ "$RELEASE_GATE" == true ]] &&
+             ! grep -qE '^SUMMARY \[probe\] (PASS|FAIL) ' "$RUNNER_TEMP/e2e/work/results/probe.log"; then
+            echo '::error::The GUI capability probe did not complete.'
+            exit 1
+          fi
 
       - name: Scenarios (probe-gated)
         if: github.event_name == 'pull_request' || (inputs.suite != 'probe' && inputs.suite != 'startup' && inputs.suite != 'tabdrag' && inputs.suite != 'memory' && inputs.suite != 'bundle')
-        continue-on-error: true
+        continue-on-error: ${{ !inputs.release }}
         run: scripts/e2e/run.sh scenarios
 
       # Before/after numbers from one runner (startup or tab drag). The same checkout
@@ -165,7 +183,7 @@ jobs:
       # binaries read the same packages) and runs both builds interleaved.
       - name: Memory gate
         if: inputs.suite != 'probe' && inputs.suite != 'startup' && inputs.suite != 'tabdrag' && inputs.suite != 'bundle'
-        continue-on-error: true
+        continue-on-error: ${{ !inputs.release }}
         env:
           COMPARE_REF: ${{ inputs.memory_compare_ref }}
           E2E_MEMORY_DIAG: ${{ inputs.memory_diagnostics && '1' || '' }}
@@ -233,11 +251,12 @@ jobs:
         if: always()
         run: scripts/e2e/run.sh summary
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         # Always: a passing run still needs its AX dumps and screenshots to be checked.
         if: always()
         with:
           name: gui-e2e-artifacts
+          overwrite: true
           path: |
             ${{ runner.temp }}/e2e/artifacts
             ${{ runner.temp }}/e2e/work/results

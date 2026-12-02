@@ -1,11 +1,8 @@
 #!/bin/sh
 # usage: scripts/release.sh <x.y.z>
 #
-# Opens the PR that releases Velocity <x.y.z>: it bumps the workspace version on a
-# fresh branch from origin/main and asks GitHub to merge it once the required
-# checks pass. After the merge, .github/workflows/auto-release.yml waits for main's
-# CI and the GUI end-to-end suite on that commit, then builds, signs and publishes
-# the release. Nothing is published if any of those fail.
+# Opens a version PR from origin/main. After merging, follow docs/releases.md
+# to check the merge commit, tag it and review the release draft.
 set -eu
 
 version=${1:-}
@@ -56,6 +53,5 @@ git diff --stat
 git commit -q -am "Version $version"
 git push -q -u origin "$branch"
 gh pr create --head "$branch" --base main --title "Version $version" \
-  --body "Releases Velocity $version. After this merges, the Auto release workflow waits for main's CI and the GUI end-to-end suite on the merge commit, then builds, signs and publishes \`v$version\`."
-gh pr merge "$branch" --auto --merge
-echo "Opened the release PR for $version; it merges when the required checks pass."
+  --body "Prepares Velocity $version. After the PR merges and macOS and Windows CI pass on the merge commit, tag that commit as \`v$version\`. The Release workflow checks GUI end-to-end and builds a draft for manual publication."
+echo "Opened the version PR for $version. See docs/releases.md for the remaining steps."

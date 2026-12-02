@@ -4,24 +4,88 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
-  # auto-release.yml calls this for a version merged to main; the release then
-  # creates the tag at the calling commit.
-  workflow_call:
-    inputs:
-      tag:
-        description: Version tag to create at the calling commit and publish
-        type: string
-        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: Verify tagged release commit
+    if: github.event_name == 'push' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      commit: ${{ steps.check.outputs.commit }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check version, merged PR and main CI
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          commit=$(git rev-parse HEAD)
+          workspace_version() {
+            python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["workspace"]["package"]["version"])'
+          }
+          version=$(workspace_version < Cargo.toml)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME must match the workspace version v$version."
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$commit" origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME must point to a commit on main."
+            exit 1
+          fi
+          previous_version=$(git show "$commit^:Cargo.toml" | workspace_version)
+          if [[ "$previous_version" == "$version" ]]; then
+            echo "::error::Tag the merge commit that bumped the workspace version to $version."
+            exit 1
+          fi
+          if ! gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$commit/pulls?per_page=100" \
+            --jq '.[]' | jq -se --arg sha "$commit" \
+              'any(.[]; .base.ref == "main" and .merged_at != null and .merge_commit_sha == $sha)' >/dev/null; then
+            echo "::error::The tagged commit must be the merge commit of a PR into main."
+            exit 1
+          fi
+          for workflow in ci.yml windows.yml; do
+            result=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+              -f branch=main -f event=push -f head_sha="$commit" -F per_page=1 \
+              --jq '.workflow_runs[0] | .conclusion // .status // "missing"')
+            if [[ "$result" != success ]]; then
+              echo "::error::$workflow on main for $commit is $result. Wait for a passing run, then rerun Release for this tag."
+              exit 1
+            fi
+          done
+          printf 'commit=%s\nversion=%s\n' "$commit" "$version" >> "$GITHUB_OUTPUT"
+
+  gui:
+    name: Release GUI checks
+    needs: verify
+    uses: ./.github/workflows/gui-e2e.yml
+    with:
+      release: true
+
   macos:
     name: macOS universal app and DMG
+    needs: gui
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.gui.result == 'success') }}
     runs-on: macos-15
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@v5
         with:
@@ -33,7 +97,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build and validate (ad hoc signed)
         run: scripts/package-macos.sh target/release-artifacts
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: velocity-macos
           path: |
@@ -41,13 +105,14 @@ jobs:
             target/release-artifacts/*.dmg
             target/release-artifacts/SHA256SUMS
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   windows:
     name: Windows x64 ZIP and installer
+    needs: gui
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.gui.result == 'success') }}
     runs-on: windows-2022
-    permissions:
-      contents: read
     env:
       CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
     steps:
@@ -61,52 +126,59 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build and validate unsigned packages
         run: ./scripts/package-windows.ps1 -OutputDirectory target/windows-artifacts
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: velocity-windows
           path: |
             target/windows-artifacts/Velocity-*-windows-x64.zip
             target/windows-artifacts/Velocity-*-windows-x64-setup.exe
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
-  publish:
-    name: GitHub Release
-    # Only a pushed version tag or auto-release publishes; a manual run just builds
-    # the artifacts above.
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag
-    needs: [macos, windows]
+  draft:
+    name: Draft GitHub Release
+    if: github.event_name == 'push'
+    needs: [verify, macos, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
         with:
-          # Only the packages built above: when auto-release calls this workflow the
-          # run also holds the GUI end-to-end artifacts.
-          pattern: velocity-*
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: velocity-macos
           path: dist
-          merge-multiple: true
-      - name: Check that the tag names the packaged version
+      - uses: actions/download-artifact@v7
+        with:
+          name: velocity-windows
+          path: dist
+      - name: Verify packages and combine checksums
         env:
-          TAG: ${{ inputs.tag || github.ref_name }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        shell: bash
         run: |
-          set -euo pipefail
-          version=${TAG#v}
-          ls dist
-          for platform in universal windows-x64; do
-            if ! ls dist | grep -q -- "^Velocity-${version}-${platform}"; then
-              echo "::error::tag $TAG does not match the packaged version (no Velocity-${version}-${platform}* asset); bump the workspace version first"
+          cd dist
+          rm -f SHA256SUMS
+          assets=(
+            "Velocity-$VERSION-universal.app.zip"
+            "Velocity-$VERSION-universal.dmg"
+            "Velocity-$VERSION-windows-x64.zip"
+            "Velocity-$VERSION-windows-x64-setup.exe"
+          )
+          downloaded=(*)
+          if (( ${#downloaded[@]} != ${#assets[@]} )); then
+            echo '::error::Expected exactly four release packages.'
+            exit 1
+          fi
+          for asset in "${assets[@]}"; do
+            if [[ ! -s "$asset" ]]; then
+              echo "::error::Missing or empty release asset: $asset"
               exit 1
             fi
           done
-      - name: Combine checksums
-        run: |
-          set -euo pipefail
-          cd dist
-          rm -f SHA256SUMS
-          assets=(*)
           sha256sum -- "${assets[@]}" | LC_ALL=C sort -k2 > SHA256SUMS
           cat SHA256SUMS
       - name: Sign the release checksums
@@ -115,7 +187,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "$VELOCITY_UPDATE_SIGNING_KEY" ]]; then
-            echo '::error::VELOCITY_UPDATE_SIGNING_KEY is required to publish a release'
+            echo '::error::VELOCITY_UPDATE_SIGNING_KEY is required to sign the release draft'
             exit 1
           fi
           umask 077
@@ -129,11 +201,32 @@ jobs:
             exit 1
           fi
           sh scripts/update-signing.sh sign "$key" dist/SHA256SUMS dist/SHA256SUMS.sig
-      - name: Create the release
+      - name: Create or update the draft release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag || github.ref_name }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+        shell: bash
         run: |
+          tag=$GITHUB_REF_NAME
+          ref="refs/tags/$tag"
+          refs=$(git ls-remote --exit-code origin "$ref" "$ref^{}")
+          remote_commit=$(awk -v peeled="$ref^{}" '$2 == peeled { print $1; found=1 } NR == 1 { first=$1 } END { if (!found) print first }' <<< "$refs")
+          if [[ "$remote_commit" != "$COMMIT" ]]; then
+            echo "::error::Tag $tag no longer points to the verified commit $COMMIT."
+            exit 1
+          fi
+
+          existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[]' \
+            | jq -sc --arg tag "$tag" 'map(select(.tag_name == $tag)) | first // null')
+          if [[ "$existing" != null ]]; then
+            if ! jq -e '.draft' <<< "$existing" >/dev/null; then
+              echo "::error::Release $tag is already published."
+              exit 1
+            fi
+            gh release upload "$tag" dist/* --clobber
+            exit 0
+          fi
+
           cat > notes.md <<'NOTES'
           ## Install
 
@@ -157,7 +250,5 @@ jobs:
           `SHA256SUMS.sig` is Velocity's detached Ed25519 signature over `SHA256SUMS`.
           After verifying the signature, check downloads with `shasum -a 256 -c SHA256SUMS`.
           NOTES
-          # --target only matters when the tag does not exist yet (auto-release);
-          # a pushed tag keeps the commit it names.
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "Velocity $TAG" \
-            --target "$GITHUB_SHA" --notes-file notes.md --generate-notes
+          gh release create "$tag" dist/* \
+            --draft --verify-tag --title "Velocity $tag" --notes-file notes.md --generate-notes
