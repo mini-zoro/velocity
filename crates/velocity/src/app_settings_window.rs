@@ -250,11 +250,8 @@ impl App {
             self.workspace.apply_user_preference(&key, value);
         }
         self.workspace.sync_ui_language();
-        if let Err(e) = self
-            .workspace
-            .themes
-            .select(&self.workspace.settings, self.workspace.dark)
-        {
+        let dark = self.workspace.chrome_dark();
+        if let Err(e) = self.workspace.themes.select(&self.workspace.settings, dark) {
             self.workspace.messages.push(e);
         }
         true

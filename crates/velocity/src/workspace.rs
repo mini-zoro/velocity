@@ -1463,6 +1463,38 @@ impl Configuration {
                 PathBuf::from("<embedded>"),
             );
         }
+        for (package, name, source) in [
+            (
+                "Theme - One",
+                "One Dark.sublime-theme",
+                include_str!("../resources/Packages/Theme - One/One Dark.sublime-theme"),
+            ),
+            (
+                "Theme - One",
+                "One Light.sublime-theme",
+                include_str!("../resources/Packages/Theme - One/One Light.sublime-theme"),
+            ),
+            (
+                "Color Scheme - One",
+                "One Dark.sublime-color-scheme",
+                include_str!(
+                    "../resources/Packages/Color Scheme - One/One Dark.sublime-color-scheme"
+                ),
+            ),
+            (
+                "Color Scheme - One",
+                "One Light.sublime-color-scheme",
+                include_str!(
+                    "../resources/Packages/Color Scheme - One/One Light.sublime-color-scheme"
+                ),
+            ),
+        ] {
+            resources.insert(
+                &format!("Packages/{package}/{name}"),
+                source.as_bytes().to_vec(),
+                PathBuf::from("<embedded>"),
+            );
+        }
         for &(path, bytes) in crate::ui_language::SHIPPED {
             resources.insert_embedded(path, bytes, PathBuf::from("<embedded>"));
         }
@@ -4345,7 +4377,8 @@ impl Workspace {
                     self.resource_reports.append(&mut config.resource_reports);
                     self.settings_diagnostics = Some(config.settings_diagnostics);
                     self.themes = crate::theme_ui::Themes::publish(config.themes);
-                    if let Err(e) = self.themes.select(&config.settings, self.dark) {
+                    let chrome = self.chrome_dark_for(&config.settings);
+                    if let Err(e) = self.themes.select(&config.settings, chrome) {
                         self.messages.push(e);
                     }
                     self.resource_revision = self.resource_revision.wrapping_add(1);
@@ -4504,7 +4537,8 @@ impl Workspace {
     }
     pub fn set_appearance(&mut self, dark: bool) -> Result<(), String> {
         self.dark = dark;
-        if let Err(e) = self.themes.select(&self.settings, dark) {
+        let chrome = self.chrome_dark();
+        if let Err(e) = self.themes.select(&self.settings, chrome) {
             self.messages.push(e);
         }
         for index in 0..self.tabs.len() {
@@ -4528,6 +4562,8 @@ impl Workspace {
                 self.data_dir.as_ref().map(|d| d.join("Packages")),
             );
         }
+        let tab_settings = self.tabs[index].editor.settings.clone();
+        let dark = self.chrome_dark_for(&tab_settings);
         let tab = &mut self.tabs[index];
         tab.editor.theme = self.themes.ui.clone();
         tab.editor.translations = self.translations.clone();
@@ -4612,7 +4648,7 @@ impl Workspace {
         }
         tab.editor.sync();
         let settings = Value::Object(tab.editor.settings.effective());
-        let selected = vel_color_scheme::selected_scheme(&settings, self.dark);
+        let selected = vel_color_scheme::selected_scheme(&settings, dark);
         let basename = selected.rsplit('/').next().unwrap_or(selected);
         let scheme = self
             .schemes

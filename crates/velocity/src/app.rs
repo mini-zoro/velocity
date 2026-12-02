@@ -210,6 +210,8 @@ pub struct App {
     content_scanout: Option<Instant>,
     highlighted_scanout: Option<Instant>,
     language_warmed: bool,
+    /// Chrome appearance for this frame, following a theme chosen for one mode.
+    appearance_dark: bool,
     window_focused: bool,
     caret_observed: Option<CommandState>,
     caret_deadline: Option<Instant>,
@@ -480,6 +482,7 @@ impl App {
             content_scanout: None,
             highlighted_scanout: None,
             language_warmed: false,
+            appearance_dark: true,
             window_focused: true,
             caret_observed: None,
             caret_deadline: None,
@@ -4557,6 +4560,10 @@ impl App {
 
     // A native draw alone does not need the deferred services before scanout.
     fn render_scene(&mut self) -> vel_render::scene::Scene {
+        // A theme chosen for one appearance paints the editor, file icons and
+        // status bar in that appearance even when the system disagrees.
+        self.appearance_dark = self.workspace.chrome_dark();
+        let dark = self.appearance_dark;
         if self.workspace.settings_page.is_none() {
             self.sync_active_view();
             self.observe_caret_input(Instant::now());
@@ -4576,11 +4583,15 @@ impl App {
         if self.workspace.settings_page.is_some() {
             return self.settings_scene();
         }
-        let settings = &self.workspace.tabs[self.workspace.active].editor.settings;
-        if let Err(e) = self.workspace.themes.select(settings, self.workspace.dark) {
+        let settings = self.workspace.tabs[self.workspace.active]
+            .editor
+            .settings
+            .clone();
+        let chrome = self.workspace.chrome_dark_for(&settings);
+        if let Err(e) = self.workspace.themes.select(&settings, chrome) {
             self.workspace.messages.push(e);
         }
-        self.panels.ui_scale = vel_ui::theme::ui_scale(settings);
+        self.panels.ui_scale = vel_ui::theme::ui_scale(&settings);
         let interactive = matches!(
             self.options.mode,
             Mode::Interactive | Mode::Panels | Mode::ThemeUi
@@ -4796,7 +4807,7 @@ impl App {
                     width: rect.width,
                     height: rect.height,
                 };
-                view.appearance = if self.workspace.dark {
+                view.appearance = if dark {
                     Appearance::Dark
                 } else {
                     Appearance::Light
@@ -5050,11 +5061,7 @@ impl App {
                             }
                         }
                     }
-                    attrs[n] = if self.workspace.dark {
-                        "file_dark"
-                    } else {
-                        "file_light"
-                    };
+                    attrs[n] = if dark { "file_dark" } else { "file_light" };
                     n += 1;
                     let path = [
                         bar_path[0],
@@ -5178,7 +5185,7 @@ impl App {
                                     y: baseline,
                                 },
                             ),
-                            self.workspace.dark,
+                            dark,
                             s,
                         );
                     } else {

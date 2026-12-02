@@ -148,6 +148,9 @@ Ltd, in `third_party/sublime-packages`. That copy is unmodified and keeps its ow
 permits copying, modification, sale and distribution. See [NOTICE](NOTICE) for the pinned
 revision and the full attribution.
 
+The bundled One Dark and One Light themes use the One Dark and One Light color palettes by the
+Atom contributors, under the MIT license; see [NOTICE](NOTICE).
+
 The editor itself is an independent reimplementation. Sublime Text, its bundled `Default` package,
 themes, color schemes, icons and artwork are not part of this repository and are not used.
 

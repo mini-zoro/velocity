@@ -144,6 +144,9 @@ Velocity 在 `third_party/sublime-packages` 中附带 Sublime HQ Pty Ltd 的公�
 该副本未经修改，并保留其原有许可；该许可允许复制、修改、出售和分发。钉定的版本和完整的
 署名信息见 [NOTICE](NOTICE)。
 
+内置的 One Dark 和 One Light 主题使用 Atom 贡献者的 One Dark / One Light 配色，MIT 许可；
+详见 [NOTICE](NOTICE)。
+
 编辑器本身是独立实现。Sublime Text、它自带的 `Default` 包、主题、配色方案、图标和美术资源
 都不在本仓库中，也没有被使用。
 

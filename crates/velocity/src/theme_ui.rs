@@ -351,6 +351,20 @@ impl Themes {
         error.map_or(Ok(()), Err)
     }
     /// Validates a picker entry without changing the selected UI theme.
+    /// The appearance a theme was authored for, compiled with a standard scheme palette.
+    /// Themes whose window foreground is unknown return `None`.
+    pub(crate) fn appearance(&mut self, name: &str, settings: &Settings) -> Option<Appearance> {
+        let values = vel_config::Value::Object(settings.effective());
+        let scheme = vel_color_scheme::selected_scheme(&values, true).to_owned();
+        let palette = self
+            .palettes
+            .get(scheme.rsplit('/').next().unwrap_or(&scheme))
+            .cloned()
+            .unwrap_or_default();
+        self.compile_choice(name, true, &scheme, &palette)
+            .ok()
+            .and_then(|(theme, _)| theme.appearance())
+    }
     pub(crate) fn validate_choice(
         &mut self,
         name: &str,

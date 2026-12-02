@@ -64,6 +64,7 @@ impl App {
     pub(super) fn settings_scene(&mut self) -> vel_render::scene::Scene {
         let mut page = self.workspace.settings_page.take().unwrap();
         page.refresh(&self.workspace);
+        let dark = self.workspace.chrome_dark();
         let mut scene = {
             let mut theme = self.workspace.themes.ui.borrow_mut();
             theme.begin_frame(Instant::now());
@@ -72,7 +73,7 @@ impl App {
                 &self.workspace.settings,
                 &self.workspace.translations,
                 self.window_size,
-                self.workspace.dark,
+                dark,
                 self.window_focused && self.panels.overlay.is_none(),
             )
         };
