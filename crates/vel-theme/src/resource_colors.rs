@@ -1,5 +1,4 @@
-//! Every compiled color property, including the sheet modifier; refreshed for the round-1
-//! design audit (docs/design/ui-audit-r1.md).
+//! Tests for compiled color properties, including the sheet modifier.
 use super::*;
 
 #[test]

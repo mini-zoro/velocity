@@ -7444,12 +7444,10 @@ fn install_application_rows(entries: &mut Vec<MenuEntry>, tr: &vel_i18n::Transla
 /// wait for a real frame (they check the display status instead).
 const INTERACTIVE_SCANOUT_WAIT: Duration = Duration::from_secs(1);
 /// How long an interactive window keeps re-presenting its first frame for a positive
-/// presentation time once it presented on a visible display tick. Healthy sessions
-/// report one 134–152 ms after the first present (docs/performance.md): the drawable
-/// right after ordering in is often dropped, and the re-presents cover that. Sessions
-/// that never time drawables (screen sharing, remote control, CI's virtual display,
-/// and every launch on the 2026-11-28 macOS 26 trace) used to wait the full second
-/// before services, CLI commands and restored windows started.
+/// presentation time after presenting on a visible display tick. Re-presenting covers
+/// drawables dropped around order-in. A bounded wait lets services, CLI commands and
+/// restored windows start even when the display does not report presentation times
+/// (docs/performance.md).
 const INTERACTIVE_PRESENTED_WAIT: Duration = Duration::from_millis(250);
 /// How long the first frame of an interactive window waits for the highlighting of
 /// its rows; a slower grammar shows plain text and the startup wait swaps in the

@@ -76,7 +76,7 @@ Velocity 会自己检查新版本，并用 `SHA256SUMS` 和它的 Ed25519 签名
 
 ## 性能
 
-除特别注明外，均在 Apple M1 Pro 上测量。测量方法和历史数据见
+除特别注明外，均在 Apple M1 Pro 上测量。测量方法见
 [docs/performance.md](docs/performance.md)。
 
 | 指标 | 结果 |

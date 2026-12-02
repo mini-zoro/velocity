@@ -1378,7 +1378,7 @@ fn r26_tabs(fixture: &Fixture, dark: bool, rounded: bool, left: bool) -> Result<
     Ok(app)
 }
 
-/// Five synthetic tabs for the divider study in `docs/design/tab-dividers-*`: the
+/// Five synthetic tabs for the divider comparison scenes: the
 /// first and fourth are modified and the third is selected; the `-hover` variants
 /// rest the pointer on the second (see `after_layout`). The side bar is hidden so the
 /// strip starts at the window's left edge.

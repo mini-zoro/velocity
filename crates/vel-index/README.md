@@ -88,7 +88,7 @@ posting chains; completion queries gather context counts once before scanning wo
 location and n-gram arrays use stable allocation chunks, and spelling storage uses bounded
 chunks, avoiding allocator-retained growth copies at million-symbol scale.
 
-Current measurements are in [docs/performance.md](../../docs/performance.md). To reproduce:
+To test and benchmark indexing independently of the editor:
 
 ```sh
 cargo test --release -p vel-index

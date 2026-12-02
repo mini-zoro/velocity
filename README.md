@@ -79,7 +79,7 @@ its Ed25519 signature; see [release updates](docs/releases.md).
 
 ## Performance
 
-Measured on an Apple M1 Pro unless noted. Methods and history are in
+Measured on an Apple M1 Pro unless noted. Methods are in
 [docs/performance.md](docs/performance.md).
 
 | Measure | Result |

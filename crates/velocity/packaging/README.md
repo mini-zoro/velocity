@@ -106,7 +106,7 @@ language. The extension never writes the file. It opens the request in its conta
 with running-app substitution disabled. Velocity accepts only a single absolute `dir`
 argument from the Apple-event audit token of that bundle's exact extension executable.
 Unauthenticated links, including direct opens from a browser or Terminal, do not create files.
-See [native checks](../../../docs/manual-checks.md#finder-new-text-file-round-45).
+Verify the Finder action and rejection of unauthenticated links on a real Mac.
 
 DMGs use a read-only HFS+ filesystem built by DiscRecording (`hdiutil makehybrid -hfs`), then
 UDZO compression. The root contains only the app and `Applications -> /Applications`.
