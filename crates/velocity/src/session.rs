@@ -147,6 +147,29 @@ pub(crate) fn forget_layout(workbench: &mut vel_ui::workbench::Workbench) -> Res
     }
     Ok(())
 }
+/// PluginKit's election for the Finder extension, or undecided when the
+/// user (or macOS) has never made a choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FinderElection {
+    #[default]
+    Undecided,
+    Enabled,
+    Disabled,
+}
+
+/// The launch query and the one-time Finder extension prompt.
+#[derive(Debug, Default)]
+pub(crate) struct FinderState {
+    pub(crate) checked: bool,
+    pub(crate) running: bool,
+    pub(crate) election: FinderElection,
+    pub(crate) worker: Option<std::sync::mpsc::Receiver<FinderElection>>,
+    /// The launch prompt is due and has not been answered this session.
+    pub(crate) ask: bool,
+    /// The preference value already applied, so the toggle is not replayed.
+    pub(crate) applied: Option<bool>,
+}
+
 #[derive(Debug)]
 pub struct Sessions {
     pub restored: Session,
@@ -160,6 +183,7 @@ pub struct Sessions {
     system_recent_enabled: Option<bool>,
     pub messages: Vec<String>,
     pub(crate) updates: Option<crate::updates::Updates>,
+    pub(crate) finder: FinderState,
     pub(crate) problems: crate::problems::Problems,
     windows: BTreeMap<u64, (Window, Vec<Document>)>,
     departures: departures::Journal,
@@ -299,6 +323,7 @@ impl Sessions {
             system_recent_enabled: None,
             messages,
             updates: None,
+            finder: FinderState::default(),
             problems: Default::default(),
             windows: BTreeMap::new(),
             departures,

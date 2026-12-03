@@ -73,6 +73,7 @@
   "find_regex_highlight_matches_max_size": {"effect": "immediate"},
   "find_scroll_highlights_limit": {"effect": "immediate"},
   "find_selected_text": {"effect": "immediate"},
+  "finder_new_text_file": {"effect": "immediate"},
   "fold_buttons": {"effect": "immediate"},
   "fold_include_trailing_newline": {"effect": "immediate"},
   "fold_style": {"effect": "immediate"},

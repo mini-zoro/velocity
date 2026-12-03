@@ -246,9 +246,16 @@ impl App {
         if updates.is_empty() {
             return false;
         }
+        let mut finder = false;
         for (key, value) in updates {
+            finder |= key == "finder_new_text_file";
             self.workspace.apply_user_preference(&key, value);
         }
+        #[cfg(target_os = "macos")]
+        if finder {
+            self.apply_finder_preference();
+        }
+        let _ = finder;
         self.workspace.sync_ui_language();
         let dark = self.workspace.chrome_dark();
         if let Err(e) = self.workspace.themes.select(&self.workspace.settings, dark) {

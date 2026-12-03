@@ -28,23 +28,24 @@ impl App {
         changed
     }
 
-    pub(super) fn show_pending_update_prompt(&mut self, window: &WindowHandle) {
+    /// Returns whether a dialog was shown, so later prompts can wait their turn.
+    pub(super) fn show_pending_update_prompt(&mut self, window: &WindowHandle) -> bool {
         if !self.startup_done
             || self.options.mode != Mode::Interactive
             || self.settings_window
             || window.is_closed()
         {
-            return;
+            return false;
         }
         let automatic_enabled = self.workspace.global_bool("update_check", true);
         let (source, explicit_window) = {
             let sessions = self.sessions.borrow();
             let Some(updates) = sessions.updates.as_ref() else {
-                return;
+                return false;
             };
             let Some(source) = updates.pending_prompt(automatic_enabled) else {
                 self.update_prompt_quiet_since = None;
-                return;
+                return false;
             };
             let explicit_window = source
                 .explicit()
@@ -82,13 +83,15 @@ impl App {
             self.session_id,
             |dialog| dialog.show(&self.workspace.translations, window),
         );
-        if let Some(url) = result {
-            self.update_prompt_quiet_since = None;
-            if let Some(url) = url {
-                self.run_named(Some(window), "open_url", &json!({"url": url}));
-            }
-            window.request_frame();
+        let Some(url) = result else {
+            return false;
+        };
+        self.update_prompt_quiet_since = None;
+        if let Some(url) = url {
+            self.run_named(Some(window), "open_url", &json!({"url": url}));
         }
+        window.request_frame();
+        true
     }
 
     pub(super) fn prompt_context(
