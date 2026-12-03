@@ -3423,7 +3423,11 @@ impl App {
         if matches!(name, "enable_finder_new_file" | "disable_finder_new_file") {
             #[cfg(target_os = "macos")]
             if window.is_some() {
-                self.set_finder_new_text_file_enabled(name == "enable_finder_new_file");
+                let enabled = name == "enable_finder_new_file";
+                self.sessions.borrow_mut().finder.applied = Some(enabled);
+                self.set_finder_new_text_file_enabled(enabled);
+                self.workspace
+                    .set_user_preference("finder_new_text_file", json!(enabled))?;
             }
             return Ok(());
         }
@@ -6284,6 +6288,8 @@ impl AppHandler for App {
                 if self.poll_updates(w) {
                     w.request_frame();
                 }
+                #[cfg(target_os = "macos")]
+                self.poll_finder_extension(w);
             }
             if self.poll_problem_ui(w) {
                 w.request_frame();
@@ -6309,8 +6315,12 @@ impl AppHandler for App {
         self.poll_updates(w);
     }
     fn on_idle_prompt(&mut self, w: &WindowHandle) {
-        if !self.show_pending_problem_prompt(w) && !self.conflicts_precede_update() {
-            self.show_pending_update_prompt(w);
+        if !self.show_pending_problem_prompt(w)
+            && !self.conflicts_precede_update()
+            && !self.show_pending_update_prompt(w)
+        {
+            #[cfg(target_os = "macos")]
+            self.show_pending_finder_prompt(w);
         }
     }
     fn memory_guard_document_bytes(&self) -> Option<u64> {

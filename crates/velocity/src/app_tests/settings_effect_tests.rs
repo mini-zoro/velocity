@@ -14,7 +14,7 @@ const DEFAULTS: &str =
 const NEXT_WINDOW_TRANSITION: &[&str] = &["use_simple_full_screen"];
 // These drive a background worker or native policy only; toggling them changes neither
 // the scene nor an operation the sweep can run, and the reference says what they gate.
-const BACKGROUND_ONLY: &[&str] = &["update_check"];
+const BACKGROUND_ONLY: &[&str] = &["update_check", "finder_new_text_file"];
 const SOURCE: &str = "// glorfword is intentionally misspelled\nfn brace() {\n\tcall(some_really_long_argument, other_argument);\n\tif ready {\n\t\tcall(1);\n\t}\n}\n\n[<x>]\n// \u{200b}\u{00a0}\u{202e}\u{202c}\u{7}\n";
 
 /// Pinned to lane C's reference: its --check independently regenerates these

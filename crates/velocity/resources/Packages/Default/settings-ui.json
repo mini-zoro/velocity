@@ -242,6 +242,7 @@
   "auto_hide_status_bar": {"group": "appearance", "control": "bool", "name": "Auto-Hide Status Bar", "description": "Hide the status bar while typing in the editor; show it again on pointer activity."},
   "show_project_first": {"group": "appearance", "control": "bool", "name": "Project Name First", "description": "Put the project name before the file name in the window title."},
   "click_through": {"group": "appearance", "control": "bool", "name": "Click Through Inactive Windows", "description": "Let the first click also act in a Velocity window it activates on macOS."},
+  "finder_new_text_file": {"group": "files", "control": "bool", "name": "Finder New Text File", "description": "Show \u201cNew Text File\u201d in the Finder context menu by enabling the bundled Finder extension on macOS. Turning it off removes the menu item."},
   "hide_pointer_while_typing": {"group": "appearance", "control": "bool", "name": "Hide Pointer While Typing", "description": "Hide the mouse pointer after typing in the editor until it moves."},
   "set_unsaved_view_name_for_syntax": {"group": "files", "control": "bool", "name": "Name Unsaved Syntax Tabs", "description": "Allow automatic first-line titles in unsaved buffers with a syntax other than plain text."},
   "selection_description_column_type": {"group": "appearance", "control": "enum", "choices": ["display","character","utf16","byte"], "name": "Status Bar Column Units", "description": "Count tab-expanded columns, characters, UTF-16 units, or bytes in the status bar."},
