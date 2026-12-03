@@ -113,7 +113,7 @@
     "Velocity could not save or read its update state.": "Velocity 无法读取或保存更新状态。",
     "Automatically Check for Updates": "自动检查更新",
     "Automatically check for updates": "自动检查更新",
-    "Check GitHub for new stable Velocity releases once a day. Manual checks are always available.": "每天在 GitHub 上检查 Velocity 的新稳定版本。仍可随时手动检查。",
+    "Check GitHub for new stable Velocity releases at launch and every two hours. Manual checks are always available.": "启动时以及每隔两小时在 GitHub 上检查 Velocity 的新稳定版本。仍可随时手动检查。",
     "Add Folder…": "添加文件夹…",
     "Add Selection on Next Line": "在下一行添加选区",
     "Add Selection on Previous Line": "在上一行添加选区",
