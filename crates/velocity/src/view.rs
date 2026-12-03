@@ -2843,18 +2843,12 @@ impl View {
             .current
             .as_ref()
             .filter(|p| p.identity.1.0 == e.revision && e.marked.is_none());
-        let gutter_hunks = if e.preferences.gutter
-            && e.settings
-                .get("mini_diff")
-                .is_none_or(|value| value != false)
-        {
-            if let Some(p) = publication {
-                &*p.hunks
-            } else if e.display_preserves_line_positions() {
-                annotations.gutter_hunks(&e.buffer)
-            } else {
-                &[]
-            }
+        let gutter_hunks: &[_] = if !e.preferences.gutter {
+            &[]
+        } else if let Some(p) = publication {
+            &p.hunks
+        } else if e.display_preserves_line_positions() {
+            annotations.gutter_hunks(&e.buffer)
         } else {
             &[]
         };
