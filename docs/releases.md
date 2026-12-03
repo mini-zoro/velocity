@@ -3,7 +3,10 @@
 Velocity checks the public GitHub `releases/latest` endpoint for newer stable
 versions. It sends `User-Agent: Velocity/<version>` and a cached ETag, without
 accounts, cookies or telemetry. Automatic checks run on an existing idle tick no
-earlier than 30 seconds after launch and at most once per 24 hours. Turn off
+earlier than 30 seconds after launch, then every two hours. An available update
+opens a dialog at launch; **Later** keeps the notice but does not open the dialog
+again for that version until the next launch, and **Skip This Version** persists.
+Turn off
 **Settings › General › Automatically check for updates** to leave only manual
 checks. **Later** dismisses the notice. **Skip This Version** persists in the
 profile's `Updates/check.json`.

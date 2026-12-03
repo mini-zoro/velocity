@@ -14,14 +14,10 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const PROMPT_IDLE: Duration = Duration::from_millis(1500);
 const INPUT_IDLE: Duration = Duration::from_secs(3);
-const REPROMPT_AFTER: Duration = Duration::from_secs(20 * 60 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PromptSource {
-    Automatic {
-        checked_at: SystemTime,
-        last_prompted: Option<SystemTime>,
-    },
+    Automatic,
     Manual,
     InstallFailure,
     Recovered,
@@ -81,19 +77,6 @@ fn prompt_allowed(source: PromptSource, context: PromptContext) -> bool {
         && context.unobstructed()
         && context.quiet_for >= PROMPT_IDLE
         && context.since_input.is_none_or(|age| age >= INPUT_IDLE)
-        && prompt_due(source)
-}
-
-fn prompt_due(source: PromptSource) -> bool {
-    match source {
-        PromptSource::Automatic {
-            checked_at,
-            last_prompted: Some(last),
-        } => checked_at
-            .duration_since(last)
-            .is_ok_and(|age| age >= REPROMPT_AFTER),
-        _ => true,
-    }
 }
 
 #[derive(Debug)]
@@ -189,6 +172,12 @@ pub(crate) struct Updates {
     prompt_claimed: bool,
     explicit_window: Option<u64>,
     stage_restart: bool,
+    /// The first automatic check after launch ignores the persisted interval.
+    first_check: bool,
+    /// The launch check offers its prompt even when an earlier session dismissed it.
+    launch_prompt: bool,
+    /// The version already prompted in this session; later checks stay quiet for it.
+    prompted_version: Option<String>,
     #[cfg(test)]
     stage_fixture: Option<Reason>,
 }
@@ -217,6 +206,9 @@ impl Updates {
             prompt_claimed: false,
             explicit_window: None,
             stage_restart: false,
+            first_check: true,
+            launch_prompt: true,
+            prompted_version: None,
             #[cfg(test)]
             stage_fixture: None,
         }
@@ -229,8 +221,22 @@ impl Updates {
     }
 
     fn show_result(&mut self, notice: Notice, source: PromptSource) {
+        let offered = notice.offer().map(|offer| offer.version.to_string());
+        let allow = match source {
+            PromptSource::Automatic => {
+                let launch = self.launch_prompt;
+                self.launch_prompt = false;
+                // Every session offers the launch prompt again. Later checks in
+                // the same session speak up only for a version not yet shown.
+                launch
+                    || offered
+                        .as_ref()
+                        .is_some_and(|version| self.prompted_version.as_ref() != Some(version))
+            }
+            _ => true,
+        };
         self.set(Some(notice));
-        self.pending = prompt_due(source).then_some(source);
+        self.pending = allow.then_some(source);
     }
 
     pub fn pending_prompt(&self, automatic: bool) -> Option<PromptSource> {
@@ -266,6 +272,11 @@ impl Updates {
             }
             _ => return None,
         };
+        if source == PromptSource::Automatic
+            && let Some(offer) = self.notice.as_ref().and_then(Notice::offer)
+        {
+            self.prompted_version = Some(offer.version.to_string());
+        }
         if source != PromptSource::Recovered {
             self.pending = None;
         }
@@ -348,6 +359,7 @@ impl Updates {
             return;
         }
         let data = self.data.clone();
+        let force = !manual && self.first_check;
         if manual {
             self.set(Some(Notice::Checking));
         }
@@ -355,7 +367,13 @@ impl Updates {
             let now = SystemTime::now();
             let mut state = State::load(&data);
             let result = Client::new(VERSION, Platform::current())
-                .and_then(|client| client.check(&data, &mut state, now, manual))
+                .and_then(|client| {
+                    if force {
+                        client.check_forced(&data, &mut state, now, manual)
+                    } else {
+                        client.check(&data, &mut state, now, manual)
+                    }
+                })
                 .map(|outcome| match outcome {
                     Outcome::NotDue => Checked::NotDue,
                     Outcome::Current => Checked::Current,
@@ -370,10 +388,7 @@ impl Updates {
                         let source = if manual {
                             PromptSource::Manual
                         } else {
-                            PromptSource::Automatic {
-                                checked_at: now,
-                                last_prompted: state.prompted_at(&offer.version),
-                            }
+                            PromptSource::Automatic
                         };
                         Checked::Available(Box::new(Notice::Available(offer, install)), source)
                     }
@@ -391,6 +406,7 @@ impl Updates {
                 self.show_result(Notice::Error(Reason::State, None), PromptSource::Manual);
             }
         }
+        self.first_check = false;
     }
 
     pub fn restart_from(&mut self, window: u64) {
@@ -626,10 +642,7 @@ impl Updates {
                         if manual {
                             PromptSource::Manual
                         } else {
-                            PromptSource::Automatic {
-                                checked_at: SystemTime::now(),
-                                last_prompted: None,
-                            }
+                            PromptSource::Automatic
                         },
                     )
                 })
@@ -665,11 +678,7 @@ mod tests {
 
     #[test]
     fn automatic_update_prompt_gates_and_manual_exceptions() {
-        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let auto = PromptSource::Automatic {
-            checked_at: now,
-            last_prompted: None,
-        };
+        let auto = PromptSource::Automatic;
         let idle = ready();
         assert!(prompt_allowed(auto, idle));
         assert!(prompt_allowed(PromptSource::Recovered, idle));
@@ -749,19 +758,51 @@ mod tests {
     }
 
     #[test]
-    fn only_a_new_automatic_check_can_reprompt_after_twenty_hours() {
-        let last = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let auto = |checked_at| PromptSource::Automatic {
-            checked_at,
-            last_prompted: Some(last),
-        };
-        assert!(!prompt_allowed(auto(last), ready()));
-        assert!(!prompt_allowed(
-            auto(last + REPROMPT_AFTER - Duration::from_secs(1)),
-            ready()
+    fn a_launch_prompts_per_session_and_one_version_prompts_once() {
+        let data = tempfile::tempdir().unwrap();
+        let mut updates = Updates::new(data.path().into(), Instant::now(), None, false);
+        let offer = Offer::test_offer("9.0.0", "notes");
+        updates.fixture_checked(
+            false,
+            Ok(Some(Notice::Available(
+                offer.clone(),
+                Err(Reason::ManualInstall),
+            ))),
+        );
+        updates.poll(true, Instant::now());
+        let prompt = updates.claim_prompt(ready()).expect("launch prompt");
+        updates.finish_prompt(prompt, 1, 1);
+
+        // The two-hour check finds the same version: the session stays quiet.
+        updates.fixture_checked(
+            false,
+            Ok(Some(Notice::Available(offer, Err(Reason::ManualInstall)))),
+        );
+        updates.poll(true, Instant::now());
+        assert!(updates.claim_prompt(ready()).is_none());
+
+        // A newer release prompts again without a restart.
+        let newer = Offer::test_offer("9.1.0", "notes");
+        updates.fixture_checked(
+            false,
+            Ok(Some(Notice::Available(newer, Err(Reason::ManualInstall)))),
+        );
+        updates.poll(true, Instant::now());
+        let prompt = updates.claim_prompt(ready()).expect("newer version prompt");
+        updates.finish_prompt(prompt, 1, 1);
+
+        // A new session offers its launch prompt again for an already shown version.
+        let mut next_session = Updates::new(data.path().into(), Instant::now(), None, false);
+        let offer = Offer::test_offer("9.0.0", "notes");
+        next_session.fixture_checked(
+            false,
+            Ok(Some(Notice::Available(offer, Err(Reason::ManualInstall)))),
+        );
+        next_session.poll(true, Instant::now());
+        assert!(matches!(
+            next_session.claim_prompt(ready()),
+            Some(Prompt::Available(..))
         ));
-        assert!(prompt_allowed(auto(last + REPROMPT_AFTER), ready()));
-        assert!(prompt_allowed(auto(last + CHECK_INTERVAL), ready()));
     }
 
     #[test]

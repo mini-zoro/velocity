@@ -8,7 +8,8 @@ use std::{
 };
 use vel_packages::https::{HttpsClient, Response};
 
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often an automatic check runs after the launch check.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 const REPO: &str = "mini-zoro/velocity";
 const API: &str = "https://api.github.com/repos/mini-zoro/velocity/releases/latest";
 const METADATA_LIMIT: u64 = 1024 * 1024;
@@ -214,7 +215,31 @@ impl Client {
         now: SystemTime,
         manual: bool,
     ) -> Result<Outcome> {
-        if !manual && !state.due_in(now).is_zero() {
+        self.check_inner(data, state, now, manual, false)
+    }
+
+    /// Checks even when the persisted interval has not elapsed. The first
+    /// automatic check after launch uses this so every new session looks for
+    /// updates, while later checks respect the interval.
+    pub fn check_forced(
+        &self,
+        data: &Path,
+        state: &mut State,
+        now: SystemTime,
+        manual: bool,
+    ) -> Result<Outcome> {
+        self.check_inner(data, state, now, manual, true)
+    }
+
+    fn check_inner(
+        &self,
+        data: &Path,
+        state: &mut State,
+        now: SystemTime,
+        manual: bool,
+        force: bool,
+    ) -> Result<Outcome> {
+        if !manual && !force && !state.due_in(now).is_zero() {
             return Ok(Outcome::NotDue);
         }
         state.last_check = Some(timestamp(now));
