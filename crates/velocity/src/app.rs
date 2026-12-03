@@ -974,7 +974,7 @@ impl App {
         let staged = {
             let mut sessions = self.sessions.borrow_mut();
             sessions.flush()?;
-            sessions.stage_departure(self.session_id, retain, layout)?
+            sessions.stage_departure(self.session_id, retain, layout, false)?
         };
         if let Err(error) = switch(self) {
             if let Some(path) = staged
@@ -1050,14 +1050,14 @@ impl App {
         if !retain_close && !self.can_close_many(window, &indices) {
             return false;
         }
-        if retain_close && !project_hot_exit {
+        if retain_close {
             // Publish the latest text, then keep the window's dirty documents as
             // detached drafts. The next launch restores them, so closing a file
             // that already has a path never forces a save.
             let staged = self.checkpoint_reason(false, true).and_then(|()| {
                 let mut sessions = self.sessions.borrow_mut();
                 sessions.flush()?;
-                sessions.stage_departure(self.session_id, true, policy.remember_layout)
+                sessions.stage_departure(self.session_id, true, policy.remember_layout, true)
             });
             if let Err(error) = staged {
                 self.data_loss_error(
@@ -6249,9 +6249,16 @@ impl AppHandler for App {
         self.finder_new_text_file(window, directory);
     }
     fn on_reopen(&mut self, w: &WindowHandle) {
-        if self.options.mode == Mode::Interactive
-            && let Err(error) = self.open_native_window(w, None, None, false)
-        {
+        if self.options.mode != Mode::Interactive {
+            return;
+        }
+        // A window closed with unsaved buffers in this process reopens with them.
+        let draft = self.sessions.borrow_mut().take_reopen_draft();
+        let restored = draft.as_ref().map(|(window, _)| window.clone());
+        if let Some((_, documents)) = draft {
+            self.sessions.borrow_mut().restored.documents = documents;
+        }
+        if let Err(error) = self.open_native_window(w, restored, None, false) {
             self.named_error(Some(w), &error);
         }
     }

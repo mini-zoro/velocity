@@ -527,3 +527,54 @@ fn restore_queues_one_window_per_snapshot_and_routes_file_requests_before_it_ope
     client.join().unwrap();
     assert_eq!(profile.borrow().test_snapshot().windows.len(), 3);
 }
+
+#[test]
+fn closing_a_window_keeps_a_draft_for_a_dock_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let profile = sessions(root);
+    let mut a = app(root, &profile, None);
+    a.run_named(None, "insert", &json!({"characters":"dock reopen text"}));
+    assert!(a.prepare_window_close(None));
+    let (window, documents) = profile
+        .borrow_mut()
+        .take_reopen_draft()
+        .expect("the closed window is kept for reopen");
+    assert_eq!(window.sheets.len(), 1);
+    assert_eq!(
+        documents[0]
+            .history
+            .as_ref()
+            .unwrap()
+            .current_text()
+            .unwrap(),
+        "dock reopen text"
+    );
+    assert!(profile.borrow_mut().take_reopen_draft().is_none());
+}
+
+#[test]
+fn closing_a_project_window_keeps_a_draft_for_a_dock_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let profile = sessions(root);
+    let project = root.join("saved.sublime-project");
+    fs::write(&project, "{}").unwrap();
+    let mut a = app(root, &profile, Some(project));
+    a.run_named(None, "insert", &json!({"characters":"project dock text"}));
+    assert!(a.prepare_window_close(None));
+    let (_, documents) = profile
+        .borrow_mut()
+        .take_reopen_draft()
+        .expect("the closed project window is kept for reopen");
+    assert!(
+        documents[0]
+            .history
+            .as_ref()
+            .unwrap()
+            .current_text()
+            .unwrap()
+            .to_string()
+            .contains("project dock text")
+    );
+}
