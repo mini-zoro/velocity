@@ -218,6 +218,8 @@ impl OwnedMenu {
         if menu.is_null() {
             return None;
         }
+        // SAFETY: MENUINFO is plain data; all-zero is a valid starting value
+        // before the fields below are filled in.
         let mut info: MENUINFO = unsafe { zeroed() };
         info.cbSize = size_of::<MENUINFO>() as u32;
         info.fMask = MIM_BACKGROUND;
@@ -250,6 +252,8 @@ impl Skin {
         let palette = menu_skin::menu_palette(dark, background);
         // SAFETY: A solid brush is a plain GDI object owned by this skin.
         let brush = unsafe { CreateSolidBrush(colorref(palette.background)) };
+        // SAFETY: NONCLIENTMETRICSW is plain data; zeroed is valid until the
+        // system call fills it.
         let mut metrics: NONCLIENTMETRICSW = unsafe { zeroed() };
         metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
         // SAFETY: The buffer is a NONCLIENTMETRICSW of the size passed in.
@@ -354,6 +358,8 @@ fn insert(
     key: usize,
 ) -> bool {
     let mut text = wide(label);
+    // SAFETY: MENUITEMINFOW is plain data; all-zero is a valid starting value
+    // before the fields below are filled in.
     let mut info: MENUITEMINFOW = unsafe { zeroed() };
     info.cbSize = size_of::<MENUITEMINFOW>() as u32;
     info.fMask = MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_DATA;
@@ -845,6 +851,7 @@ impl Host {
 /// # Safety
 /// `hdc` is a live DC; `text` is NUL-terminated.
 unsafe fn extent(hdc: HDC, text: &[u16], flags: u32) -> (i32, i32) {
+    // SAFETY: RECT is plain data; DrawTextW writes the measured size into it.
     let mut rect: RECT = unsafe { zeroed() };
     // SAFETY: DT_CALCRECT only measures into the local rectangle.
     unsafe {
