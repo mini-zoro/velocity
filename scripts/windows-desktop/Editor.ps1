@@ -275,21 +275,32 @@ function Test-Menus {
             # let the window settle and reopen the popup if it disappears.
             Start-Sleep -Milliseconds 600
             $dark = $null
-            for ($attempt = 0; $attempt -lt 4 -and -not $dark; $attempt++) {
-                $opened = Open-TopMenu $window 0 'F'
+            $trace = [Collections.Generic.List[string]]::new()
+            for ($attempt = 0; $attempt -lt 5 -and -not $dark; $attempt++) {
+                $opened = if ($attempt -lt 4) {
+                    Open-TopMenu $window 0 'F'
+                } else {
+                    Open-TopMenu $window 0 'F' -MouseOnly
+                }
                 try {
+                    $bar = [VelocityDesktop.Native]::MenuBar($window)
+                    $branch = [VelocityDesktop.Native]::GetSubMenu($bar, 0)
+                    $trace.Add("$attempt open source=$($opened.Source) rect=$([VelocityDesktop.Native]::Outer($opened.Popup)) items=$([VelocityDesktop.Native]::GetMenuItemCount($branch))")
                     Start-Sleep -Milliseconds 250
+                    $same_bar = [VelocityDesktop.Native]::MenuBar($window) -eq $bar
+                    $trace.Add("$attempt later same_menu=$same_bar popup=$([VelocityDesktop.Native]::MenuPopup($window, 0)) in_menu=$([VelocityDesktop.Native]::InMenu($window)) foreground=$([VelocityDesktop.Native]::Foreground -eq $window)")
                     $bounds = [VelocityDesktop.Native]::VisibleBounds($opened.Popup)
                     if (-not $bounds.IsEmpty) {
                         $popup = Measure-Strip $bounds
                         Save-Evidence $window 'dark-file' @($opened.Popup)
                         # Sample the bar's background right of the captions, above the client area.
                         $client = [VelocityDesktop.Native]::Client($window)
-                        $bar = Measure-Strip ([Drawing.Rectangle]::new($client.Right - 100, $client.Y - 3, 64, 3))
-                        $dark = [ordered]@{ menu_bar=$bar; popup=$popup }
+                        $bar_color = Measure-Strip ([Drawing.Rectangle]::new($client.Right - 100, $client.Y - 3, 64, 3))
+                        $dark = [ordered]@{ menu_bar=$bar_color; popup=$popup }
                     }
                 } finally { Dismiss-Menu $window }
             }
+            $ctx.Check.metrics['dark_attempts'] = @($trace)
             Assert-That ([bool]$dark) 'Menu popup did not stay open long enough to sample'
             $ctx.Check.metrics['dark'] = $dark
             Assert-That (Test-DarkColor $dark.menu_bar) "Menu bar stayed light over a dark title bar ($($dark.menu_bar))"
