@@ -31,6 +31,8 @@ mod macos;
 #[cfg(any(target_os = "macos", windows, test))]
 mod memory_guard;
 pub mod memory_pressure;
+#[cfg(any(windows, test))]
+mod menu_skin;
 pub mod metrics;
 #[cfg(target_os = "macos")]
 pub use macos::WindowHandle;

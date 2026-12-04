@@ -37,6 +37,7 @@ use windows_sys::Win32::{
         },
     },
     UI::{
+        Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_MENU},
         HiDpi::*,
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetFocus, IsWindowEnabled, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
@@ -422,6 +423,7 @@ struct Host {
     menu_tracking: Cell<bool>,
     taskbar_busy: Cell<bool>,
     menu: RefCell<Option<menu::MenuBar>>,
+    context_menu: RefCell<Option<menu::ContextMenu>>,
     context: RefCell<ContextRequest<POINT>>,
     clicks: RefCell<model::Clicks>,
     pressed: Cell<u8>,
@@ -467,6 +469,7 @@ impl Host {
             menu_tracking: Cell::new(false),
             taskbar_busy: Cell::new(false),
             menu: RefCell::new(None),
+            context_menu: RefCell::new(None),
             context: RefCell::new(ContextRequest::default()),
             clicks: RefCell::new(model::Clicks::default()),
             pressed: Cell::new(0),
@@ -1370,6 +1373,32 @@ impl Host {
                 };
                 runtime.external_open.borrow_mut().extend(paths);
                 return Some(1);
+            }
+            WM_MEASUREITEM if lparam != 0 => {
+                // SAFETY: WM_MEASUREITEM passes a writable MEASUREITEMSTRUCT
+                // that stays valid until the message returns.
+                let item = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
+                if item.CtlType != ODT_MENU {
+                    return None;
+                }
+                self.measure_menu_item(hwnd, item);
+                return Some(1);
+            }
+            WM_DRAWITEM if lparam != 0 => {
+                // SAFETY: WM_DRAWITEM passes a readable DRAWITEMSTRUCT whose DC
+                // is valid until the message returns.
+                let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                if item.CtlType != ODT_MENU {
+                    return None;
+                }
+                self.draw_menu_item(item);
+                return Some(1);
+            }
+            WM_NCPAINT | WM_NCACTIVATE => {
+                // SAFETY: Default frame painting with the original arguments.
+                let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+                self.paint_menu_bar_edge(hwnd);
+                return Some(result);
             }
             WM_ENTERMENULOOP => self.menu_tracking.set(true),
             WM_EXITMENULOOP => self.menu_tracking.set(false),

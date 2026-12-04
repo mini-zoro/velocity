@@ -180,6 +180,8 @@ impl Host {
             return;
         }
         self.dpi.set(wparam as u16 as u32);
+        // Owner-drawn menu items are measured once, at the old DPI.
+        self.menu_dirty.set(true);
         // SAFETY: WM_DPICHANGED passes a readable RECT valid until the callback returns.
         let suggested = unsafe { *(lparam as *const RECT) };
         let bounds = if self.fullscreen.get().is_some() {
@@ -213,6 +215,8 @@ impl Host {
         if self.appearance.replace(appearance) != appearance {
             let (theme, bg) = self.title_theme.get();
             self.apply_title_theme(theme, bg);
+            // Menus without a theme color follow the system appearance.
+            self.menu_dirty.set(true);
             self.enqueue(Event::Appearance);
             self.request(FrameReason::Resize);
         }
@@ -297,6 +301,8 @@ impl WindowHandle {
         let theme = (appearance, background);
         if self.0.title_theme.replace(theme) != theme {
             self.0.apply_title_theme(appearance, background);
+            // Menus are drawn in the title bar's colors.
+            self.0.menu_dirty.set(true);
         }
     }
 
