@@ -1034,6 +1034,11 @@ impl App {
         window.frame = self.window_frame;
         Ok((window, documents))
     }
+    /// A relaunch that opens nothing restores the window that closed last,
+    /// including its unsaved buffers.
+    fn reopens_for(&self, request: &crate::instance::Request) -> bool {
+        request.is_bare_launch() && self.sessions.borrow().reopen_draft.is_some()
+    }
     fn prepare_window_close(&mut self, window: Option<&WindowHandle>) -> bool {
         self.ensure_startup_services();
         let policy = self.session_policy(false, true);
@@ -6306,10 +6311,24 @@ impl AppHandler for App {
             .as_ref()
             .and_then(|i| i.next());
         if let Some(mut incoming) = incoming {
-            // There is no live key window; route this request into a fresh one.
-            incoming.request.new_window = true;
-            if let Err(error) = self.receive_request(w, incoming) {
-                self.named_error(Some(w), &error);
+            if self.reopens_for(&incoming.request) {
+                // Windows keeps the process alive after the last window closes.
+                // A relaunch with nothing to open is the reopen that brings back
+                // the buffers that window closed with.
+                self.on_reopen(w);
+                if let Err(error) = crate::instance::Waiter::acknowledge(
+                    incoming,
+                    &mut self.workspace,
+                    Default::default(),
+                ) {
+                    self.named_error(Some(w), &error);
+                }
+            } else {
+                // There is no live key window; route this request into a fresh one.
+                incoming.request.new_window = true;
+                if let Err(error) = self.receive_request(w, incoming) {
+                    self.named_error(Some(w), &error);
+                }
             }
         }
         self.poll_updates(w);

@@ -554,6 +554,26 @@ fn closing_a_window_keeps_a_draft_for_a_dock_reopen() {
 }
 
 #[test]
+fn a_bare_relaunch_reopens_the_closed_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let profile = sessions(root);
+    let mut a = app(root, &profile, None);
+    a.run_named(None, "insert", &json!({"characters":"relaunch text"}));
+    assert!(a.prepare_window_close(None));
+    let bare = Request::new(&Options::default(), None).unwrap();
+    assert!(bare.is_bare_launch());
+    assert!(a.reopens_for(&bare));
+    let launch = Options {
+        files: vec![location(&root.join("incoming.txt"))],
+        ..Options::default()
+    };
+    assert!(!a.reopens_for(&Request::new(&launch, None).unwrap()));
+    let _ = profile.borrow_mut().take_reopen_draft();
+    assert!(!a.reopens_for(&bare));
+}
+
+#[test]
 fn closing_a_project_window_keeps_a_draft_for_a_dock_reopen() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
