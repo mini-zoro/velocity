@@ -25,11 +25,25 @@ without one of these choices.
   places the candidate on the bundle's volume, then atomically exchanges it
   with the old bundle. A read-only install (for example, one running from the
   DMG) links to the release instead.
-- **Windows x64:** A portable ZIP must have the original `Velocity` layout.
-  The helper waits for the editor to exit and swaps the entire packaged folder.
-  Keep projects outside that folder. Extra top-level files, Inno Setup installs
-  and other unrecognized layouts link to the release for manual installation.
-  The updater never runs setup silently or modifies the registry or PATH.
+- **Windows x64, portable ZIP:** The folder must have the original `Velocity`
+  layout. The helper waits for the editor to exit and swaps the entire packaged
+  folder. Keep projects outside that folder.
+- **Windows x64, installer:** A copy installed by
+  `Velocity-<version>-windows-x64-setup.exe` (the ZIP payload plus Inno Setup's
+  `unins000.*` files) updates through the release's installer. The editor
+  downloads the ZIP (for the new helper) and the installer, and checks both
+  against the signed `SHA256SUMS`. After quit, the helper re-checks the
+  installer, copies the installed folder to `<folder>.old`, and runs the
+  installer with `/SILENT /SUPPRESSMSGBOXES /NORESTART /NOCANCEL` into the same
+  folder. Only a progress window appears; the installer is per-user, so there is
+  no elevation prompt, and it keeps the earlier PATH and task choices. If the
+  installer fails or the new version does not confirm startup, the helper puts
+  the copy back and starts the previous version. A release without an installer
+  asset links to the release page for these copies. This needs an updater from
+  0.1.14 or later; earlier versions link to the release page.
+- **Windows x64, other layouts:** Extra top-level files and other unrecognized
+  layouts link to the release for manual installation. The updater never
+  modifies the registry or PATH itself.
 
 Trial startup must confirm after opening the recovered session. If it exits or
 does not confirm within two minutes, the helper restores and starts the prior
