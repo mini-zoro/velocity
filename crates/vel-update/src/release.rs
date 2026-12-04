@@ -252,7 +252,6 @@ impl Client {
     }
 
     fn check_release(&self, state: &mut State, manual: bool) -> Result<Outcome> {
-        let mut body = Vec::new();
         #[cfg(test)]
         let endpoint = self
             .fixture
@@ -260,13 +259,19 @@ impl Client {
             .map(|(base, _)| format!("{base}/latest"));
         #[cfg(not(test))]
         let endpoint: Option<String> = None;
-        let response = self.get(
-            endpoint.as_deref().unwrap_or(API),
-            state.cached.as_ref().map(|(tag, _)| tag.as_str()),
-            &mut body,
-            METADATA_LIMIT,
-            Duration::from_secs(20),
-        )?;
+        let endpoint = endpoint.as_deref().unwrap_or(API);
+        let etag = state.cached.as_ref().map(|(tag, _)| tag.as_str());
+        let (response, body) = retrying(|| {
+            let mut body = Vec::new();
+            let response = self.get(
+                endpoint,
+                etag,
+                &mut body,
+                METADATA_LIMIT,
+                Duration::from_secs(30),
+            )?;
+            Ok((response, body))
+        })?;
         let release = match response.status {
             304 => state.cached.as_ref().ok_or_else(invalid_release)?.1.clone(),
             200 | 404 => {
@@ -306,10 +311,17 @@ impl Client {
             .map_err(|_| Error::new(Reason::Checksum, "release has no usable SHA256SUMS"))?;
         let asset_url = self.asset_url(&release, &asset)?;
         let keys = self.keys()?;
-        let mut sums = Vec::new();
-        let mut signature = Vec::new();
-        self.download(&sums_url, &mut sums, 64 * 1024)?;
-        self.download(&sig_url, &mut signature, 1024).map_err(|e| {
+        let sums = retrying(|| {
+            let mut buffer = Vec::new();
+            self.download(&sums_url, &mut buffer, 64 * 1024)?;
+            Ok(buffer)
+        })?;
+        let signature = retrying(|| {
+            let mut buffer = Vec::new();
+            self.download(&sig_url, &mut buffer, 1024)?;
+            Ok(buffer)
+        })
+        .map_err(|e| {
             if e.reason == Reason::MissingSignature {
                 e
             } else {
@@ -425,6 +437,24 @@ fn allowed_redirect(url: &str) -> bool {
         && url
             .bytes()
             .all(|b| (0x21..=0x7e).contains(&b) && b != b'\\' && b != b'#')
+}
+
+/// Retries transient transport failures (a dropped socket, a slow handshake
+/// through a VPN or proxy). Release data, verification and local failures are
+/// not retried, so a bad release fails once.
+fn retrying<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut last = None;
+    for wait_ms in [0, 400, 1200] {
+        if wait_ms > 0 {
+            std::thread::sleep(Duration::from_millis(wait_ms));
+        }
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) if error.reason == Reason::Network => last = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.expect("retrying always attempts once"))
 }
 
 fn invalid_release() -> Error {
