@@ -270,21 +270,30 @@ function Test-Menus {
     Invoke-Probe 'Dark theme menu colors' {
         $window = Start-Editor 'menus-dark'
         try {
-            $opened = Open-TopMenu $window 0 'F'
-            try {
-                Save-Evidence $window 'dark-file' @($opened.Popup)
-                Start-Sleep -Milliseconds 200
-                $client = [VelocityDesktop.Native]::Client($window)
-                # Sample the bar's background right of the captions, above the client area,
-                # and the popup surface itself.
-                $bar = Measure-Strip ([Drawing.Rectangle]::new($client.Right - 100, $client.Y - 3, 64, 3))
-                $bounds = [VelocityDesktop.Native]::VisibleBounds($opened.Popup)
-                Assert-That (-not $bounds.IsEmpty) 'No visible popup rectangle to sample'
-                $popup = Measure-Strip $bounds
-                $ctx.Check.metrics['dark'] = [ordered]@{ menu_bar=$bar; popup=$popup }
-                Assert-That (Test-DarkColor $bar) "Menu bar stayed light over a dark title bar ($bar)"
-                Assert-That (Test-DarkColor $popup) "Menu popup stayed light over a dark title bar ($popup)"
-            } finally { Dismiss-Menu $window }
+            # Applying the startup theme rebuilds the native menu once; a menu
+            # opened during that first idle can be dismissed underneath us, so
+            # let the window settle and reopen the popup if it disappears.
+            Start-Sleep -Milliseconds 600
+            $dark = $null
+            for ($attempt = 0; $attempt -lt 4 -and -not $dark; $attempt++) {
+                $opened = Open-TopMenu $window 0 'F'
+                try {
+                    Start-Sleep -Milliseconds 250
+                    $bounds = [VelocityDesktop.Native]::VisibleBounds($opened.Popup)
+                    if (-not $bounds.IsEmpty) {
+                        $popup = Measure-Strip $bounds
+                        Save-Evidence $window 'dark-file' @($opened.Popup)
+                        # Sample the bar's background right of the captions, above the client area.
+                        $client = [VelocityDesktop.Native]::Client($window)
+                        $bar = Measure-Strip ([Drawing.Rectangle]::new($client.Right - 100, $client.Y - 3, 64, 3))
+                        $dark = [ordered]@{ menu_bar=$bar; popup=$popup }
+                    }
+                } finally { Dismiss-Menu $window }
+            }
+            Assert-That ([bool]$dark) 'Menu popup did not stay open long enough to sample'
+            $ctx.Check.metrics['dark'] = $dark
+            Assert-That (Test-DarkColor $dark.menu_bar) "Menu bar stayed light over a dark title bar ($($dark.menu_bar))"
+            Assert-That (Test-DarkColor $dark.popup) "Menu popup stayed light over a dark title bar ($($dark.popup))"
         } finally { Exit-Editor $window }
     }
 }
