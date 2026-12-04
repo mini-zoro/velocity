@@ -242,6 +242,29 @@ fn legacy_state_keeps_etag_and_loads_without_prompt_or_release_body() {
 }
 
 #[test]
+fn transient_network_failures_retry_and_other_failures_do_not() {
+    let mut attempts = 0;
+    let value: Result<u8> = retrying(|| {
+        attempts += 1;
+        if attempts < 3 {
+            Err(Error::new(Reason::Network, "connection reset"))
+        } else {
+            Ok(7)
+        }
+    });
+    assert_eq!(value.unwrap(), 7);
+    assert_eq!(attempts, 3);
+
+    let mut attempts = 0;
+    let value: Result<u8> = retrying(|| {
+        attempts += 1;
+        Err(Error::new(Reason::Checksum, "bad checksum"))
+    });
+    assert_eq!(value.unwrap_err().reason, Reason::Checksum);
+    assert_eq!(attempts, 1);
+}
+
+#[test]
 fn loopback_latest_etag_schedule_skip_and_stage() {
     let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let base = format!("http://{}", server.local_addr().unwrap());

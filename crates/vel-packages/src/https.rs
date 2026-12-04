@@ -80,8 +80,10 @@ impl HttpsClient {
                 } else {
                     "localhost,127.0.0.1,::1"
                 },
+                // An anonymous check still needs a handshake through a VPN or
+                // proxy; the total deadline bounds the transfer.
                 "--connect-timeout",
-                if anonymous { "3" } else { "10" },
+                "15",
                 "--max-time",
                 &self.timeout.as_secs_f64().to_string(),
                 "--max-filesize",
