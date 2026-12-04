@@ -45,6 +45,24 @@ Velocity tracks its parity with Sublime Text 4 feature by feature: **380 done, 5
 1 missing**, listed in [docs/parity.md](docs/parity.md). The Python plugin API and Linux are not
 planned for 1.0.
 
+## Why Velocity
+
+- **Free and open source.** Apache-2.0, no license fee, no account, no telemetry.
+  Sublime Text is $99 per user.
+- **Your Sublime setup keeps working.** Syntaxes, color schemes, themes, key bindings,
+  menus, snippets, completions, build systems, macros and projects load unchanged.
+- **Native speed, not a web app.** Rust with GPU rendering (Metal on macOS, DX12 on
+  Windows). One idle window settles at 81 MiB, a warm headless start is about 53 ms,
+  and a keystroke with the completion popup open costs 0.32 ms (methods in
+  [docs/performance.md](docs/performance.md)).
+- **A real Settings window.** Every setting has a graphical control (⌘, on macOS,
+  Ctrl+, on Windows), and the JSON files stay one click away. Sublime Text only edits
+  JSON.
+- **Close without saving.** Hot Exit keeps unsaved buffers and brings them back when
+  the app reopens, so quitting never asks you to save.
+- **Chinese included.** English and Simplified Chinese interfaces, with IME support for
+  Chinese, Japanese and Korean.
+
 ## Install
 
 Download the latest build from [GitHub Releases](https://github.com/mini-zoro/velocity/releases/latest).
