@@ -383,6 +383,7 @@ impl Updates {
                             .map_err(|_| Reason::ManualInstall)
                             .and_then(|exe| {
                                 Install::detect(&exe, Platform::current(), VERSION)
+                                    .and_then(|install| install.accepts(&offer).map(|()| install))
                                     .map_err(|error| error.reason)
                             });
                         let source = if manual {

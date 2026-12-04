@@ -38,6 +38,8 @@ pub struct Offer {
     pub(crate) platform: Platform,
     pub(crate) asset_url: String,
     pub(crate) digest: [u8; 32],
+    /// Windows only: the signed installer for copies installed by Setup.
+    pub(crate) installer: Option<Box<(String, [u8; 32])>>,
     pub(crate) proof: (Vec<u8>, Vec<u8>),
 }
 
@@ -111,6 +113,7 @@ impl Offer {
             platform: Platform::current(),
             asset_url: String::new(),
             digest: [0; 32],
+            installer: None,
             proof: (Vec::new(), Vec::new()),
         }
     }
@@ -199,6 +202,13 @@ pub struct Client {
 }
 
 impl Client {
+    /// Serves releases and assets from a loopback test server with its own key.
+    #[cfg(test)]
+    pub(crate) fn with_fixture(mut self, base: String, key: [u8; 32]) -> Self {
+        self.fixture = Some((base, key));
+        self
+    }
+
     pub fn new(current: &str, platform: Platform) -> Result<Self> {
         Ok(Self {
             current: Version::parse(current).map_err(|e| Error::new(Reason::Release, e))?,
@@ -329,12 +339,14 @@ impl Client {
             }
         })?;
         let digest = verify::signed_digest(&sums, &signature, &keys, &asset)?;
+        let installer = self.installer_asset(&release, &version, &sums, &signature, &keys);
         Ok(Outcome::Available(Offer {
             version,
             summary: summarize(release.body.as_deref().unwrap_or_default()),
             platform: self.platform,
             asset_url,
             digest,
+            installer,
             proof: (sums, signature),
         }))
     }
@@ -345,6 +357,22 @@ impl Client {
             return Ok(vec![key]);
         }
         verify::trusted_keys()
+    }
+
+    /// The installer's URL and signed digest. A release without one still offers the
+    /// portable ZIP; only a Setup-installed copy then falls back to a manual install.
+    fn installer_asset(
+        &self,
+        release: &Release,
+        version: &Version,
+        sums: &[u8],
+        signature: &[u8],
+        keys: &[[u8; 32]],
+    ) -> Option<Box<(String, [u8; 32])>> {
+        let name = self.platform.installer(version)?;
+        let url = self.asset_url(release, &name).ok()?;
+        let digest = verify::signed_digest(sums, signature, keys, &name).ok()?;
+        Some(Box::new((url, digest)))
     }
 
     fn asset_url(&self, release: &Release, name: &str) -> Result<String> {
