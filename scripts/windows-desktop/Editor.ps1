@@ -263,6 +263,9 @@ function Test-Menus {
     Write-Json (Join-Path $ctx.Logs 'menus.json') @{ english=$english; chinese=$chinese; unchanged_english_captions=$leftovers }
     # The reported bug: with a dark UI theme the native menu bar and its popups
     # stayed system-white. Both must take the title bar's colors instead.
+    if (@(Get-SuiteProcesses -GuiOnly).Count) {
+        foreach ($process in @(Get-SuiteProcesses -GuiOnly)) { $process.Kill(); $null = $process.WaitForExit(3000) }
+    }
     Set-Preferences @{ ui_language='en'; theme='One Dark.sublime-theme' }
     Invoke-Probe 'Dark theme menu colors' {
         $window = Start-Editor 'menus-dark'
@@ -282,8 +285,7 @@ function Test-Menus {
                 Assert-That (Test-DarkColor $bar) "Menu bar stayed light over a dark title bar ($bar)"
                 Assert-That (Test-DarkColor $popup) "Menu popup stayed light over a dark title bar ($popup)"
             } finally { Dismiss-Menu $window }
-            Exit-Editor $window
-        }
+        } finally { Exit-Editor $window }
     }
 }
 
