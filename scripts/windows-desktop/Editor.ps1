@@ -26,6 +26,18 @@ function Measure-Ink([Drawing.Rectangle] $Area, [int] $Expected) {
         top_colors=@($top | ForEach-Object { '#{0:X6}: {1}' -f $_.Key, $_.Value }) }
 }
 
+function Measure-Strip([Drawing.Rectangle] $Area) {
+    $image = [VelocityDesktop.Native]::Screen($Area)
+    try { return (Measure-Frame $image).dominant } finally { $image.Dispose() }
+}
+
+# Chroma sum below 240 rules out the system's light menu surfaces (#FFFFFF,
+# #F0F0F0) while keeping every dark theme background comfortably inside.
+function Test-DarkColor([string] $Hex) {
+    $rgb = [Convert]::ToInt32($Hex.TrimStart([char]'#'), 16)
+    ((($rgb -shr 16) -band 255) + (($rgb -shr 8) -band 255) + ($rgb -band 255)) -lt 240
+}
+
 function Test-Rendering {
     Set-Preferences @{ font_face='Consolas'; font_size=18; gutter=$false; line_numbers=$false;
         show_minimap=$false; draw_indent_guides=$false; highlight_line=$false; caret_style='solid';
@@ -249,6 +261,60 @@ function Test-Menus {
     $ctx.Check.metrics['unchanged_english_captions'] = $leftovers
     if ($leftovers.Count) { Write-Host "Review $($leftovers.Count) unchanged English captions (some may be names or encoding labels)." }
     Write-Json (Join-Path $ctx.Logs 'menus.json') @{ english=$english; chinese=$chinese; unchanged_english_captions=$leftovers }
+    # The reported bug: with a dark UI theme the native menu bar and its popups
+    # stayed system-white. Both must take the title bar's colors instead.
+    if (@(Get-SuiteProcesses -GuiOnly).Count) {
+        foreach ($process in @(Get-SuiteProcesses -GuiOnly)) { $process.Kill(); $null = $process.WaitForExit(3000) }
+    }
+    Set-Preferences @{ ui_language='en'; theme='One Dark.sublime-theme' }
+    Invoke-Probe 'Dark theme menu colors' {
+        $window = Start-Editor 'menus-dark'
+        try {
+            # Applying the startup theme rebuilds the native menu once, and the
+            # system creates the popup window before it lays it out, so wait for
+            # a sized popup and reopen the menu if it is dismissed underneath us.
+            Start-Sleep -Milliseconds 600
+            $dark = $null
+            $trace = [Collections.Generic.List[string]]::new()
+            for ($attempt = 0; $attempt -lt 6 -and -not $dark; $attempt++) {
+                $opened = if ($attempt -lt 5) {
+                    Open-TopMenu $window 0 'F'
+                } else {
+                    Open-TopMenu $window 0 'F' -MouseOnly
+                }
+                try {
+                    $sized = $null
+                    try {
+                        $sized = Wait-Until 'sized menu popup' {
+                            $handle = [VelocityDesktop.Native]::MenuPopup($window, 0)
+                            if ($handle -ne [IntPtr]::Zero) {
+                                $rect = [VelocityDesktop.Native]::Outer($handle)
+                                if (-not $rect.IsEmpty) {
+                                    [pscustomobject]@{ Handle=$handle; Rect=$rect }
+                                }
+                            }
+                        } 2
+                    } catch {
+                        $trace.Add("$attempt no sized popup source=$($opened.Source) in_menu=$([VelocityDesktop.Native]::InMenu($window))")
+                    }
+                    if ($sized) {
+                        $trace.Add("$attempt sized source=$($opened.Source) rect=$($sized.Rect)")
+                        $popup = Measure-Strip $sized.Rect
+                        Save-Evidence $window 'dark-file' @($sized.Handle)
+                        # Sample the bar's background right of the captions, above the client area.
+                        $client = [VelocityDesktop.Native]::Client($window)
+                        $bar_color = Measure-Strip ([Drawing.Rectangle]::new($client.Right - 100, $client.Y - 3, 64, 3))
+                        $dark = [ordered]@{ menu_bar=$bar_color; popup=$popup }
+                    }
+                } finally { Dismiss-Menu $window }
+            }
+            $ctx.Check.metrics['dark_attempts'] = @($trace)
+            Assert-That ([bool]$dark) 'Menu popup did not stay open long enough to sample'
+            $ctx.Check.metrics['dark'] = $dark
+            Assert-That (Test-DarkColor $dark.menu_bar) "Menu bar stayed light over a dark title bar ($($dark.menu_bar))"
+            Assert-That (Test-DarkColor $dark.popup) "Menu popup stayed light over a dark title bar ($($dark.popup))"
+        } finally { Exit-Editor $window }
+    }
 }
 
 function Test-Overlay([IntPtr] $Window, [string] $Step, [string[]] $Keys, [string] $Region, [string] $Query = '') {
