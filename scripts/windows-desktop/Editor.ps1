@@ -270,29 +270,37 @@ function Test-Menus {
     Invoke-Probe 'Dark theme menu colors' {
         $window = Start-Editor 'menus-dark'
         try {
-            # Applying the startup theme rebuilds the native menu once; a menu
-            # opened during that first idle can be dismissed underneath us, so
-            # let the window settle and reopen the popup if it disappears.
+            # Applying the startup theme rebuilds the native menu once, and the
+            # system creates the popup window before it lays it out, so wait for
+            # a sized popup and reopen the menu if it is dismissed underneath us.
             Start-Sleep -Milliseconds 600
             $dark = $null
             $trace = [Collections.Generic.List[string]]::new()
-            for ($attempt = 0; $attempt -lt 5 -and -not $dark; $attempt++) {
-                $opened = if ($attempt -lt 4) {
+            for ($attempt = 0; $attempt -lt 6 -and -not $dark; $attempt++) {
+                $opened = if ($attempt -lt 5) {
                     Open-TopMenu $window 0 'F'
                 } else {
                     Open-TopMenu $window 0 'F' -MouseOnly
                 }
                 try {
-                    $bar = [VelocityDesktop.Native]::MenuBar($window)
-                    $branch = [VelocityDesktop.Native]::GetSubMenu($bar, 0)
-                    $trace.Add("$attempt open source=$($opened.Source) rect=$([VelocityDesktop.Native]::Outer($opened.Popup)) items=$([VelocityDesktop.Native]::GetMenuItemCount($branch))")
-                    Start-Sleep -Milliseconds 250
-                    $same_bar = [VelocityDesktop.Native]::MenuBar($window) -eq $bar
-                    $trace.Add("$attempt later same_menu=$same_bar popup=$([VelocityDesktop.Native]::MenuPopup($window, 0)) in_menu=$([VelocityDesktop.Native]::InMenu($window)) foreground=$([VelocityDesktop.Native]::Foreground -eq $window)")
-                    $bounds = [VelocityDesktop.Native]::VisibleBounds($opened.Popup)
-                    if (-not $bounds.IsEmpty) {
-                        $popup = Measure-Strip $bounds
-                        Save-Evidence $window 'dark-file' @($opened.Popup)
+                    $sized = $null
+                    try {
+                        $sized = Wait-Until 'sized menu popup' {
+                            $handle = [VelocityDesktop.Native]::MenuPopup($window, 0)
+                            if ($handle -ne [IntPtr]::Zero) {
+                                $rect = [VelocityDesktop.Native]::Outer($handle)
+                                if (-not $rect.IsEmpty) {
+                                    [pscustomobject]@{ Handle=$handle; Rect=$rect }
+                                }
+                            }
+                        } 2
+                    } catch {
+                        $trace.Add("$attempt no sized popup source=$($opened.Source) in_menu=$([VelocityDesktop.Native]::InMenu($window))")
+                    }
+                    if ($sized) {
+                        $trace.Add("$attempt sized source=$($opened.Source) rect=$($sized.Rect)")
+                        $popup = Measure-Strip $sized.Rect
+                        Save-Evidence $window 'dark-file' @($sized.Handle)
                         # Sample the bar's background right of the captions, above the client area.
                         $client = [VelocityDesktop.Native]::Client($window)
                         $bar_color = Measure-Strip ([Drawing.Rectangle]::new($client.Right - 100, $client.Y - 3, 64, 3))
