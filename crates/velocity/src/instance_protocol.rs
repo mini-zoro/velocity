@@ -66,6 +66,14 @@ impl From<&str> for Stdin {
     }
 }
 impl Request {
+    /// A relaunch that carries nothing to open: the user asked for a window.
+    pub(crate) fn is_bare_launch(&self) -> bool {
+        self.files.is_empty()
+            && self.project.is_none()
+            && self.stdin.is_none()
+            && self.command.is_none()
+    }
+
     pub fn new(options: &Options, stdin: Option<Stdin>) -> Result<Self, String> {
         let background = options.background
             || (options
