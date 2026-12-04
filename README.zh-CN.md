@@ -44,6 +44,20 @@
 Velocity 逐项跟踪与 Sublime Text 4 的功能对照：**已完成 380 项，部分完成 55 项，缺失 1 项**，
 清单见 [docs/parity.md](docs/parity.md)。1.0 版本不计划支持 Python 插件 API 和 Linux。
 
+## 为什么选 Velocity
+
+- **免费、开源。** Apache-2.0，没有授权费，不需要账号，不收集遥测。Sublime Text 每位用户 $99。
+- **原来的 Sublime 配置直接可用。** 语法、配色方案、主题、快捷键、菜单、代码片段、补全、
+  构建系统、宏和项目文件都能原样加载。
+- **原生速度，不是网页套壳。** Rust 编写，GPU 渲染（macOS 用 Metal，Windows 用 DX12）。
+  单窗口空闲内存 81 MiB，热启动约 53 ms，打开补全弹窗时每次按键 0.32 ms
+  （测试方法见 [docs/performance.md](docs/performance.md)）。
+- **真正能用的设置窗口。** 每项设置都有图形控件（macOS ⌘,，Windows Ctrl+,），JSON 文件
+  一键可达。Sublime Text 只能改 JSON。
+- **关掉不用保存。** Hot Exit 保留未保存的缓冲区，重新打开应用时自动恢复，退出时不会
+  追问是否保存。
+- **自带中文界面。** 英文与简体中文界面，支持中文、日文、韩文输入法。
+
 ## 安装
 
 从 [GitHub Releases](https://github.com/mini-zoro/velocity/releases/latest) 下载最新版本。
