@@ -26,6 +26,18 @@ function Measure-Ink([Drawing.Rectangle] $Area, [int] $Expected) {
         top_colors=@($top | ForEach-Object { '#{0:X6}: {1}' -f $_.Key, $_.Value }) }
 }
 
+function Measure-Strip([Drawing.Rectangle] $Area) {
+    $image = [VelocityDesktop.Native]::Screen($Area)
+    try { return (Measure-Frame $image).dominant } finally { $image.Dispose() }
+}
+
+# Chroma sum below 240 rules out the system's light menu surfaces (#FFFFFF,
+# #F0F0F0) while keeping every dark theme background comfortably inside.
+function Test-DarkColor([string] $Hex) {
+    $rgb = [Convert]::ToInt32($Hex.TrimStart([char]'#'), 16)
+    ((($rgb -shr 16) -band 255) + (($rgb -shr 8) -band 255) + ($rgb -band 255)) -lt 240
+}
+
 function Test-Rendering {
     Set-Preferences @{ font_face='Consolas'; font_size=18; gutter=$false; line_numbers=$false;
         show_minimap=$false; draw_indent_guides=$false; highlight_line=$false; caret_style='solid';
@@ -249,6 +261,30 @@ function Test-Menus {
     $ctx.Check.metrics['unchanged_english_captions'] = $leftovers
     if ($leftovers.Count) { Write-Host "Review $($leftovers.Count) unchanged English captions (some may be names or encoding labels)." }
     Write-Json (Join-Path $ctx.Logs 'menus.json') @{ english=$english; chinese=$chinese; unchanged_english_captions=$leftovers }
+    # The reported bug: with a dark UI theme the native menu bar and its popups
+    # stayed system-white. Both must take the title bar's colors instead.
+    Set-Preferences @{ ui_language='en'; theme='One Dark.sublime-theme' }
+    Invoke-Probe 'Dark theme menu colors' {
+        $window = Start-Editor 'menus-dark'
+        try {
+            $opened = Open-TopMenu $window 0 'F'
+            try {
+                Save-Evidence $window 'dark-file' @($opened.Popup)
+                Start-Sleep -Milliseconds 200
+                $client = [VelocityDesktop.Native]::Client($window)
+                # Sample the bar's background right of the captions, above the client area,
+                # and the popup surface itself.
+                $bar = Measure-Strip ([Drawing.Rectangle]::new($client.Right - 100, $client.Y - 3, 64, 3))
+                $bounds = [VelocityDesktop.Native]::VisibleBounds($opened.Popup)
+                Assert-That (-not $bounds.IsEmpty) 'No visible popup rectangle to sample'
+                $popup = Measure-Strip $bounds
+                $ctx.Check.metrics['dark'] = [ordered]@{ menu_bar=$bar; popup=$popup }
+                Assert-That (Test-DarkColor $bar) "Menu bar stayed light over a dark title bar ($bar)"
+                Assert-That (Test-DarkColor $popup) "Menu popup stayed light over a dark title bar ($popup)"
+            } finally { Dismiss-Menu $window }
+            Exit-Editor $window
+        }
+    }
 }
 
 function Test-Overlay([IntPtr] $Window, [string] $Step, [string[]] $Keys, [string] $Region, [string] $Query = '') {
