@@ -1,0 +1,28 @@
+{
+  "version": "0.1.13",
+  "description": "A fast, native text editor written in Rust.",
+  "homepage": "https://github.com/mini-zoro/velocity",
+  "license": "Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/mini-zoro/velocity/releases/download/v0.1.13/Velocity-0.1.13-windows-x64.zip",
+      "hash": "b58e4e770b307edcc4a17055b3fa0f9c66db67ec319ed558ee9eea6bc7e84e05"
+    }
+  },
+  "extract_dir": "Velocity",
+  "bin": "vel.exe",
+  "shortcuts": [
+    [
+      "velocity.exe",
+      "Velocity"
+    ]
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/mini-zoro/velocity/releases/download/v$version/Velocity-$version-windows-x64.zip"
+      }
+    }
+  }
+}

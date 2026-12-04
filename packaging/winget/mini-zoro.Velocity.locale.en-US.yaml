@@ -1,0 +1,22 @@
+PackageIdentifier: mini-zoro.Velocity
+PackageVersion: 0.1.13
+PackageLocale: en-US
+Publisher: Velocity Contributors
+PublisherUrl: https://github.com/mini-zoro/velocity
+PublisherSupportUrl: https://github.com/mini-zoro/velocity/issues
+Author: Velocity Contributors
+PackageName: Velocity
+PackageUrl: https://github.com/mini-zoro/velocity
+License: Apache-2.0
+LicenseUrl: https://github.com/mini-zoro/velocity/blob/main/LICENSE
+Copyright: Copyright (c) Velocity Contributors
+ShortDescription: A fast, native text editor written in Rust
+Description: A fast, native text editor for macOS and Windows. It reads Sublime Text package formats, keeps unsaved buffers through Hot Exit, and includes a graphical Settings window and a Simplified Chinese UI.
+Moniker: velocity
+Tags:
+  - editor
+  - text-editor
+  - rust
+ReleaseNotesUrl: https://github.com/mini-zoro/velocity/releases/tag/v0.1.13
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
