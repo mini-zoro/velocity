@@ -14,8 +14,8 @@ profile's `Updates/check.json`.
 **Restart to Update** downloads, verifies and stages the replacement, then uses
 normal Quit and Hot Exit. **Install on Quit** arms the same restart after staging
 finishes; quitting before the download finishes or logging out does not apply it.
-Use **Velocity › Quit Velocity** on macOS or **File › Exit** on Windows; closing
-an individual window is not an app quit.
+Use **Velocity › Quit Velocity** on macOS or **File › Exit** on Windows; on
+Windows, closing the last editor window also quits the app.
 The updater uses a one-time full Hot Exit checkpoint for the restart, without
 changing the configured Hot Exit preferences. It does not install automatically
 without one of these choices.
