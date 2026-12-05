@@ -18,6 +18,8 @@ pub struct ReviewUi {
     suggestion: Option<(u64, u64, vel_spell::Misspelling)>,
     navigation: Option<(u64, u64, usize, bool, Option<u64>)>,
     pub tooltip: Option<(String, Point, std::time::Instant)>,
+    /// A built-in history page being read on its worker.
+    pub(crate) history: Option<crate::git_history::Job>,
 }
 fn item(caption: &str, command: &str, args: Value) -> PaletteItem {
     PaletteItem {
@@ -148,10 +150,11 @@ impl Panels {
             | "git_folder_history"
             | "git_line_history"
             | "git_blame_file" => {
-                let tool = workspace.editor().settings.string("sublime_merge_path", "");
-                if tool.is_empty() {
-                    return Ok(true);
-                }
+                let tool = workspace
+                    .editor()
+                    .settings
+                    .string("sublime_merge_path", "")
+                    .to_owned();
                 let path = args["path"]
                     .as_str()
                     .map(PathBuf::from)
@@ -162,6 +165,21 @@ impl Panels {
                 let Some(repo) = workspace.git.snapshot(&path) else {
                     return Ok(true);
                 };
+                if tool.is_empty() {
+                    // Without an external tool, history opens as a read-only page here.
+                    match name {
+                        "git_open_repository" | "git_file_history" | "git_folder_history" => {
+                            let filter = (name != "git_open_repository").then(|| path.clone());
+                            self.review.history =
+                                Some(crate::git_history::Job::start(repo.root.clone(), filter)?);
+                            self.set_message(crate::ui_text::UiText::tr("Reading Git history…"));
+                        }
+                        _ => self.set_message(crate::ui_text::UiText::tr(
+                            "Blame needs Sublime Merge; set sublime_merge_path",
+                        )),
+                    }
+                    return Ok(true);
+                }
                 let mut command = std::process::Command::new(tool);
                 command.current_dir(&repo.root);
                 match name {
@@ -200,17 +218,20 @@ impl Panels {
         path: &std::path::Path,
         folder: bool,
     ) -> Vec<PaletteItem> {
-        if workspace
+        if workspace.git.snapshot(path).is_none() {
+            return vec![];
+        }
+        let external = !workspace
             .editor()
             .settings
             .string("sublime_merge_path", "")
-            .is_empty()
-            || workspace.git.snapshot(path).is_none()
-        {
-            return vec![];
-        }
+            .is_empty();
         let mut items = vec![item(
-            "Open Git Repository…",
+            if external {
+                "Open Git Repository…"
+            } else {
+                "Repository History"
+            },
             "git_open_repository",
             json!({"path":path}),
         )];
@@ -227,7 +248,7 @@ impl Panels {
             },
             json!({"path":path}),
         ));
-        if !folder {
+        if !folder && external {
             items.push(item(
                 "Line History…",
                 "git_line_history",
@@ -334,7 +355,7 @@ impl Panels {
         }
     }
     pub fn review_poll(&mut self, workspace: &mut Workspace) -> bool {
-        let mut changed = false;
+        let mut changed = self.poll_git_history(workspace);
         let identity = (
             workspace.tabs[workspace.active].sheet,
             workspace.editor().revision,
@@ -596,8 +617,62 @@ impl Panels {
         };
         Some(result)
     }
+    /// Opens a finished built-in history page as a clean, read-only tab.
+    fn poll_git_history(&mut self, workspace: &mut Workspace) -> bool {
+        let Some(result) = self
+            .review
+            .history
+            .as_ref()
+            .and_then(|job| job.try_finish())
+        else {
+            return false;
+        };
+        let job = self.review.history.take().expect("history job");
+        let history = match result {
+            Ok(history) => history,
+            Err(error) => {
+                self.set_message(crate::ui_text::UiText::tr_fmt(
+                    "Could not read Git history: {detail}",
+                    [("detail", error)],
+                ));
+                return true;
+            }
+        };
+        let tr = &workspace.translations;
+        let subject = job.subject();
+        let title = tr.tr_fmt("Git History: {path}", &[("path", subject)]);
+        let labels = crate::git_history::Labels {
+            title: title.clone(),
+            empty: tr.tr("No commits.").into_owned(),
+            more: tr.tr_fmt(
+                "Showing the {count} most recent commits.",
+                &[("count", crate::git_history::LIMIT.to_string())],
+            ),
+            truncated: tr.tr_fmt(
+                "Stopped after looking through {count} commits.",
+                &[("count", crate::git_history::BUDGET.to_string())],
+            ),
+        };
+        let page = crate::git_history::page(&history, &labels);
+        if let Err(error) = workspace.new_text_tab(vel_text::Text::from(page.as_str())) {
+            self.set_message(error);
+            return true;
+        }
+        let tab = &mut workspace.tabs[workspace.active];
+        tab.suggested_name = Some(title);
+        tab.editor.buffer.mark_saved();
+        tab.tracker.mark_saved(&tab.editor.buffer);
+        tab.editor.read_only = true;
+        tab.editor
+            .settings
+            .set(Layer::View, "word_wrap", json!(false));
+        tab.editor.sync();
+        self.set_message(String::new());
+        true
+    }
     pub fn review_busy(&self) -> bool {
-        self.review.pending_diff.is_some()
+        self.review.history.is_some()
+            || self.review.pending_diff.is_some()
             || self.review.navigation.is_some()
             || self.review.suggestion.is_some()
             || self

@@ -52,4 +52,9 @@ native events; use native notifications for large repositories. Tests exercise a
 worktree/index delivery, coalescing and `.git` canonical path aliases. Native FSEvents delivery
 was unavailable in the sandbox and remains an integration check on an unrestricted machine.
 
+`Repository::history(path, limit, budget)` lists commits reachable from HEAD newest first
+(by commit time). With a path it keeps commits whose blob or tree at that path differs from
+every parent, like `git log -- <path>` without rename following. `limit` bounds the result and
+`budget` the commits visited; `History::truncated` reports a walk that hit its budget.
+
 Current measurements and gates: [docs/performance.md](../../docs/performance.md).

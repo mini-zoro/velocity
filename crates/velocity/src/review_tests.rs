@@ -395,7 +395,13 @@ fn git_badges_status_index_head_and_unconfigured_click_actions() {
             .to_string(),
         "index\n"
     );
-    assert!(p.git_items(&w, &path, false).is_empty());
+    // Without an external tool only the built-in history pages are offered.
+    let builtin: Vec<_> = p
+        .git_items(&w, &path, false)
+        .into_iter()
+        .map(|item| item.invocation.command)
+        .collect();
+    assert_eq!(builtin, ["git_open_repository", "git_file_history"]);
     w.editor_mut()
         .settings
         .set(Layer::View, "git_diff_target", json!("head"));
@@ -609,4 +615,84 @@ fn git_reference_bom_and_crlf_normalize_before_diff_and_revert() {
         assert_eq!(loaded.text, "hello 你好\nsecond\n");
         assert_eq!(loaded.format.line_ending, vel_fileio::LineEnding::CrLf);
     }
+}
+
+#[test]
+fn git_history_without_a_tool_opens_a_clean_read_only_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("notes.txt");
+    std::fs::write(&path, "one\n").unwrap();
+    std::fs::write(root.join("other.txt"), "other\n").unwrap();
+    crate::review_bench::repository(&root).unwrap();
+    std::fs::write(&path, "two\n").unwrap();
+    let commit = |message: &str| {
+        let out = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Velocity Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qam",
+                message,
+            ])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    commit("Edit notes");
+    std::fs::write(root.join("other.txt"), "changed\n").unwrap();
+    commit("Edit other");
+
+    let (mut w, mut p, mut v) = setup("");
+    w.open(FileLocation {
+        path: path.clone(),
+        line: 1,
+        column: 1,
+    })
+    .unwrap();
+    wait(&mut w, &mut p, &mut v, |w, _| {
+        w.git.snapshot(&path).is_some()
+    });
+    let before = w.tabs.len();
+    assert!(
+        p.review_action(&mut w, "git_file_history", &json!({}))
+            .unwrap()
+    );
+    assert!(p.review_busy());
+    wait(&mut w, &mut p, &mut v, |w, _| w.tabs.len() == before + 1);
+    let page = w.editor().text.to_string();
+    let lines: Vec<_> = page.lines().collect();
+    assert_eq!(lines[0], "Git History: notes.txt");
+    // Only the commits that touched notes.txt, newest first.
+    assert!(lines[2].ends_with("Edit notes"), "{page}");
+    assert!(lines[3].ends_with("fixture"), "{page}");
+    assert_eq!(lines.len(), 4, "{page}");
+    let tab = &w.tabs[w.active];
+    assert!(!tab.dirty(), "closing the page must not ask to save");
+    assert!(tab.editor.read_only);
+    assert!(tab.path.is_none());
+    assert!(!p.review_busy());
+
+    // The repository page lists every commit.
+    p.review_action(&mut w, "git_open_repository", &json!({"path": path}))
+        .unwrap();
+    wait(&mut w, &mut p, &mut v, |w, _| w.tabs.len() == before + 2);
+    let page = w.editor().text.to_string();
+    let subjects: Vec<_> = page.lines().skip(2).collect();
+    assert_eq!(subjects.len(), 3, "{page}");
+    assert!(subjects[0].ends_with("Edit other"));
+
+    // Blame still needs the external tool, and says so.
+    p.review_action(&mut w, "git_blame_file", &json!({"path": path}))
+        .unwrap();
+    assert!(p.message.contains("sublime_merge_path"), "{}", &*p.message);
 }
