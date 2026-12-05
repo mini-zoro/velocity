@@ -311,26 +311,37 @@ fn shell_path(path: &Path) -> Result<Vec<u16>, String> {
     Ok(units)
 }
 
+/// Options for one open-dialog mode. The set replaces the dialog's defaults
+/// instead of adding to them: a folder chooser must not inherit the open
+/// dialog's file-only options, which would keep it in file mode and return a
+/// file inside the folder the user entered.
+fn open_dialog_options(folders: bool) -> FILEOPENDIALOGOPTIONS {
+    let common = FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT;
+    if folders {
+        common | FOS_PICKFOLDERS
+    } else {
+        common | FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT
+    }
+}
+
 fn open_dialog(hwnd: HWND, folders: bool) -> windows::core::Result<Vec<PathBuf>> {
     // SAFETY: COM was initialized in the GUI STA. All interfaces and transient
     // out parameters stay in this call stack and the parent HWND is live or null.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        let flags = FOS_FORCEFILESYSTEM
-            | FOS_NOCHANGEDIR
-            | FOS_PATHMUSTEXIST
-            | if folders {
-                FOS_PICKFOLDERS
-            } else {
-                FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT
-            };
-        configure(&dialog, flags, None, None)?;
+        configure(&dialog, open_dialog_options(folders), None, None)?;
         dialog.Show(NonNull::new(hwnd).map(|hwnd| ComHwnd(hwnd.as_ptr())))?;
-        let items = dialog.GetResults()?;
-        (0..items.GetCount()?)
-            .map(|index| path_for_item(&items.GetItemAt(index)?))
-            .collect()
+        if folders {
+            // A folder choice is single-selection; GetResults is for the
+            // multi-selection file dialog.
+            Ok(vec![path_for_item(&dialog.GetResult()?)?])
+        } else {
+            let items = dialog.GetResults()?;
+            (0..items.GetCount()?)
+                .map(|index| path_for_item(&items.GetItemAt(index)?))
+                .collect()
+        }
     }
 }
 
@@ -347,7 +358,11 @@ fn save_dialog(
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
         configure(
             &dialog,
-            FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT,
+            FOS_FORCEFILESYSTEM
+                | FOS_NOCHANGEDIR
+                | FOS_PATHMUSTEXIST
+                | FOS_OVERWRITEPROMPT
+                | FOS_DONTADDTORECENT,
             directory,
             captions,
         )?;
@@ -362,13 +377,14 @@ fn save_dialog(
 
 fn configure(
     dialog: &IFileDialog,
-    flags: FILEOPENDIALOGOPTIONS,
+    options: FILEOPENDIALOGOPTIONS,
     directory: Option<&Path>,
     captions: Option<(&str, &str)>,
 ) -> windows::core::Result<()> {
     // SAFETY: Live interface on the STA. Every input string is NUL-terminated.
     unsafe {
-        dialog.SetOptions(dialog.GetOptions()? | flags | FOS_DONTADDTORECENT)?;
+        // Replace the defaults so each mode carries exactly its own options.
+        dialog.SetOptions(options)?;
         if let Some((title, button)) = captions {
             let title = wide(title);
             let button = wide(button);
@@ -773,6 +789,20 @@ unsafe extern "system" fn dialog_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_dialog_asks_for_folders_without_file_only_options() {
+        let folders = open_dialog_options(true);
+        assert!(folders.contains(FOS_PICKFOLDERS));
+        assert!(!folders.contains(FOS_FILEMUSTEXIST));
+        assert!(!folders.contains(FOS_ALLOWMULTISELECT));
+        assert!(folders.contains(FOS_DONTADDTORECENT));
+
+        let files = open_dialog_options(false);
+        assert!(!files.contains(FOS_PICKFOLDERS));
+        assert!(files.contains(FOS_FILEMUSTEXIST));
+        assert!(files.contains(FOS_ALLOWMULTISELECT));
+    }
 
     #[test]
     fn copydata_only_accepts_framed_absolute_paths() {

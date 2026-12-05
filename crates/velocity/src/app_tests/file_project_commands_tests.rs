@@ -228,6 +228,75 @@ fn index_status_toggle_changes_effective_preference() {
 }
 
 #[test]
+fn add_folder_prompt_adds_the_chosen_folder_to_the_current_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let chosen = dir.path().join("project");
+    fs::create_dir(&chosen).unwrap();
+    let chosen = chosen.canonicalize().unwrap();
+    let mut a = app();
+    a.folder_choices = Some(chosen.clone());
+    a.run_named(None, "add_folder", &json!({}));
+    assert_eq!(a.workspace.folders.len(), 1);
+    assert_eq!(a.workspace.folders[0].path, chosen);
+    assert!(a.panels.message.is_empty(), "{}", a.panels.message);
+    // The folder joins this window; the picker never opens a file or a tab.
+    assert_eq!(a.workspace.tabs.len(), 1);
+    assert_eq!(a.workspace.tabs[0].path, None);
+}
+
+#[test]
+fn prompt_add_folder_alias_uses_the_same_folder_picker() {
+    let dir = tempfile::tempdir().unwrap();
+    let chosen = dir.path().canonicalize().unwrap();
+    let mut a = app();
+    a.folder_choices = Some(chosen.clone());
+    a.run_named(None, "prompt_add_folder", &json!({}));
+    assert!(
+        a.workspace
+            .folders
+            .iter()
+            .any(|folder| folder.path == chosen),
+        "{}",
+        a.panels.message
+    );
+}
+
+#[test]
+fn add_folder_with_an_explicit_dir_does_not_ask_for_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let direct = dir.path().join("direct");
+    let picked = dir.path().join("picked");
+    fs::create_dir(&direct).unwrap();
+    fs::create_dir(&picked).unwrap();
+    let direct = direct.canonicalize().unwrap();
+    let mut a = app();
+    a.folder_choices = Some(picked.canonicalize().unwrap());
+    a.run_named(None, "add_folder", &json!({"dir": direct}));
+    assert_eq!(a.workspace.folders.len(), 1);
+    assert_eq!(a.workspace.folders[0].path, direct);
+    assert!(
+        a.folder_choices.is_some(),
+        "an explicit dir must not consume the picker"
+    );
+}
+
+#[test]
+fn add_folder_from_a_file_mode_picker_adds_the_containing_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("project");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("selected.txt"), "text").unwrap();
+    let root = root.canonicalize().unwrap();
+    let mut a = app();
+    // A panel left in file mode returns a file inside the folder the user
+    // entered; Add Folder still adds that folder instead of failing.
+    a.folder_choices = Some(root.join("selected.txt"));
+    a.run_named(None, "add_folder", &json!({}));
+    assert_eq!(a.workspace.folders.len(), 1);
+    assert_eq!(a.workspace.folders[0].path, root);
+}
+
+#[test]
 fn block_command_and_report_a_bug_menu() {
     let mut a = app();
     a.workspace

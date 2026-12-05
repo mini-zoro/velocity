@@ -194,6 +194,9 @@ pub struct App {
     data_loss_dialogs: Vec<Dialog>,
     #[cfg(test)]
     open_file_choices: Option<Vec<PathBuf>>,
+    /// Stands in for the native folder panel, which cannot run headlessly.
+    #[cfg(test)]
+    folder_choices: Option<PathBuf>,
     pending_menu: Option<context_adapter::PendingMenu>,
     menu_cache: Option<((u64, u64, u64), Vec<MenuEntry>)>,
     /// Whether this window's menu is the one installed in the menu bar. Only the key window
@@ -458,6 +461,8 @@ impl App {
             data_loss_dialogs: Vec::new(),
             #[cfg(test)]
             open_file_choices: None,
+            #[cfg(test)]
+            folder_choices: None,
             pending_menu: None,
             menu_cache: None,
             menu_owner: false,
@@ -3475,6 +3480,28 @@ impl App {
         format!("{}: {}", tr.tr("Settings Sync"), parts.join(", "))
     }
 
+    /// The folder an Add Folder picker result names. A folder-mode panel
+    /// returns the folder itself; a platform panel left in file mode returns a
+    /// file inside the folder the user entered, so that folder is the choice.
+    fn chosen_folder(path: PathBuf) -> PathBuf {
+        if path.is_file()
+            && let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            return parent.to_owned();
+        }
+        path
+    }
+    /// Asks for a project folder. `add_folder`, `open_dir` and Open Folder in
+    /// New Window all use this so the chosen folder is handled alike. The test
+    /// hook stands in for the native panel, which cannot run headlessly.
+    fn pick_folder(&mut self, window: Option<&WindowHandle>) -> Option<PathBuf> {
+        let chosen = window.and_then(WindowHandle::open_directory);
+        #[cfg(test)]
+        let chosen = chosen.or_else(|| self.folder_choices.take());
+        chosen.map(Self::chosen_folder)
+    }
     fn apply_named_action(
         &mut self,
         window: Option<&WindowHandle>,
@@ -3564,7 +3591,7 @@ impl App {
         if name == "add_folder" && args["dir"].is_null() {
             // Folder selection precedes the add_folder action.
             // https://docs.sublimetext.io/reference/commands.html
-            if let Some(path) = window.and_then(WindowHandle::open_directory) {
+            if let Some(path) = self.pick_folder(window) {
                 self.panels.add_folder(&mut self.workspace, path)?;
             }
             return Ok(());
@@ -3958,7 +3985,8 @@ impl App {
         }
         match name {
             "prompt_open_folder_in_new_window" => {
-                if let Some(request) = Self::folder_window_request(w.open_directory())? {
+                let chosen = self.pick_folder(Some(w));
+                if let Some(request) = Self::folder_window_request(chosen)? {
                     self.open_request_in_new_window(w, request)?;
                 }
             }
@@ -4086,7 +4114,7 @@ impl App {
             _ => {}
         }
         if matches!(name, "open_dir" | "add_folder") && args["dir"].is_null() {
-            if let Some(path) = w.open_directory() {
+            if let Some(path) = self.pick_folder(Some(w)) {
                 self.panels.add_folder(&mut self.workspace, path)?;
             }
             return Ok(());
