@@ -105,6 +105,7 @@
 
   // Files and Encoding.
   "default_encoding": {"group": "files", "control": "text", "aliases": ["文件编码"], "name": "Default Encoding", "description": "Set the initial encoding of new documents."},
+  "settings_sync_dir": {"group": "general", "control": "text", "aliases": ["同步","sync"], "name": "Settings Sync Folder", "description": "Sync settings, keymaps, snippets and other User files through this folder at startup and from Sync Settings Now. Leave empty to disable."},
   "fallback_encoding": {"group": "files", "control": "text", "aliases": ["编码","character set"], "name": "Fallback Encoding", "description": "Try this encoding when a file cannot be decoded as UTF-8."},
   "default_line_ending": {"group": "files", "control": "enum", "choices": ["system","unix","windows"], "labels": ["System Default","Unix (LF)","Windows (CRLF)"], "name": "Default Line Ending", "description": "Set the line ending format for new documents."},
   "default_dir": {"group": "files", "control": "text", "name": "Default Save Directory", "description": "Set the initial directory for the save dialog."},

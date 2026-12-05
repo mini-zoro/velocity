@@ -1363,6 +1363,13 @@ impl Configuration {
         if let Some(path) = &project {
             stamps.push((path.clone(), stamp(path)));
         }
+        // A configured sync folder is reconciled before anything is read, so an
+        // imported Preferences file is what this configuration load sees.
+        if let Some(data_dir) = &data_dir
+            && !matches!(kind, ConfigKind::InteractiveReload)
+        {
+            crate::settings_sync::sync_at_startup(data_dir);
+        }
         let mut resources = Resources::default();
         crate::theme_ui::bundled(&mut resources);
         #[cfg(windows)]

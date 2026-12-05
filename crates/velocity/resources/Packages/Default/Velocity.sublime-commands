@@ -204,6 +204,11 @@
     "args": {}
   },
   {
+    "caption": "Sync Settings Now",
+    "command": "sync_settings",
+    "args": {}
+  },
+  {
     "caption": "Toggle Word Wrap",
     "command": "toggle_setting",
     "args": {
