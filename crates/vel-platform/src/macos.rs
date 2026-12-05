@@ -135,6 +135,43 @@ pub(super) fn queue_memory_pressure(level: MemoryPressure) {
         }
     }
 }
+
+/// What an open panel may select. Split from the AppKit calls so the folder
+/// chooser's file/folder mode is asserted without showing a panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OpenPanelPolicy {
+    pub files: bool,
+    pub directories: bool,
+    pub multiple: bool,
+}
+
+/// A folder chooser must not accept files: the chosen item has to be the
+/// folder itself, not a file inside it.
+pub(crate) fn open_panel_policy(folders: bool) -> OpenPanelPolicy {
+    if folders {
+        OpenPanelPolicy {
+            files: false,
+            directories: true,
+            multiple: false,
+        }
+    } else {
+        OpenPanelPolicy {
+            files: true,
+            directories: false,
+            multiple: true,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn folder_and_file_pickers_choose_the_matching_kind() {
+    let folders = open_panel_policy(true);
+    assert!(!folders.files && folders.directories && !folders.multiple);
+    let files = open_panel_policy(false);
+    assert!(files.files && !files.directories && files.multiple);
+}
+
 impl WindowHandle {
     /// Uploads a floating drag image without showing it. `grab` is the pointer's
     /// offset inside the image; the next `move_drag_image` shows it there.
@@ -737,9 +774,11 @@ impl WindowHandle {
     }
     /// Opens a native multi-file chooser.
     pub fn open_files(&self) -> Vec<std::path::PathBuf> {
+        let policy = open_panel_policy(false);
         let panel = NSOpenPanel::openPanel(self.0.mtm);
-        panel.setAllowsMultipleSelection(true);
-        panel.setCanChooseDirectories(false);
+        panel.setAllowsMultipleSelection(policy.multiple);
+        panel.setCanChooseDirectories(policy.directories);
+        panel.setCanChooseFiles(policy.files);
         if panel.runModal() != NSModalResponseOK {
             return Vec::new();
         }
@@ -751,10 +790,11 @@ impl WindowHandle {
     }
     /// Chooses a project folder; cancellation leaves the project untouched.
     pub fn open_directory(&self) -> Option<std::path::PathBuf> {
+        let policy = open_panel_policy(true);
         let panel = NSOpenPanel::openPanel(self.0.mtm);
-        panel.setAllowsMultipleSelection(false);
-        panel.setCanChooseDirectories(true);
-        panel.setCanChooseFiles(false);
+        panel.setAllowsMultipleSelection(policy.multiple);
+        panel.setCanChooseDirectories(policy.directories);
+        panel.setCanChooseFiles(policy.files);
         if panel.runModal() != NSModalResponseOK {
             return None;
         }
