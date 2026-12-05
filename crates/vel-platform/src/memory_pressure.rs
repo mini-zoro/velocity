@@ -83,7 +83,9 @@ pub fn request_close_release(held: usize, released: usize) {
     if enabled() {
         crate::memory_guard::windows::request_close_release(released);
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    // Only the macOS pass is sized by the tab's own bytes; Windows decides
+    // from the bytes the close released, and other platforms do nothing.
+    #[cfg(not(target_os = "macos"))]
     let _ = held;
 }
 
