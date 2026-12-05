@@ -831,10 +831,22 @@ impl Runtime {
         let mut retain = self.windows.borrow().is_empty();
         for host in closing.into_iter().rev() {
             if retain {
-                // Keep the last handler for its profile pipe and reopen callback,
-                // but release its rendering resources while the HWND is live.
-                host.with_app(|app, _| app.on_retire_window());
                 retain = false;
+                // Windows quits when its last window closes. A hidden template
+                // would keep every open document, undo history and cache
+                // resident after the user closed the app (about 6.5% of RAM in
+                // a reported case). Ask the app to finish quitting; a staged
+                // update arms its helper here. Only if it declines does the
+                // hidden host stay for the profile pipe and reopen callback.
+                let approved = host
+                    .with_app(|app, window| app.on_quit_approved(window))
+                    .unwrap_or(true);
+                if approved {
+                    self.release_template(host);
+                    self.stop.set(true);
+                    continue;
+                }
+                host.with_app(|app, _| app.on_retire_window());
                 host.visible.set(false);
                 host.ready.set(false);
                 host.events.borrow_mut().clear();

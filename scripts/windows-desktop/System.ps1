@@ -231,8 +231,21 @@ function Test-Session {
     }
     Expect-Bytes $a 'first'
     Expect-Bytes $b 'second'
-    Exit-Editor $window
-    Assert-That (@(Get-SuiteProcesses).Count -eq 0) 'Orphaned packaged process after final Exit'
+    # Closing the last window is an app exit on Windows: no hidden process may
+    # keep the documents and caches resident afterwards.
+    foreach ($target in @($restored)) {
+        if ($target -in @(Get-EditorWindows)) {
+            Focus-Window $target
+            Send-Key $target @('Alt', 'F4')
+            $null = Wait-Until 'restored window closes' {
+                $target -notin @(Get-EditorWindows)
+            } 10
+        }
+    }
+    $null = Wait-Until 'closing the last window exits every packaged process' {
+        @(Get-SuiteProcesses).Count -eq 0
+    } 15
+    Assert-That (@(Get-SuiteProcesses).Count -eq 0) 'A packaged process survived closing the last window'
 }
 
 function Test-Project {
