@@ -199,6 +199,11 @@
     "args": {}
   },
   {
+    "caption": "Toggle Follow File Changes",
+    "command": "toggle_follow_file",
+    "args": {}
+  },
+  {
     "caption": "Toggle Word Wrap",
     "command": "toggle_setting",
     "args": {

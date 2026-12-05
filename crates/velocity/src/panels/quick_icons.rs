@@ -52,6 +52,7 @@ pub(super) fn command(item: &PaletteItem) -> ItemIcon {
         | "clear_bookmarks"
         | "select_all_bookmarks" => return Bookmarks,
         "toggle_minimap"
+        | "toggle_follow_file"
         | "toggle_word_wrap"
         | "fold"
         | "fold_by_level"

@@ -104,6 +104,8 @@ pub struct Editor {
     pub features: vel_largefile::FeaturePolicy,
     pub document_metrics: vel_largefile::DocumentMetrics,
     pub source_bytes: u64,
+    /// Keeps the caret at the end as the file grows on disk, like `tail -f`.
+    pub follow_file: bool,
     output_panel: bool,
     policy_config: crate::large::FeatureConfig,
     metric_job: Option<
@@ -287,6 +289,7 @@ impl Editor {
             policy_config,
             document_metrics,
             source_bytes: 0,
+            follow_file: false,
             output_panel: false,
             policy_identity: None,
             metric_job: None,

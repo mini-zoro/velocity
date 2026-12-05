@@ -7718,6 +7718,12 @@ impl Panels {
                 )
             } else {
                 let mut hint = crate::large::hint(editor.features, &workspace.ui);
+                if editor.follow_file {
+                    if !hint.is_empty() {
+                        hint.push_str(" · ");
+                    }
+                    hint.push_str(&workspace.ui.following);
+                }
                 if editor.layout.borrow().long.pending() {
                     if !hint.is_empty() {
                         hint.push_str(" · ");

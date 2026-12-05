@@ -101,6 +101,8 @@ pub struct Tab {
     read_from: Option<DiskVersion>,
     /// Pending disk change owned by the real buffer, not by its shadow views.
     reload_deferred: bool,
+    /// A followed file just reloaded; the next frame reveals its new end.
+    pub(crate) follow_reveal: bool,
     pub external: Option<Loaded>,
 }
 /// The disk version a load samples before it reads: the change-detection stamp and the
@@ -263,6 +265,7 @@ impl Tab {
             disk_stamp: None,
             read_from: None,
             reload_deferred: false,
+            follow_reveal: false,
             external: None,
         };
         crate::workbench::apply_window_layers(&mut tab, settings)?;
@@ -776,7 +779,12 @@ impl Tab {
                     .point_to_byte(loaded.text.clip_point(vel_text::Point { row, column })),
             )
         });
-        if !imported_history {
+        if self.editor.follow_file {
+            let end = self.editor.text.len_bytes();
+            self.editor
+                .set_selection(Selection::from_regions(vec![Region::caret(end)]));
+            self.follow_reveal = true;
+        } else if !imported_history {
             self.editor.set_selection(Selection::from_regions(regions));
         }
         if self.loading.is_none() {

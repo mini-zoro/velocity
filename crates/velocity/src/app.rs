@@ -6435,6 +6435,7 @@ impl AppHandler for App {
             "toggle_setting" => args["setting"]
                 .as_str()
                 .is_some_and(|key| editor.settings.bool(key, false)),
+            "toggle_follow_file" => editor.follow_file,
             // Submenu checkmarks reflect the current state, not the action's label.
             // https://developer.apple.com/design/human-interface-guidelines/menus
             "set_layout" => crate::workbench::menu_layout(&args)
@@ -6748,6 +6749,9 @@ impl AppHandler for App {
                 w.request_frame_at(deadline);
             }
             self.sync_active_view();
+            if std::mem::take(&mut self.workspace.tabs[self.workspace.active].follow_reveal) {
+                self.view.reveal(self.workspace.editor());
+            }
             changed |= self
                 .view
                 .advance_scroll(self.workspace.editor(), Instant::now());

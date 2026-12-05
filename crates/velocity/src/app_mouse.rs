@@ -1027,6 +1027,15 @@ impl App {
                         .set_view_setting(key, json!(!value));
                 }
             }
+            "toggle_follow_file" => {
+                let editor = self.workspace.editor_mut();
+                editor.follow_file = !editor.follow_file;
+                if editor.follow_file {
+                    // A file opened at the end is already positioned there; otherwise
+                    // enabling follow jumps to the part that the writer appends to.
+                    editor.run("move_to", &json!({"to": "eof"}))?;
+                }
+            }
             "set_setting" => {
                 // https://www.sublimetext.com/docs/settings.html: per-view settings
                 // are the highest ordinary preference layer.

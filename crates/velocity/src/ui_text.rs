@@ -312,6 +312,8 @@ pub(crate) struct Chrome {
     pub appearance_footer: Cow<'static, str>,
     pub jump_footer: Cow<'static, str>,
     pub indexing: Cow<'static, str>,
+    /// Status bar marker while the view follows a file that grows on disk.
+    pub following: Cow<'static, str>,
     pub large_file_hints: [Cow<'static, str>; 5],
     pub vintage_modes: [Cow<'static, str>; 7],
     pub recording: Cow<'static, str>,
@@ -385,6 +387,7 @@ impl Chrome {
             appearance_footer: quick_footer(tr.tr("↑↓ Preview · ↩ Save · ⎋ Cancel")),
             jump_footer: quick_footer(tr.tr("↩ Jump · ⎋ Cancel")),
             indexing: tr.tr("Indexing {percent}%"),
+            following: tr.tr("Following"),
             large_file_hints: [
                 tr.tr("viewport syntax"),
                 tr.tr("indexing off"),
