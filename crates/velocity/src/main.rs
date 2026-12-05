@@ -35,6 +35,7 @@ static ALLOCATOR: vel_platform::allocator::EditorAllocator =
     vel_platform::allocator::EditorAllocator;
 #[cfg(any(target_os = "macos", windows))]
 mod field_chrome;
+mod git_history;
 mod git_ui;
 #[cfg(unix)]
 mod gui_launch;

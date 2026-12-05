@@ -250,3 +250,121 @@ fn tracked_symlink_changes_stay_repository_relative() {
         s.badge(Path::new("link")) == Some(Badge::Modified)
     });
 }
+
+fn commit_at(path: &Path, message: &str, date: &str) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args([
+            "-c",
+            "user.name=Fixture Author",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ])
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn history_lists_newest_first_and_filters_by_path_within_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    git(p, &["init", "-b", "main"]);
+    let repo = Repository::discover(p).unwrap();
+    // Unborn HEAD: no history and no error.
+    assert_eq!(repo.history(None, 10, 100).unwrap(), Default::default());
+
+    fs::write(p.join("a.txt"), "one\n").unwrap();
+    git(p, &["add", "a.txt"]);
+    commit_at(p, "Add a\n\nBody text.", "2026-01-02T23:30:00+09:00");
+    fs::write(p.join("b.txt"), "one\n").unwrap();
+    git(p, &["add", "b.txt"]);
+    commit_at(p, "Add b", "2026-01-03T10:00:00+00:00");
+    fs::write(p.join("a.txt"), "two\n").unwrap();
+    git(p, &["add", "a.txt"]);
+    commit_at(p, "Change a", "2026-01-04T10:00:00+00:00");
+    // A side branch that changes b, merged back without touching a.
+    git(p, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+    fs::write(p.join("b.txt"), "side\n").unwrap();
+    git(p, &["add", "b.txt"]);
+    commit_at(p, "Change b on side", "2026-01-05T10:00:00+00:00");
+    git(p, &["checkout", "-q", "main"]);
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(p)
+        .args([
+            "-c",
+            "user.name=Fixture Author",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "Merge side",
+            "side",
+        ])
+        .env("GIT_AUTHOR_DATE", "2026-01-06T10:00:00+00:00")
+        .env("GIT_COMMITTER_DATE", "2026-01-06T10:00:00+00:00")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let repo = Repository::discover(p).unwrap();
+    let all = repo.history(None, 10, 100).unwrap();
+    let titles: Vec<_> = all.commits.iter().map(|c| c.summary.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Merge side",
+            "Change b on side",
+            "Change a",
+            "Add b",
+            "Add a"
+        ]
+    );
+    assert!(!all.truncated);
+    let first = all.commits.last().unwrap();
+    assert_eq!(first.author, "Fixture Author");
+    assert_eq!(first.short_id().len(), 7);
+    assert!(first.id.starts_with(first.short_id()));
+    // Dates use the author's own time zone, not UTC (14:30 UTC on Jan 2).
+    assert_eq!(first.date(), "2026-01-02");
+    assert_eq!(first.offset, 9 * 3600);
+
+    // Only commits that changed a.txt; the merge left it alone.
+    let a = repo.history(Some(Path::new("a.txt")), 10, 100).unwrap();
+    let titles: Vec<_> = a.commits.iter().map(|c| c.summary.as_str()).collect();
+    assert_eq!(titles, ["Change a", "Add a"]);
+    // Absolute paths inside the worktree work too.
+    let b = repo
+        .history(Some(&repo.root().join("b.txt")), 10, 100)
+        .unwrap();
+    let titles: Vec<_> = b.commits.iter().map(|c| c.summary.as_str()).collect();
+    assert_eq!(titles, ["Change b on side", "Add b"]);
+
+    // The result limit and the walk budget both bound the work.
+    assert_eq!(repo.history(None, 2, 100).unwrap().commits.len(), 2);
+    let short = repo.history(Some(Path::new("a.txt")), 10, 2).unwrap();
+    assert!(short.truncated);
+    assert!(short.commits.is_empty());
+    // Paths outside the repository are rejected.
+    assert!(repo.history(Some(Path::new("../x")), 10, 100).is_err());
+}

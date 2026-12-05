@@ -112,6 +112,53 @@ pub enum DiffTarget {
     /// The blob reachable from HEAD's tree.
     Head,
 }
+/// One commit in a history listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSummary {
+    /// Full hexadecimal object ID.
+    pub id: String,
+    /// First line of the message.
+    pub summary: String,
+    /// Author name.
+    pub author: String,
+    /// Author time, seconds since the Unix epoch.
+    pub seconds: i64,
+    /// Author time zone, seconds east of UTC.
+    pub offset: i32,
+}
+impl CommitSummary {
+    /// Seven-digit abbreviation for display.
+    pub fn short_id(&self) -> &str {
+        &self.id[..self.id.len().min(7)]
+    }
+    /// `YYYY-MM-DD` in the author's own time zone.
+    pub fn date(&self) -> String {
+        let local = self.seconds + i64::from(self.offset);
+        let (year, month, day) = civil_from_days(local.div_euclid(86_400));
+        format!("{year:04}-{month:02}-{day:02}")
+    }
+}
+/// Newest-first commits, bounded by a result limit and a walk budget.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct History {
+    /// Matching commits, newest first.
+    pub commits: Vec<CommitSummary>,
+    /// The walk stopped at its budget before reaching the oldest commit.
+    pub truncated: bool,
+}
+/// Proleptic Gregorian date for a day count from 1970-01-01 (Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
 /// Repository, watcher, worker or path failure.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -435,6 +482,91 @@ impl Repository {
         };
         let upstream = self.reftable.as_ref()?.resolve(upstream.as_ref()).ok()??;
         compare_heads(&self.repo, id?, upstream)
+    }
+    /// Newest-first commits reachable from HEAD, at most `limit` of them, looking at no
+    /// more than `budget` commits. With a path, only commits whose blob at that path
+    /// differs from every parent's (added, changed or removed there) are listed.
+    /// An unborn HEAD has no history. Never writes to the repository.
+    pub fn history(
+        &self,
+        path: Option<&Path>,
+        limit: usize,
+        budget: usize,
+    ) -> Result<History, Error> {
+        let path = path.map(|p| self.relative(p)).transpose()?;
+        let head = if let Some(table) = &self.reftable {
+            match table.head()?.1 {
+                Some(id) => id,
+                None => return Ok(History::default()),
+            }
+        } else {
+            if self.repo.head().map_err(git)?.is_unborn() {
+                return Ok(History::default());
+            }
+            self.repo.head_id().map_err(git)?.detach()
+        };
+        let walk = self
+            .repo
+            .rev_walk([head])
+            .sorting(gix::revision::walk::Sorting::ByCommitTime(
+                gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+            ))
+            .all()
+            .map_err(git)?;
+        let entry =
+            |commit: &gix::Commit<'_>, path: &Path| -> Result<Option<gix::ObjectId>, Error> {
+                Ok(commit
+                    .tree()
+                    .map_err(git)?
+                    .lookup_entry_by_path(path)
+                    .map_err(git)?
+                    .map(|e| e.object_id()))
+            };
+        let mut history = History::default();
+        for (visited, info) in walk.enumerate() {
+            if history.commits.len() >= limit {
+                break;
+            }
+            if visited >= budget {
+                history.truncated = true;
+                break;
+            }
+            let commit = info.map_err(git)?.object().map_err(git)?;
+            if let Some(path) = &path {
+                let here = entry(&commit, path)?;
+                let mut changed = true;
+                let mut parents = 0;
+                for parent in commit.parent_ids() {
+                    parents += 1;
+                    let parent = self.repo.find_commit(parent).map_err(git)?;
+                    if entry(&parent, path)? == here {
+                        changed = false;
+                        break;
+                    }
+                }
+                if parents == 0 {
+                    changed = here.is_some();
+                }
+                if !changed {
+                    continue;
+                }
+            }
+            let author = commit.author().map_err(git)?;
+            let time = author.time().map_err(git)?;
+            history.commits.push(CommitSummary {
+                id: commit.id().to_string(),
+                summary: commit
+                    .message()
+                    .map_err(git)?
+                    .summary()
+                    .to_str_lossy()
+                    .into_owned(),
+                author: author.name.to_str_lossy().trim().to_owned(),
+                seconds: time.seconds,
+                offset: time.offset,
+            });
+        }
+        Ok(history)
     }
     /// Returns raw bytes at HEAD/index, or None for an absent path/unborn HEAD.
     /// Binary blobs stay binary; callers choose decoding/large-file policies.
@@ -801,4 +933,29 @@ fn canonical_event_path(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::*;
+
+    #[test]
+    fn civil_dates_cover_epoch_leap_years_and_negative_days() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        assert_eq!(civil_from_days(20_819), (2027, 1, 1));
+        let commit = |seconds, offset| CommitSummary {
+            id: "0123456789abcdef".into(),
+            summary: String::new(),
+            author: String::new(),
+            seconds,
+            offset,
+        };
+        // 2026-01-02 23:30 at +09:00 is 14:30 UTC the same day.
+        assert_eq!(commit(1_767_364_200, 9 * 3600).date(), "2026-01-02");
+        // 00:30 UTC on Jan 3 is still Jan 2 at -05:00.
+        assert_eq!(commit(1_767_400_200, -5 * 3600).date(), "2026-01-02");
+        assert_eq!(commit(0, 0).short_id(), "0123456");
+    }
 }
