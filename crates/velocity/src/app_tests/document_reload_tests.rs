@@ -138,3 +138,57 @@ fn selection_and_shift_anchor_survive_external_inserts() {
             .any(|tab| tab.path.as_ref() == Some(&root.join("b.txt")))
     );
 }
+
+#[test]
+fn follow_file_keeps_the_caret_at_the_growing_end_and_is_off_by_default() {
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().canonicalize().unwrap().join("server.log");
+    std::fs::write(&path, "first\nsecond\n").unwrap();
+    let mut a = app("", None, sessions());
+    a.workspace
+        .open(crate::cli::FileLocation::path_only(path.clone()))
+        .unwrap();
+    let document = a.workspace.active;
+    // Off by default: a reload keeps the reader's caret where it was.
+    assert!(!a.workspace.editor().follow_file);
+    assert!(!a.command_checked("toggle_follow_file", "{}"));
+    std::fs::write(&path, "first\nsecond\nthird\n").unwrap();
+    a.workspace.apply_file_changes(vec![Ok(vec![path.clone()])]);
+    assert_eq!(a.workspace.editor().caret, 0);
+    assert!(!a.workspace.tabs[document].follow_reveal);
+
+    // Enabling follow moves to the end right away.
+    a.run_named(None, "toggle_follow_file", &json!({}));
+    assert!(a.workspace.editor().follow_file);
+    assert!(a.command_checked("toggle_follow_file", "{}"));
+    assert_eq!(a.workspace.editor().caret, "first\nsecond\nthird\n".len());
+    assert!(
+        a.scene()
+            .layers
+            .into_iter()
+            .flat_map(|layer| layer.text)
+            .any(|run| run.text.contains("Following")),
+        "the status bar shows that the view follows the file"
+    );
+
+    // Appended lines move the caret to the new end and ask the frame to reveal it.
+    let grown = "first\nsecond\nthird\nfourth\nfifth\n";
+    std::fs::write(&path, grown).unwrap();
+    a.workspace.apply_file_changes(vec![Ok(vec![path.clone()])]);
+    assert_eq!(a.workspace.editor().text, grown);
+    assert_eq!(a.workspace.editor().caret, grown.len());
+    assert!(a.workspace.tabs[document].follow_reveal);
+
+    // Turning it off keeps the caret and stops following later writes.
+    a.run_named(None, "toggle_follow_file", &json!({}));
+    assert!(!a.workspace.editor().follow_file);
+    a.workspace.tabs[document].follow_reveal = false;
+    a.workspace
+        .editor_mut()
+        .run("move_to", &json!({"to": "bof"}))
+        .unwrap();
+    std::fs::write(&path, format!("{grown}sixth\n")).unwrap();
+    a.workspace.apply_file_changes(vec![Ok(vec![path.clone()])]);
+    assert_eq!(a.workspace.editor().caret, 0);
+    assert!(!a.workspace.tabs[document].follow_reveal);
+}
