@@ -7961,6 +7961,9 @@ mod build_commands_tests;
 #[path = "app_tests/build_output_tests.rs"]
 mod build_output_tests;
 #[cfg(test)]
+#[path = "app_tests/close_release_tests.rs"]
+mod close_release_tests;
+#[cfg(test)]
 #[path = "app_tests/decode_policy_tests.rs"]
 mod decode_policy_tests;
 #[cfg(test)]
