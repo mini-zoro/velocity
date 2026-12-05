@@ -1,38 +1,121 @@
 //! Opt-in, process-wide allocator relief for completed large document work.
 
+#[cfg(any(target_os = "macos", windows, test))]
+use std::time::{Duration, Instant};
+
 /// Minimum logical size of a document or composite edit worth scheduling.
 pub const LARGE_WORK_BYTES: usize = 1024 * 1024;
 
+/// A closed document below this size leaves too little to justify paging the
+/// process out; the next frame would fault the same pages back in.
+#[cfg(any(windows, test))]
+const CLOSE_RELEASE_BYTES: u64 = LARGE_WORK_BYTES as u64;
+/// Rate limit for close-driven releases, so closing tabs in a burst does not
+/// repeatedly evict a working set that is still being used.
+#[cfg(any(windows, test))]
+const CLOSE_RELEASE_COOLDOWN: Duration = Duration::from_secs(2);
+/// A close that released at least this much is worth an immediate release,
+/// even during the cooldown after an earlier close.
+#[cfg(any(windows, test))]
+const CLOSE_RELEASE_FORCE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Coalesces bytes released by closed tabs and decides when the OS should be
+/// asked for them back.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(crate) struct CloseRelease {
+    pending: u64,
+    last: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl CloseRelease {
+    pub(crate) fn note(&mut self, bytes: usize) {
+        self.pending = self.pending.saturating_add(bytes as u64);
+    }
+
+    /// Takes the accumulated bytes when a release is due. Bytes that stay
+    /// pending during the cooldown are returned with the next release.
+    pub(crate) fn take(&mut self, now: Instant) -> Option<u64> {
+        if self.pending < CLOSE_RELEASE_BYTES {
+            return None;
+        }
+        if self.pending < CLOSE_RELEASE_FORCE_BYTES
+            && self
+                .last
+                .is_some_and(|last| now.saturating_duration_since(last) < CLOSE_RELEASE_COOLDOWN)
+        {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.pending))
+    }
+}
+
+thread_local! {
+    /// Diagnostic count for tests: close-release requests on the calling thread.
+    static CLOSE_RELEASE_REQUESTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Large close-release requests made on the calling thread. Diagnostic only.
+#[doc(hidden)]
+pub fn close_release_requests() -> u64 {
+    CLOSE_RELEASE_REQUESTS.with(std::cell::Cell::get)
+}
+
+/// Asks the platform to take back pages after a document tab closed.
+///
+/// `held` is what the tab itself held, used on macOS for the same large-close
+/// allocator pass as before. `released` is what this close made unreachable in
+/// the process; a document still open in another tab (or retained for a CLI
+/// waiter) passes zero. Windows coalesces released bytes and, once enough has
+/// accumulated, compacts the heap and trims the process working set. Other
+/// platforms have no allocator relief to run.
+pub fn request_close_release(held: usize, released: usize) {
+    if released >= LARGE_WORK_BYTES {
+        CLOSE_RELEASE_REQUESTS.with(|count| count.set(count.get().saturating_add(1)));
+    }
+    #[cfg(target_os = "macos")]
+    if held >= LARGE_WORK_BYTES {
+        request();
+    }
+    #[cfg(windows)]
+    if enabled() {
+        crate::memory_guard::windows::request_close_release(released);
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = held;
+}
+
+#[cfg(any(target_os = "macos", windows))]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::{
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock, atomic::AtomicU64},
     thread::{self, Thread},
-    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "macos")]
 const QUIET_MS: u64 = 750;
 #[cfg(target_os = "macos")]
 const COOLDOWN_MS: u64 = 5_000;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 static ENABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
 
-/// Enables automatic relief for an interactive process, without starting a worker.
+/// Enables interactive relief. macOS starts its allocator worker on demand;
+/// Windows may release after a tab closes. Does not start a worker itself.
 pub fn enable() {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     ENABLED.store(true, Ordering::Relaxed);
 }
 
 /// True in an interactive process where requests have an effect.
 pub fn enabled() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     return ENABLED.load(Ordering::Relaxed);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     false
 }
 
@@ -185,4 +268,61 @@ pub fn measure_relief() -> std::io::Result<usize> {
     }
     #[cfg(not(target_os = "macos"))]
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_release_coalesces_until_enough_was_freed() {
+        let now = Instant::now();
+        let mut release = CloseRelease::default();
+        assert_eq!(release.take(now), None);
+        release.note(LARGE_WORK_BYTES / 2);
+        assert_eq!(release.take(now), None);
+        release.note(LARGE_WORK_BYTES / 2);
+        assert_eq!(release.take(now), Some(CLOSE_RELEASE_BYTES));
+        // The taken bytes start over, so one more close is too small again.
+        release.note(LARGE_WORK_BYTES / 2);
+        assert_eq!(release.take(now), None);
+    }
+
+    #[test]
+    fn close_release_is_rate_limited_but_a_large_close_does_not_wait() {
+        let start = Instant::now();
+        let mut release = CloseRelease::default();
+        release.note(CLOSE_RELEASE_BYTES as usize);
+        assert_eq!(release.take(start), Some(CLOSE_RELEASE_BYTES));
+
+        release.note(CLOSE_RELEASE_BYTES as usize);
+        assert_eq!(release.take(start + CLOSE_RELEASE_COOLDOWN / 2), None);
+        assert_eq!(
+            release.take(start + CLOSE_RELEASE_COOLDOWN),
+            Some(CLOSE_RELEASE_BYTES)
+        );
+
+        release.note(CLOSE_RELEASE_FORCE_BYTES as usize);
+        release.note(CLOSE_RELEASE_BYTES as usize);
+        assert_eq!(
+            release.take(start + CLOSE_RELEASE_COOLDOWN),
+            Some(CLOSE_RELEASE_FORCE_BYTES + CLOSE_RELEASE_BYTES)
+        );
+    }
+
+    #[test]
+    fn close_release_saturates_and_ignores_empty_requests() {
+        let now = Instant::now();
+        let mut release = CloseRelease::default();
+        assert_eq!(release.take(now), None);
+        release.note(usize::MAX);
+        release.note(usize::MAX);
+        assert_eq!(release.take(now), Some(u64::MAX));
+
+        let before = close_release_requests();
+        request_close_release(LARGE_WORK_BYTES, 0);
+        assert_eq!(close_release_requests(), before);
+        request_close_release(LARGE_WORK_BYTES, LARGE_WORK_BYTES);
+        assert_eq!(close_release_requests(), before + 1);
+    }
 }

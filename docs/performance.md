@@ -260,6 +260,14 @@ cooldown. This is why a sample immediately after closing a tab or returning to
 idle is not comparable to a settled reading. A cold recompile after idle also
 needs to be accounted for when timing the next highlight.
 
+Windows has no allocator relief equivalent, so closing a tab that released at
+least 1 MiB compacts the process heap and trims the process working set; closes
+within two seconds coalesce, and a close of 8 MiB or more releases at once. The
+[Windows Desktop workflow](../scripts/windows-desktop/README.md) check 12 opens a
+50 MiB document, closes its tab and requires at least 16 MiB of working set to be
+released after the release settles. That check needs an interactive desktop and
+is not part of the macOS footprint gate.
+
 ## Memory gate
 
 The [macOS GUI workflow](../.github/workflows/gui-e2e.yml) builds with the bundled

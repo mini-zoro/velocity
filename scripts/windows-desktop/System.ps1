@@ -432,7 +432,12 @@ function Test-LargeFile {
         $rows = [int]((50MB) / (($template -f 0).Length + 2))
         for ($i = 0; $i -lt $rows; $i++) { $writer.WriteLine(($template -f $i)) }
     } finally { $writer.Dispose() }
+    # Keep one tab open so the large tab closes as an individual tab, and the
+    # window (and process) survives for the working-set reading.
+    $keep = Join-Path $ctx.CaseRoot 'keep-open.txt'
+    Write-Utf8 $keep "keep this tab open`n"
     $window = Start-Editor 'large-fixture'
+    Open-File $window $keep 'keep-open'
     $before = Get-Frame $window text
     try {
         $timer = [Diagnostics.Stopwatch]::StartNew()
@@ -453,6 +458,30 @@ function Test-LargeFile {
         $ctx.Check.metrics["page_${page}_row"] = $next
         $row = $next
         Save-Evidence $window "page-down-$page"
+    }
+    Invoke-Probe 'Closing the large tab returns its working set' {
+        $editorProcessId = [VelocityDesktop.Native]::Pid($window)
+        $openWorkingSet = (Get-Process -Id $editorProcessId).WorkingSet64
+        Send-Key $window @('Ctrl', 'W')
+        $null = Wait-Until 'large tab closes and the kept tab stays active' {
+            $title = [VelocityDesktop.Native]::Title($window)
+            $title -notlike '*large.txt*' -and $title -like '*keep-open.txt*'
+        }
+        # The release runs after the close; give a slow runner time to settle
+        # and the process to fault its remaining pages back in.
+        Start-Sleep -Seconds 5
+        $closedWorkingSet = (Get-Process -Id $editorProcessId).WorkingSet64
+        $released = $openWorkingSet - $closedWorkingSet
+        $ctx.Check.metrics['close_release'] = @{
+            open_working_set_bytes=$openWorkingSet
+            closed_working_set_bytes=$closedWorkingSet
+            released_bytes=$released
+        }
+        # Generous: the 50 MiB document holds far more than this. Without the
+        # release, Windows keeps the freed heap pages resident and the drop is
+        # a small fraction of it.
+        Assert-That ($released -ge 16MB) "Closing the 50 MiB tab released only $([math]::Round($released / 1MB, 1)) MiB of working set"
+        Save-Evidence $window 'large-tab-closed'
     }
 }
 

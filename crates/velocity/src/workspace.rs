@@ -177,6 +177,20 @@ fn prepare_disk_load_on(
     }
 }
 impl Tab {
+    /// Bytes this tab's document holds: its text and, for a binary document,
+    /// its snapshot. Layout and highlight caches live in the parked view.
+    pub(crate) fn held_bytes(&self) -> usize {
+        let binary = self
+            .editor
+            .binary
+            .as_ref()
+            .map_or(0, |binary| binary.view.len_bytes());
+        self.editor
+            .text
+            .len_bytes()
+            .max(usize::try_from(binary).unwrap_or(usize::MAX))
+    }
+
     pub(crate) fn restore_scroll(&mut self, state: &vel_session::ViewState) {
         // Before font metrics, main used this scaled 20 px grid plus logical padding.
         let settings = &self.editor.settings;
@@ -3418,9 +3432,14 @@ impl Workspace {
         if let Some(index) = self.tabs.iter().rposition(|tab| tab.goto_preview) {
             let tab = self.tabs.remove(index);
             self.closed_sheet_generation = self.closed_sheet_generation.wrapping_add(1);
-            if tab.editor.text.len_bytes() >= vel_platform::memory_pressure::LARGE_WORK_BYTES {
-                vel_platform::memory_pressure::request();
-            }
+            let held = tab.held_bytes();
+            let document_closed = !self
+                .tabs
+                .iter()
+                .any(|other| other.session_document == tab.session_document);
+            drop(tab);
+            let released = if document_closed { held } else { 0 };
+            vel_platform::memory_pressure::request_close_release(held, released);
             if self.active == index {
                 self.active = self.workbench.groups[self.workbench.active]
                     .focused
@@ -3668,13 +3687,16 @@ impl Workspace {
                 self.closed_files.remove(0);
             }
         }
-        if self.stdout_sheets.contains(&sheet) {
+        let stdout = self.stdout_sheets.contains(&sheet);
+        if stdout {
             self.closed_text.insert(sheet, tab.editor.text.clone());
         }
+        // Text and the binary snapshot are what the tab held. Layout, highlight
+        // and decode caches live in the parked view, pruned on the next sync.
+        let held = tab.held_bytes();
         for group in &mut self.workbench.groups {
             group.remove(sheet);
         }
-        let large = tab.editor.text.len_bytes() >= vel_platform::memory_pressure::LARGE_WORK_BYTES;
         let closed = self.tabs.remove(index);
         self.closed_sheet_generation = self.closed_sheet_generation.wrapping_add(1);
         if let Some(path) = closed.path.as_deref()
@@ -3685,10 +3707,15 @@ impl Workspace {
         {
             watcher.unwatch(path);
         }
+        // A document still open in another tab (or retained for a CLI waiter)
+        // keeps its text, so only the closed tab's own caches went away.
+        let document_closed = !self
+            .tabs
+            .iter()
+            .any(|tab| tab.session_document == closed.session_document);
         drop(closed);
-        if large {
-            vel_platform::memory_pressure::request();
-        }
+        let released = if document_closed && !stdout { held } else { 0 };
+        vel_platform::memory_pressure::request_close_release(held, released);
         if self.tabs.is_empty() {
             self.tabs
                 .push(Tab::new(Text::new(), &self.settings, &self.keymap)?);
