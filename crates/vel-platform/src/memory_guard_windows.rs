@@ -1,6 +1,6 @@
 use crate::MemoryPressure;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     mem::size_of,
     ptr::NonNull,
     time::{Duration, Instant},
@@ -12,7 +12,7 @@ use windows_sys::Win32::{
             CreateMemoryResourceNotification, GetProcessHeap, HeapCompact,
             LowMemoryResourceNotification, QueryMemoryResourceNotification,
         },
-        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
+        ProcessStatus::{EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX},
         Threading::GetCurrentProcess,
     },
 };
@@ -79,5 +79,34 @@ pub(crate) fn compact_heap() {
         if !heap.is_null() {
             HeapCompact(heap, 0);
         }
+    }
+}
+
+thread_local! {
+    static CLOSE_RELEASE: RefCell<crate::memory_pressure::CloseRelease> = RefCell::default();
+}
+
+/// Coalesces bytes freed by closed tabs. Once enough has accumulated, the heap
+/// is compacted and the process working set is trimmed, so Task Manager's
+/// memory figure follows the document down instead of staying at its peak.
+/// Runs on the UI thread during close, which is why the policy rate limits it.
+pub(crate) fn request_close_release(bytes: usize) {
+    let now = Instant::now();
+    let due = CLOSE_RELEASE.with_borrow_mut(|release| {
+        release.note(bytes);
+        release.take(now)
+    });
+    if due.is_some() {
+        compact_heap();
+        trim_working_set();
+    }
+}
+
+fn trim_working_set() {
+    // SAFETY: GetCurrentProcess is a pseudo-handle with the access right
+    // EmptyWorkingSet needs. The call moves this process's resident pages to
+    // standby; it does not touch another process or the pagefile.
+    unsafe {
+        EmptyWorkingSet(GetCurrentProcess());
     }
 }

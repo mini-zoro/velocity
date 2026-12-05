@@ -47,7 +47,7 @@ Use a new result directory per run.
     Ctrl+, from the editor brings the same HWND forward. With `ui_language` switched to `zh-Hans` in the
     User file, the open window retitles itself `设置` and redraws in Chinese. Ctrl+W closes it. After each
     close the editor is foreground again with its text unchanged.
-12. Approximately 50 MiB of numbered text: time to the first content frame, working set and three Page Downs.
+12. Approximately 50 MiB of numbered text: time to the first content frame, working set and three Page Downs. Closing that tab while another stays open must release at least 16 MiB of working set.
 13. Silent install, shortcut, Explorer and uninstall registration, PATH, installed launch and uninstall cleanup.
 14. Force-kill after a durable dirty-buffer autosave, then relaunch and verify recovered text.
 15. Microsoft Pinyin candidate position and commit. On a hosted runner with the inbox Pinyin binary, the driver tries adding its user input profile and restores the original list in `finally`. Otherwise, or if activation needs a sign-in, report SKIP. No language-pack downloads or reboot.
