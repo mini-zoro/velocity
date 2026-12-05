@@ -40,6 +40,7 @@ struct Composition {
     // A request outside the primary preedit can target one document span.
     replacement: Option<Range<usize>>,
     marks: Vec<Range<usize>>,
+    preserves_line_positions: bool,
 }
 impl Composition {
     fn original_range(&self, index: usize) -> Range<usize> {
@@ -1296,6 +1297,7 @@ impl Editor {
             selection,
             replacement,
             marks: Vec::with_capacity(count),
+            preserves_line_positions: false,
         });
         let len = composition.contents.len();
         let mut edits = Vec::with_capacity(count);
@@ -1313,6 +1315,11 @@ impl Editor {
         }
         let mut preview = self.buffer.text().clone();
         preview.apply_edits(&edits);
+        composition.preserves_line_positions = crate::annotations::preserves_line_positions(
+            self.buffer.text(),
+            &preview,
+            edits.iter().map(|edit| &edit.range),
+        );
         let mut layout = self.layout.borrow_mut();
         if previous.is_some_and(|c| c.replacement != composition.replacement) {
             layout.invalidate();
@@ -1343,6 +1350,14 @@ impl Editor {
         self.marked = Some(mark);
         self.composition = Some(composition);
         self.revision += 1;
+    }
+    pub(crate) fn display_preserves_line_positions(&self) -> bool {
+        match &self.composition {
+            Some(c) => {
+                c.preserves_line_positions && c.base == (self.buffer.id(), self.buffer.change_id())
+            }
+            None => self.revision == self.buffer.change_id().0,
+        }
     }
     fn commit_composition(
         &mut self,

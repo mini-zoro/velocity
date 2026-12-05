@@ -14,10 +14,25 @@ use vel_text::Text;
 
 #[path = "fold_state.rs"]
 pub(crate) mod fold_state;
+#[cfg(test)]
+#[path = "mini_diff_gutter_tests.rs"]
+mod mini_diff_gutter_tests;
 // Public spelling_selector default (scope facts, not bundled package content):
 // https://sublime-text-unofficial-documentation.readthedocs.io/en/latest/reference/settings.html#system-and-miscellaneous-settings
 pub const SPELLING_SELECTOR: &str = "markup.raw, source string.quoted - punctuation - meta.preprocessor.c.include, source comment - source comment.block.preprocessor, -(source, constant, keyword, storage, support, variable, markup.underline.link, meta.tag)";
 pub const ENGLISH: &str = "Packages/Language - English/en_US.dic";
+
+pub(crate) fn preserves_line_positions<'a>(
+    before: &Text,
+    after: &Text,
+    mut replaced: impl Iterator<Item = &'a Range<usize>>,
+) -> bool {
+    // If no replaced span removes an LF, equal line counts prove no LF was inserted.
+    before.len_lines() == after.len_lines()
+        && replaced
+            .all(|r| r.is_empty() || before.byte_to_line(r.start) == before.byte_to_line(r.end))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Config {
     path: Option<PathBuf>,
@@ -214,13 +229,15 @@ pub struct Annotations {
     config: Option<Config>,
     identity: Option<(BufferId, ChangeId)>,
     pub current: Option<Publication>,
+    // Only the gutter can reuse current.hunks between exact publications.
+    gutter_valid: bool,
     pub inline: BTreeSet<usize>,
     base: Text,
     path: Option<PathBuf>,
     packages: Option<PathBuf>,
     epoch: u64,
     serial: u64,
-    settings_revision: u64,
+    settings_identity: u64,
     navigation_dictionary: bool,
     fold_states: fold_state::FoldStates,
     requests: BTreeMap<ViewId, (ChangeId, Range<usize>, usize)>,
@@ -244,13 +261,14 @@ impl Annotations {
             config: None,
             identity: None,
             current: None,
+            gutter_valid: false,
             inline: BTreeSet::new(),
             base,
             path: None,
             packages: None,
             epoch: 0,
             serial: 0,
-            settings_revision: u64::MAX,
+            settings_identity: u64::MAX,
             navigation_dictionary: false,
             fold_states: Default::default(),
             requests: BTreeMap::new(),
@@ -277,6 +295,7 @@ impl Annotations {
         self.refresh_reference();
     }
     fn clear_current(&mut self) {
+        self.gutter_valid = false;
         if let Some(old) = self.current.take() {
             crate::language::retire(old);
         }
@@ -326,6 +345,7 @@ impl Annotations {
         &mut self,
         buffer: &Buffer,
         settings: &Settings,
+        before: &Text,
         from: ChangeId,
         changes: &ChangeSet,
     ) {
@@ -333,9 +353,15 @@ impl Annotations {
             return;
         }
         if self.identity == Some((buffer.id(), from))
-            && self.settings_revision == settings.revision()
+            && self.settings_identity == settings.cache_identity()
             && self.config.as_ref().is_some_and(|c| c.epoch == self.epoch)
         {
+            self.gutter_valid = self.gutter_valid
+                && preserves_line_positions(
+                    before,
+                    buffer.text(),
+                    changes.changes().iter().map(|change| &change.old_range),
+                );
             let identity = (buffer.id(), buffer.change_id());
             if self
                 .config
@@ -368,7 +394,7 @@ impl Annotations {
             return;
         }
         let identity = (buffer.id(), buffer.change_id());
-        let reconfigure = self.settings_revision != settings.revision()
+        let reconfigure = self.settings_identity != settings.cache_identity()
             || self.config.as_ref().is_none_or(|c| c.epoch != self.epoch)
             || self.identity.is_none_or(|i| i.0 != buffer.id());
         if reconfigure {
@@ -384,7 +410,7 @@ impl Annotations {
             }
             config.spell &= self.allowed.1;
             config.navigation_dictionary = self.navigation_dictionary && self.allowed.1;
-            self.settings_revision = settings.revision();
+            self.settings_identity = settings.cache_identity();
             // No dictionary or diff work when both settings disable the features.
             if config.mini == false && !config.spell && !config.navigation_dictionary {
                 self.staged = Jobs::default();
@@ -410,6 +436,8 @@ impl Annotations {
             self.clear_current();
             self.inline.clear();
         } else if self.identity != Some(identity) {
+            // Without the observed transaction's old snapshot, the rows are unproven.
+            self.gutter_valid = false;
             if self
                 .config
                 .as_ref()
@@ -492,6 +520,7 @@ impl Annotations {
                 && self.identity == Some(p.identity)
                 && self.epoch == p.epoch
             {
+                self.gutter_valid = !p.hunks.is_empty();
                 if let Some(old) = self.current.replace(p) {
                     crate::language::retire(old);
                 }
@@ -504,6 +533,20 @@ impl Annotations {
         self.current
             .as_ref()
             .filter(|p| p.identity == (buffer, version) && p.epoch == self.epoch)
+    }
+    pub(crate) fn gutter_hunks(&self, buffer: &Buffer) -> &[Hunk] {
+        let identity = (buffer.id(), buffer.change_id());
+        if self.gutter_valid
+            && self.identity == Some(identity)
+            && let Some(p) = &self.current
+            && p.identity.0 == identity.0
+            && p.epoch == self.epoch
+            && (p.identity == identity || self.pending != 0)
+        {
+            &p.hunks
+        } else {
+            &[]
+        }
     }
 }
 fn worker(
