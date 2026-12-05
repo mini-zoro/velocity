@@ -169,6 +169,7 @@
   "selection_description_column_type": {"effect": "immediate"},
   "set_unsaved_view_name": {"effect": "immediate"},
   "set_unsaved_view_name_for_syntax": {"effect": "immediate"},
+  "settings_sync_dir": {"effect": "immediate"},
   "shift_tab_unindent": {"effect": "immediate"},
   "show_definitions": {"effect": "immediate"},
   "show_encoding": {"effect": "immediate"},

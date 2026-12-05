@@ -2802,6 +2802,7 @@ impl App {
                 | "reopen_last_file"
                 | "open_recent_file"
                 | "prompt_open_file"
+                | "sync_settings"
         ) {
             let result = self.apply_named_action(window, name, args);
             // The file picker can open valid paths in a batch that also reports errors.
@@ -3419,6 +3420,61 @@ impl App {
         }
         true
     }
+    /// Pushes and pulls `Packages/User` through the folder in `settings_sync_dir`.
+    fn sync_settings(&mut self) {
+        let message = match &self.workspace.data_dir {
+            None => self
+                .workspace
+                .translations
+                .tr("Settings Sync needs a profile folder")
+                .into_owned(),
+            Some(dir) => {
+                let remote = self
+                    .workspace
+                    .settings
+                    .string("settings_sync_dir", "")
+                    .to_owned();
+                if remote.trim().is_empty() {
+                    self.workspace
+                        .translations
+                        .tr("Set Settings Sync Folder in Settings first")
+                        .into_owned()
+                } else {
+                    match crate::settings_sync::sync_to(dir, &remote) {
+                        Ok(report) => self.sync_report_text(&report),
+                        Err(error) => self
+                            .workspace
+                            .translations
+                            .tr_fmt("Settings Sync failed: {detail}", &[("detail", error)]),
+                    }
+                }
+            }
+        };
+        self.panels.set_message(message);
+    }
+
+    fn sync_report_text(&self, report: &crate::settings_sync::Report) -> String {
+        let tr = &self.workspace.translations;
+        if report.is_empty() {
+            return tr.tr("Settings already in sync").into_owned();
+        }
+        let count = |items: &Vec<String>| [("count", items.len().to_string())];
+        let mut parts = Vec::new();
+        if !report.imported.is_empty() {
+            parts.push(tr.tr_fmt("Imported {count}", &count(&report.imported)));
+        }
+        if !report.exported.is_empty() {
+            parts.push(tr.tr_fmt("Exported {count}", &count(&report.exported)));
+        }
+        if !report.conflicts.is_empty() {
+            parts.push(tr.tr_fmt("Conflict copies {count}", &count(&report.conflicts)));
+        }
+        if !report.errors.is_empty() {
+            parts.push(tr.tr_fmt("Failed {count}", &count(&report.errors)));
+        }
+        format!("{}: {}", tr.tr("Settings Sync"), parts.join(", "))
+    }
+
     fn apply_named_action(
         &mut self,
         window: Option<&WindowHandle>,
@@ -3441,6 +3497,10 @@ impl App {
             if window.is_some() {
                 launch.open()?;
             }
+            return Ok(());
+        }
+        if name == "sync_settings" {
+            self.sync_settings();
             return Ok(());
         }
         if name == "choose_font" {
@@ -7971,6 +8031,9 @@ mod save_dispatch_tests;
 #[cfg(test)]
 #[path = "app_tests/settings_behavior_tests.rs"]
 mod settings_behavior_tests;
+#[cfg(test)]
+#[path = "app_tests/settings_sync_tests.rs"]
+mod settings_sync_tests;
 #[cfg(test)]
 #[path = "app_tests/settings_ui_tests.rs"]
 mod settings_ui_tests;

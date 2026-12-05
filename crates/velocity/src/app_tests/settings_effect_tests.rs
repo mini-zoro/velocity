@@ -105,6 +105,7 @@ fn alternate(key: &str, default: &Value, root: &Path) -> Value {
         "spelling_selector" => json!("string"),
         "sub_word_separators" => json!("-"),
         "sublime_merge_path" => json!(root.join("alternate/smerge")),
+        "settings_sync_dir" => json!(root.join("alternate/sync")),
         "tab_size" => json!(8),
         "ui_font_face" => json!("Times New Roman"),
         "ui_font_size" => json!(18),
@@ -1232,6 +1233,10 @@ fn exercise(app: &mut App, key: &str, root: &Path) -> String {
         | "syntax_detection_size_limit"
         | "large_file.load_bytes" => document_probe(app, key, root),
         "hot_exit" | "remember_open_files" => session_probe(app, key, root),
+        "settings_sync_dir" => {
+            app.run_named(None, "sync_settings", &json!({}));
+            app.panels.message.to_string()
+        }
         "auto_close_tags"
         | "auto_indent"
         | "auto_match_enabled"
@@ -1396,6 +1401,7 @@ fn shipped_user_settings_change_the_scene_or_operation() {
                 | "hot_exit"
                 | "remember_open_files"
                 | "close_windows_when_empty"
+                | "settings_sync_dir"
         ) && fingerprints[0].1 == fingerprints[1].1
         {
             no_operation_diff.insert(key);

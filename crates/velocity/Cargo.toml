@@ -27,6 +27,7 @@ libc = "=0.2.191"
 bincode = "1.3"
 vel-build = { path = "../vel-build" }
 vel-session = { path = "../vel-session" }
+blake3 = "1"
 vel-highlight = { path = "../vel-highlight" }
 vel-export = { path = "../vel-export" }
 vel-index = { path = "../vel-index" }
