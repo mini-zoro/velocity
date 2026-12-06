@@ -192,6 +192,9 @@ pub struct Sessions {
     /// The window just closed, kept so a Dock reopen in the same process can
     /// restore its unsaved buffers instead of opening a blank window.
     pub(crate) reopen_draft: Option<(Window, Vec<Document>)>,
+    /// The detached record `reopen_draft` came from; adopting it after the
+    /// in-process reopen keeps a cold launch from restoring it a second time.
+    reopen_departure: Option<u64>,
     profile: Option<PathBuf>,
     workspaces: BTreeMap<PathBuf, Writer>,
     failed_writers: BTreeSet<Option<PathBuf>>,
@@ -330,6 +333,7 @@ impl Sessions {
             writer: None,
             writer_path: path,
             reopen_draft: None,
+            reopen_departure: None,
             profile: data.map(Path::to_owned),
             workspaces: BTreeMap::new(),
             failed_writers: BTreeSet::new(),
@@ -1029,18 +1033,28 @@ impl Sessions {
         if for_reopen {
             self.reopen_draft = Some((window.clone(), documents.clone()));
         }
-        self.departures
-            .stage(Session {
-                windows: vec![window],
-                documents,
-                ..Session::default()
-            })
-            .map(Some)
+        let (departure, path) = self.departures.stage(Session {
+            windows: vec![window],
+            documents,
+            ..Session::default()
+        })?;
+        if for_reopen {
+            self.reopen_departure = Some(departure);
+        }
+        Ok(Some(path))
     }
 
     /// The window that closed last with unsaved buffers, taken once by a reopen.
     pub(crate) fn take_reopen_draft(&mut self) -> Option<(Window, Vec<Document>)> {
         self.reopen_draft.take()
+    }
+
+    /// The reopened window owns these buffers now; a cold launch must not
+    /// restore the detached record as a second window.
+    pub(crate) fn adopt_reopen_departure(&mut self) {
+        if let Some(id) = self.reopen_departure.take() {
+            self.departures.adopt_through(id);
+        }
     }
 
     pub fn finish_departure(&mut self, id: u64) -> Result<(), String> {

@@ -1197,6 +1197,9 @@
       {"caption":"Show Build Results","command":"show_panel","args":{"panel":"output.exec"}},
       {"caption":"Run Syntax Tests","command":"run_syntax_tests"},
       {"caption":"-"},
+      {"caption":"Git: Open Repository","command":"git_open_repository"},
+      {"caption":"Git: File History","command":"git_file_history"},
+      {"caption":"-"},
       {
         "caption": "Start or Stop Macro Recording",
         "command": "toggle_record_macro"
