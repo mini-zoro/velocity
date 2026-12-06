@@ -112,6 +112,7 @@ fn windows_resources(out: &Path) -> io::Result<()> {
     let source = packaging.join("velocity.rc");
     println!("cargo:rerun-if-changed=packaging/velocity.ico");
     println!("cargo:rerun-if-changed=packaging/velocity.rc");
+    println!("cargo:rerun-if-changed=packaging/velocity.manifest");
     let template = fs::read_to_string(source)?;
     for (bin, subsystem) in [
         ("velocity", "Velocity editor"),

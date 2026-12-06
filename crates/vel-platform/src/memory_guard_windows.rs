@@ -86,23 +86,52 @@ thread_local! {
     static CLOSE_RELEASE: RefCell<crate::memory_pressure::CloseRelease> = RefCell::default();
 }
 
-/// Coalesces bytes freed by closed tabs. Once enough has accumulated, the heap
-/// is compacted and the process working set is trimmed, so Task Manager's
-/// memory figure follows the document down instead of staying at its peak.
-/// Runs on the UI thread during close, which is why the policy rate limits it.
+/// Records bytes freed by a closed tab or window. The compaction itself runs
+/// later, from [`flush_close_release`] on the UI thread's poll: by then the
+/// highlight, analysis and layout workers have dropped their snapshots of the
+/// closed document, so the pages are actually free.
 pub(crate) fn request_close_release(bytes: usize) {
     let now = Instant::now();
-    let due = CLOSE_RELEASE.with_borrow_mut(|release| {
-        release.note(bytes);
-        release.take(now)
-    });
-    if due.is_some() {
-        compact_heap();
-        trim_working_set();
+    CLOSE_RELEASE.with_borrow_mut(|release| release.note(bytes, now));
+}
+
+/// A closed window always frees at least its surface, frame buffers and the
+/// thread's document caches, even when the platform layer cannot measure them.
+/// Non-interactive processes (benchmarks, helpers) do not run the relief.
+pub(crate) fn request_window_close_release() {
+    if crate::memory_pressure::enabled() {
+        request_close_release(crate::memory_pressure::LARGE_WORK_BYTES);
     }
 }
 
-fn trim_working_set() {
+/// Matches the watchdog's quiet period: no purge while the user is typing, or
+/// the next frame faults the same pages straight back in.
+pub(crate) const CLOSE_RELEASE_QUIET: Duration = Duration::from_millis(750);
+
+/// Performs the deferred close-driven release once its settle window passed and
+/// the user is not typing. Returns the bytes it accounted for; cheap to call on
+/// every poll tick.
+pub(crate) fn flush_close_release(now: Instant, quiet: bool) -> Option<u64> {
+    if !quiet {
+        return None;
+    }
+    let released = CLOSE_RELEASE.with_borrow_mut(|release| release.take_due(now));
+    if released.is_some() {
+        compact_heap();
+        trim_working_set();
+    }
+    released
+}
+
+/// When the deferred close release becomes due, so the event loop can wake for
+/// it. The loop otherwise sleeps until the next message, and an editor left
+/// alone after closing a tab would keep the pages until the user moved the
+/// mouse.
+pub(crate) fn close_release_due() -> Option<Instant> {
+    CLOSE_RELEASE.with_borrow(crate::memory_pressure::CloseRelease::wake)
+}
+
+pub(crate) fn trim_working_set() {
     // SAFETY: GetCurrentProcess is a pseudo-handle with the access right
     // EmptyWorkingSet needs. The call moves this process's resident pages to
     // standby; it does not touch another process or the pagefile.

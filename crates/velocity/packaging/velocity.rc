@@ -1,6 +1,9 @@
 // Substituted by build.rs using the Cargo package version.
 101 ICON "velocity.ico"
 
+// RT_MANIFEST, ID 1: Segment Heap policy and Windows 10/11 compatibility.
+1 24 "velocity.manifest"
+
 1 VERSIONINFO
  FILEVERSION @VERSION_COMMAS@
  PRODUCTVERSION @VERSION_COMMAS@

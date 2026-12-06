@@ -148,6 +148,17 @@ impl LineCache {
         self.order.push_back(key);
         self.entries.insert(key, line);
     }
+    /// Drops every memoized transition and their hashed operation sequences.
+    /// The tables are replaced rather than cleared so their capacity goes back
+    /// to the allocator; an idle document that returns later simply re-parses.
+    fn clear(&mut self) {
+        self.entries = HashMap::new();
+        self.order = VecDeque::new();
+        self.operations = HashMap::new();
+        self.bytes = 0;
+        self.operation_bytes = 0;
+        self.packing = PackingScratch::default();
+    }
 }
 impl ParseState {
     /// Diagnostic count of reachable interpreter allocations and line memo storage.
@@ -206,6 +217,16 @@ impl ParseState {
         self.lines = Arc::new(Mutex::new(LineCache::new(capacity)));
         self.cache_enabled = capacity != 0;
         self
+    }
+    /// Drops the memoized line transitions and their operation tables.
+    ///
+    /// The interpreter position and every checkpoint stay valid, so nothing
+    /// observable changes: the next pass over those lines re-parses instead of
+    /// replaying a cached transition. A background document that will not be
+    /// painted for a while can give the memory back.
+    pub fn clear_line_cache(&self) {
+        let mut memo = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        memo.clear();
     }
     /// Parses a contiguous UTF-8 line, preserving all speculative branch state.
     pub fn parse_line(&mut self, line: &str) -> Result<LineOps, ParsingError> {
@@ -437,5 +458,38 @@ mod cache_tests {
                 .any(|entry| entry.text.as_ref() == "hot\n")
         );
         assert_eq!(cache.entries.len(), 2);
+    }
+
+    #[test]
+    fn clearing_the_line_cache_keeps_the_interpreter_position() {
+        let mut builder = SyntaxSetBuilder::new();
+        builder.add(
+            SyntaxDefinition::load_from_str(
+                "name: Clock\nscope: source.clock\ncontexts:\n  main: []\n",
+                true,
+                None,
+            )
+            .unwrap(),
+        );
+        let set = Arc::new(builder.build());
+        let mut state = ParseState::new(set.clone(), &set.syntaxes()[0]);
+        for line in ["one\n", "two\n", "three\n"] {
+            state.parse_line(line).unwrap();
+        }
+        assert!(state.lines.lock().unwrap().entries.len() >= 3);
+
+        state.clear_line_cache();
+
+        let cache = state.lines.lock().unwrap();
+        assert!(cache.entries.is_empty());
+        assert!(cache.operations.is_empty());
+        assert_eq!(cache.bytes, 0);
+        assert_eq!(cache.operation_bytes, 0);
+        assert_eq!(cache.capacity, 16384);
+        drop(cache);
+        // The same lines parse to the same result after the memo is gone.
+        let reparsed = state.parse_line("one\n").unwrap();
+        assert!(reparsed.warnings.is_empty());
+        assert!(state.lines.lock().unwrap().entries.len() == 1);
     }
 }

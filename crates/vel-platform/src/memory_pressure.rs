@@ -18,6 +18,20 @@ const CLOSE_RELEASE_COOLDOWN: Duration = Duration::from_secs(2);
 /// even during the cooldown after an earlier close.
 #[cfg(any(windows, test))]
 const CLOSE_RELEASE_FORCE_BYTES: u64 = 8 * 1024 * 1024;
+/// How long a close waits before the OS-level release. Closing a tab drops the
+/// buffer synchronously, but the highlight, analysis and layout workers each
+/// hold their own snapshot until their next cancellation check; trimming before
+/// that point returns pages the process still holds, which is why Task Manager
+/// stayed at the peak after a close.
+#[cfg(any(windows, test))]
+const CLOSE_RELEASE_SETTLE: Duration = Duration::from_millis(500);
+/// A forced release still waits for a worker that was mid-line.
+#[cfg(any(windows, test))]
+const CLOSE_RELEASE_FORCE_SETTLE: Duration = Duration::from_millis(150);
+/// A continuous burst must still release regularly; the settle window waits for
+/// the newest close but never pushes one batch past this age.
+#[cfg(any(windows, test))]
+const CLOSE_RELEASE_MAX_DEFER: Duration = Duration::from_secs(2);
 
 /// Coalesces bytes released by closed tabs and decides when the OS should be
 /// asked for them back.
@@ -25,26 +39,62 @@ const CLOSE_RELEASE_FORCE_BYTES: u64 = 8 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct CloseRelease {
     pending: u64,
+    /// When the oldest byte still pending was released.
+    first: Option<Instant>,
+    due: Option<Instant>,
     last: Option<Instant>,
 }
 
 #[cfg(any(windows, test))]
 impl CloseRelease {
-    pub(crate) fn note(&mut self, bytes: usize) {
+    /// Records released bytes and schedules the deferred release. Bytes that
+    /// stay pending during the cooldown go out with the next scheduled release.
+    pub(crate) fn note(&mut self, bytes: usize, now: Instant) {
         self.pending = self.pending.saturating_add(bytes as u64);
+        self.schedule(now);
     }
 
-    /// Takes the accumulated bytes when a release is due. Bytes that stay
-    /// pending during the cooldown are returned with the next release.
-    pub(crate) fn take(&mut self, now: Instant) -> Option<u64> {
+    fn schedule(&mut self, now: Instant) {
         if self.pending < CLOSE_RELEASE_BYTES {
+            return;
+        }
+        let first = *self.first.get_or_insert(now);
+        let forced = self.pending >= CLOSE_RELEASE_FORCE_BYTES;
+        let settle = if forced {
+            CLOSE_RELEASE_FORCE_SETTLE
+        } else {
+            CLOSE_RELEASE_SETTLE
+        };
+        // Wait for the newest close, but do not defer one batch past the cap.
+        let mut at = (now + settle).min(first + CLOSE_RELEASE_MAX_DEFER);
+        // A small batch still waits out the cooldown after an earlier release.
+        // The cooldown is a floor, never a substitute for the settle window: a
+        // close that lands just before it ends must still wait its own settle.
+        if !forced && let Some(last) = self.last {
+            at = at.max(last + CLOSE_RELEASE_COOLDOWN);
+        }
+        // A later close pushes the deadline out to its own settle, bounded by
+        // the cap; it never pulls an already scheduled release earlier.
+        self.due = Some(self.due.map_or(at, |due| due.max(at)));
+    }
+
+    /// When the pending release becomes due, for the event loop's wake
+    /// deadline. `None` when nothing is scheduled; the loop must not sleep
+    /// through this instant, or an idle editor never performs the release.
+    pub(crate) fn wake(&self) -> Option<Instant> {
+        self.due
+    }
+
+    /// Takes the accumulated bytes once the settle window passed and clears the
+    /// schedule. Returns `None` while the release is still pending.
+    pub(crate) fn take_due(&mut self, now: Instant) -> Option<u64> {
+        let due = self.due?;
+        if now < due {
             return None;
         }
-        if self.pending < CLOSE_RELEASE_FORCE_BYTES
-            && self
-                .last
-                .is_some_and(|last| now.saturating_duration_since(last) < CLOSE_RELEASE_COOLDOWN)
-        {
+        self.due = None;
+        self.first = None;
+        if self.pending < CLOSE_RELEASE_BYTES {
             return None;
         }
         self.last = Some(now);
@@ -280,46 +330,138 @@ mod tests {
     fn close_release_coalesces_until_enough_was_freed() {
         let now = Instant::now();
         let mut release = CloseRelease::default();
-        assert_eq!(release.take(now), None);
-        release.note(LARGE_WORK_BYTES / 2);
-        assert_eq!(release.take(now), None);
-        release.note(LARGE_WORK_BYTES / 2);
-        assert_eq!(release.take(now), Some(CLOSE_RELEASE_BYTES));
+        assert_eq!(release.take_due(now), None);
+        release.note(LARGE_WORK_BYTES / 2, now);
+        assert_eq!(release.take_due(now), None);
+        release.note(LARGE_WORK_BYTES / 2, now);
+        // Scheduled, but the settle window has not passed yet.
+        assert_eq!(release.take_due(now), None);
+        assert_eq!(
+            release.take_due(now + CLOSE_RELEASE_SETTLE),
+            Some(CLOSE_RELEASE_BYTES)
+        );
         // The taken bytes start over, so one more close is too small again.
-        release.note(LARGE_WORK_BYTES / 2);
-        assert_eq!(release.take(now), None);
+        release.note(LARGE_WORK_BYTES / 2, now + CLOSE_RELEASE_SETTLE);
+        assert_eq!(release.take_due(now + CLOSE_RELEASE_COOLDOWN * 2), None);
+    }
+
+    #[test]
+    fn close_inside_a_scheduled_window_waits_for_its_own_settle() {
+        let start = Instant::now();
+        let mut release = CloseRelease::default();
+        release.note(CLOSE_RELEASE_BYTES as usize, start);
+        // A second close lands just before the first release would fire. The
+        // batch must wait for this close's own settle instead of going out early.
+        let second = start + CLOSE_RELEASE_SETTLE - Duration::from_millis(100);
+        release.note(CLOSE_RELEASE_BYTES as usize, second);
+        assert_eq!(
+            release.take_due(start + CLOSE_RELEASE_SETTLE),
+            None,
+            "a batch containing a newer close must not release before it settles"
+        );
+        assert_eq!(
+            release.take_due(second + CLOSE_RELEASE_SETTLE),
+            Some(2 * CLOSE_RELEASE_BYTES)
+        );
+    }
+
+    #[test]
+    fn cooldown_never_releases_before_the_newest_settle() {
+        let start = Instant::now();
+        let mut release = CloseRelease::default();
+        release.note(CLOSE_RELEASE_BYTES as usize, start);
+        assert_eq!(
+            release.take_due(start + CLOSE_RELEASE_SETTLE),
+            Some(CLOSE_RELEASE_BYTES)
+        );
+        // A close just before the cooldown ends would otherwise be released at
+        // the cooldown boundary, before its own settle window passed.
+        let closed =
+            start + CLOSE_RELEASE_SETTLE + CLOSE_RELEASE_COOLDOWN - Duration::from_millis(200);
+        release.note(CLOSE_RELEASE_BYTES as usize, closed);
+        let cooldown_end = start + CLOSE_RELEASE_SETTLE + CLOSE_RELEASE_COOLDOWN;
+        assert_eq!(release.take_due(cooldown_end), None);
+        assert_eq!(
+            release.take_due(closed + CLOSE_RELEASE_SETTLE),
+            Some(CLOSE_RELEASE_BYTES)
+        );
+    }
+
+    #[test]
+    fn a_continuous_burst_still_releases_after_the_defer_cap() {
+        let start = Instant::now();
+        let mut release = CloseRelease::default();
+        for step in 0..10u32 {
+            let closed = start + Duration::from_millis(u64::from(step) * 300);
+            release.note(CLOSE_RELEASE_BYTES as usize, closed);
+        }
+        // Every close pushed the deadline out, but not past the cap.
+        assert_eq!(
+            release.take_due(start + CLOSE_RELEASE_MAX_DEFER),
+            Some(10 * CLOSE_RELEASE_BYTES)
+        );
     }
 
     #[test]
     fn close_release_is_rate_limited_but_a_large_close_does_not_wait() {
         let start = Instant::now();
         let mut release = CloseRelease::default();
-        release.note(CLOSE_RELEASE_BYTES as usize);
-        assert_eq!(release.take(start), Some(CLOSE_RELEASE_BYTES));
-
-        release.note(CLOSE_RELEASE_BYTES as usize);
-        assert_eq!(release.take(start + CLOSE_RELEASE_COOLDOWN / 2), None);
+        release.note(CLOSE_RELEASE_BYTES as usize, start);
         assert_eq!(
-            release.take(start + CLOSE_RELEASE_COOLDOWN),
+            release.take_due(start + CLOSE_RELEASE_SETTLE),
             Some(CLOSE_RELEASE_BYTES)
         );
 
-        release.note(CLOSE_RELEASE_FORCE_BYTES as usize);
-        release.note(CLOSE_RELEASE_BYTES as usize);
+        // Within the cooldown a small batch waits for the cooldown to end.
+        let closed = start + CLOSE_RELEASE_SETTLE;
+        release.note(CLOSE_RELEASE_BYTES as usize, closed);
+        assert_eq!(release.take_due(closed + CLOSE_RELEASE_COOLDOWN / 2), None);
         assert_eq!(
-            release.take(start + CLOSE_RELEASE_COOLDOWN),
+            release.take_due(closed + CLOSE_RELEASE_COOLDOWN),
+            Some(CLOSE_RELEASE_BYTES)
+        );
+
+        // A forced batch only waits its shorter settle window.
+        let forced = closed + CLOSE_RELEASE_COOLDOWN;
+        release.note(CLOSE_RELEASE_FORCE_BYTES as usize, forced);
+        release.note(CLOSE_RELEASE_BYTES as usize, forced);
+        assert_eq!(
+            release.take_due(forced + CLOSE_RELEASE_FORCE_SETTLE / 2),
+            None
+        );
+        assert_eq!(
+            release.take_due(forced + CLOSE_RELEASE_FORCE_SETTLE),
             Some(CLOSE_RELEASE_FORCE_BYTES + CLOSE_RELEASE_BYTES)
         );
+    }
+
+    #[test]
+    fn close_release_wakes_the_loop_only_while_scheduled() {
+        let start = Instant::now();
+        let mut release = CloseRelease::default();
+        // Below the threshold nothing is scheduled, so the loop may sleep.
+        release.note(LARGE_WORK_BYTES / 2, start);
+        assert_eq!(release.wake(), None);
+        release.note(LARGE_WORK_BYTES / 2, start);
+        assert_eq!(release.wake(), Some(start + CLOSE_RELEASE_SETTLE));
+        assert_eq!(
+            release.take_due(start + CLOSE_RELEASE_SETTLE),
+            Some(CLOSE_RELEASE_BYTES)
+        );
+        assert_eq!(release.wake(), None);
     }
 
     #[test]
     fn close_release_saturates_and_ignores_empty_requests() {
         let now = Instant::now();
         let mut release = CloseRelease::default();
-        assert_eq!(release.take(now), None);
-        release.note(usize::MAX);
-        release.note(usize::MAX);
-        assert_eq!(release.take(now), Some(u64::MAX));
+        assert_eq!(release.take_due(now), None);
+        release.note(usize::MAX, now);
+        release.note(usize::MAX, now);
+        assert_eq!(
+            release.take_due(now + CLOSE_RELEASE_FORCE_SETTLE),
+            Some(u64::MAX)
+        );
 
         let before = close_release_requests();
         request_close_release(LARGE_WORK_BYTES, 0);

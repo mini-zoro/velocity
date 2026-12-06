@@ -177,8 +177,10 @@ fn prepare_disk_load_on(
     }
 }
 impl Tab {
-    /// Bytes this tab's document holds: its text and, for a binary document,
-    /// its snapshot. Layout and highlight caches live in the parked view.
+    /// Bytes this tab's document holds: its text, its binary snapshot and the
+    /// undo history the close will release. Layout and highlight caches live in
+    /// the parked view. Undo is included because a tab with a deep history frees
+    /// far more than its text, and the release threshold is sized from this.
     pub(crate) fn held_bytes(&self) -> usize {
         let binary = self
             .editor
@@ -189,6 +191,7 @@ impl Tab {
             .text
             .len_bytes()
             .max(usize::try_from(binary).unwrap_or(usize::MAX))
+            .saturating_add(self.editor.buffer.history_retained_bytes())
     }
 
     pub(crate) fn restore_scroll(&mut self, state: &vel_session::ViewState) {

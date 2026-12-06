@@ -366,6 +366,22 @@ impl DocumentHighlighter {
     pub fn parsed_through(&self) -> usize {
         self.frontier
     }
+    /// Drops the memoized line transitions of this document and of every
+    /// checkpoint it retains.
+    ///
+    /// The parsed scopes, checkpoints and displayed spans are untouched, so
+    /// nothing visible changes: a later pass over the same lines re-parses
+    /// instead of replaying a cached transition. Intended for documents that
+    /// will not be painted for a while.
+    pub fn clear_line_cache(&mut self) {
+        self.initial.clear_line_cache();
+        self.state.clear_line_cache();
+        for record in self.records.iter().flatten() {
+            if let Some(checkpoint) = &record.checkpoint {
+                checkpoint.clear_line_cache();
+            }
+        }
+    }
     /// Most recent edit/catch-up statistics.
     pub fn stats(&self) -> HighlightStats {
         self.stats
@@ -1241,6 +1257,7 @@ struct Commands {
     edit: Option<(Text, ChangeId, Option<ChangeSet>)>,
     request: Option<(ChangeId, Range<usize>)>,
     scheme: Option<(Arc<ColorScheme>, u64)>,
+    trim: bool,
 }
 /// Nonblocking editor-facing worker. Snapshots coalesce, stale results are dropped, and idle
 /// background work runs in short slices with a yield between slices. Drop never joins the worker.
@@ -1260,6 +1277,15 @@ impl HighlightService {
     /// Counts retained payloads if the worker is not currently parsing.
     pub fn memory_usage(&self) -> Option<HighlightMemory> {
         Some(self.shared.try_lock().ok()?.memory_usage())
+    }
+    /// Asks the worker to drop its memoized line transitions. The command
+    /// queue coalesces, and the worker applies it on its own thread, so this is
+    /// safe to call from the UI thread for a document that is off screen.
+    pub fn request_trim(&self) {
+        let _ = self.commands.update(|pending| {
+            pending.trim = true;
+            None::<()>
+        });
     }
     /// Starts a named background thread. Construct one service per buffer, share it across views.
     pub fn new(engine: DocumentHighlighter) -> Result<Self, std::io::Error> {
@@ -1541,6 +1567,10 @@ fn worker(
                 watched = Some((version, lines.clone()));
                 viewport = Some((version, lines));
                 complete = false;
+            }
+            if commands.trim {
+                // Only the memo goes; spans, scopes and checkpoints stay valid.
+                state.clear_line_cache();
             }
             continue;
         }

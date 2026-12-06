@@ -23,10 +23,18 @@ impl Entry {
         )
     }
     fn covers(&self, text: &str) -> bool {
-        let Ok(data) = fs::read(&self.face.path) else {
+        // A probe used to read the whole file into the heap, up to the 128 MiB
+        // limit, for every candidate face. A read-only mapping keeps the cost
+        // file-backed and evictable instead of adding a private-commit spike.
+        let Ok(file) = fs::File::open(&self.face.path) else {
             return false;
         };
-        FontDataRef::new(&data).is_some_and(|collection| {
+        // SAFETY: a read-only mapping of an installed font that is only read
+        // while this probe runs; the mapping is dropped at the end.
+        let Ok(data) = (unsafe { memmap2::MmapOptions::new().map(&file) }) else {
+            return false;
+        };
+        FontDataRef::new(&data[..]).is_some_and(|collection| {
             collection.fonts().any(|font| {
                 postscript(font).as_deref() == Some(&self.face.postscript_name)
                     && cluster_characters(text).all(|c| font.charmap().map(c) != 0)
@@ -54,10 +62,15 @@ fn read_faces(path: &Path) -> Vec<Entry> {
     {
         return vec![];
     }
-    let Ok(data) = fs::read(path) else {
+    let Ok(file) = fs::File::open(path) else {
         return vec![];
     };
-    let Some(collection) = FontDataRef::new(&data) else {
+    // SAFETY: a read-only mapping of an installed font, read only while this
+    // function runs; the mapping is dropped when the entries are built.
+    let Ok(data) = (unsafe { memmap2::MmapOptions::new().map(&file) }) else {
+        return vec![];
+    };
+    let Some(collection) = FontDataRef::new(&data[..]) else {
         return vec![];
     };
     collection

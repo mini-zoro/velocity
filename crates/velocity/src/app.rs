@@ -4355,6 +4355,12 @@ impl App {
             return;
         }
         self.closed_sheet_generation = self.workspace.closed_sheet_generation;
+        // The published session snapshot keeps the closed document's text and
+        // undo history alive until the next checkpoint. Schedule one shortly so
+        // a closed tab stops being retained and its pages can go back to the
+        // OS; the debounce coalesces a burst of closes into one publish.
+        self.session_due
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
         let live: std::collections::HashSet<u64> =
             self.workspace.tabs.iter().map(|tab| tab.sheet).collect();
         self.sheet_views.retain(|sheet, _| live.contains(sheet));

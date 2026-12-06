@@ -671,6 +671,14 @@ struct Runtime {
 
 impl Runtime {
     fn poll_memory(&self, now: Instant, windows: &[Rc<Host>]) {
+        // Close-driven releases are deferred by the settle window, so by the
+        // time this fires the workers that held the closed document are gone.
+        // Wait for a quiet moment as well: purging the working set while the
+        // user is typing only makes the next frame fault the pages back in.
+        let quiet = LAST_PROMPT_INPUT.get().is_none_or(|at| {
+            now.saturating_duration_since(at) >= memory_guard::windows::CLOSE_RELEASE_QUIET
+        });
+        let _ = memory_guard::windows::flush_close_release(now, quiet);
         let ready = |host: &Host| host.ready.get() && !host.closing.get();
         memory_guard::service(
             now,
@@ -863,10 +871,30 @@ impl Runtime {
                 if let Some(old) = self.template.replace(Some(host)) {
                     self.release_template(old);
                 }
+                memory_guard::windows::request_window_close_release();
             } else {
                 self.release_template(host);
+                // The window's surface, frame buffers and document caches are
+                // gone now; schedule the deferred release that lets the figure
+                // in Task Manager follow them down.
+                memory_guard::windows::request_window_close_release();
             }
         }
+    }
+
+    /// Wakes the loop for memory work that no window drives: the deferred
+    /// close release and the watchdog's next sample. An idle window contributes
+    /// no deadline, so without this the loop blocks on the next message and a
+    /// closed tab keeps its pages until the user happens to move the mouse.
+    fn memory_wake(&self, now: Instant) -> Option<Instant> {
+        let quiet_at = LAST_PROMPT_INPUT
+            .get()
+            .map(|at| at + memory_guard::windows::CLOSE_RELEASE_QUIET);
+        let close = memory_guard::windows::close_release_due().map(|due| match quiet_at {
+            Some(quiet_at) => due.max(quiet_at),
+            None => due,
+        });
+        close.into_iter().chain(memory_guard::next_wake(now)).min()
     }
 
     fn release_template(&self, host: Rc<Host>) {
@@ -1045,6 +1073,7 @@ impl Runtime {
                     (!self.external_open.borrow().is_empty())
                         .then_some(self.reopen_not_before.get()),
                 )
+                .chain(self.memory_wake(now))
                 .min();
             timer.wait(deadline)?;
         }
