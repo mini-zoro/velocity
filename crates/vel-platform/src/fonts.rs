@@ -115,6 +115,10 @@ pub fn map_font_file(
         FontData::Mapped(
             unsafe { memmap2::MmapOptions::new().map(&file) }.map_err(|e| e.to_string())?,
         )
+    } else if let Some(mapping) = map_system_font(&canonical) {
+        // Windows system fonts are OS-owned resources: mapping them keeps the
+        // face out of the private commit without pretending to be a clone.
+        FontData::Mapped(mapping)
     } else if let Some(mapping) = clone_and_map(&canonical) {
         FontData::Cloned(mapping)
     } else {
@@ -174,6 +178,48 @@ fn clone_and_map(canonical: &std::path::Path) -> Option<memmap2::Mmap> {
     // it is unlinked before any font table is read, so it cannot shrink or change
     // underneath the mapping. The Arc in FontFiles retains the mapping.
     unsafe { memmap2::MmapOptions::new().map(&file) }.ok()
+}
+/// Maps a font that the OS owns outright. Windows system fonts are read-only
+/// resources under the font directory, so the file is mapped rather than
+/// copied: the pages stay file-backed, the kernel can drop them under
+/// pressure, and CJK or emoji faces no longer enter the private commit.
+/// Replaceable user fonts are left to `clone_and_map` or `Owned`.
+#[cfg(windows)]
+fn map_system_font(canonical: &std::path::Path) -> Option<memmap2::Mmap> {
+    if !is_system_font(canonical) {
+        return None;
+    }
+    let file = std::fs::File::open(canonical).ok()?;
+    // SAFETY: the path is a direct child of the system font directory, where
+    // files are not replaced in place while the editor runs. The Arc in
+    // FontFiles retains the mapping for every borrowed table.
+    unsafe { memmap2::MmapOptions::new().map(&file) }.ok()
+}
+#[cfg(not(windows))]
+fn map_system_font(_: &std::path::Path) -> Option<memmap2::Mmap> {
+    None
+}
+#[cfg(windows)]
+fn is_system_font(canonical: &std::path::Path) -> bool {
+    let Some(windir) = std::env::var_os("WINDIR") else {
+        return false;
+    };
+    let fonts = std::path::Path::new(&windir).join("Fonts");
+    let Some(parent) = canonical.parent() else {
+        return false;
+    };
+    // std::fs::canonicalize returns the verbatim form (\\?\C:\Windows\...), so
+    // drop that prefix before comparing with the plain environment path. Both
+    // sides are lowercased because the environment value and the canonical
+    // path can differ in letter case.
+    let normalize = |path: &std::path::Path| {
+        let text = path.as_os_str().to_string_lossy().to_ascii_lowercase();
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) => rest.to_owned(),
+            None => text,
+        }
+    };
+    normalize(parent) == normalize(&fonts)
 }
 #[cfg(not(target_os = "macos"))]
 fn clone_and_map(_: &std::path::Path) -> Option<memmap2::Mmap> {

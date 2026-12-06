@@ -27,6 +27,9 @@ enum HighlightCommand {
     Scheme(Arc<ColorScheme>, usize, u64),
     Request(ChangeId, Vec<Range<usize>>),
     Measure(mpsc::Sender<Option<vel_highlight::HighlightMemory>>),
+    /// Releases the memoized line transitions of a document that is not on
+    /// screen. Displayed spans stay valid; only the next re-parse is slower.
+    Trim,
 }
 type HighlightEdit = (Text, ChangeId, Option<ChangeSet>, usize);
 #[derive(Debug, Default)]
@@ -35,6 +38,7 @@ struct HighlightCommands {
     scheme: Option<(Arc<ColorScheme>, usize, u64)>,
     request: Option<(ChangeId, Vec<Range<usize>>)>,
     measure: Option<mpsc::Sender<Option<vel_highlight::HighlightMemory>>>,
+    trim: bool,
 }
 #[derive(Debug, Default)]
 struct HighlightResults {
@@ -392,6 +396,11 @@ impl HighlightFrontend {
                             if let Some(reply) = commands.measure {
                                 let _ = reply.send(service.memory_usage());
                             }
+                            if commands.trim {
+                                // The worker applies this on its own thread; the
+                                // dispatcher only forwards the coalesced flag.
+                                service.request_trim();
+                            }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             break;
@@ -524,6 +533,10 @@ impl HighlightFrontend {
             }
             HighlightCommand::Measure(reply) => {
                 pending.measure = Some(reply);
+                None
+            }
+            HighlightCommand::Trim => {
+                pending.trim = true;
                 None
             }
         });
@@ -1061,6 +1074,14 @@ impl Language {
         let (reply, answer) = mpsc::channel();
         self.service.send(HighlightCommand::Measure(reply));
         answer.recv_timeout(timeout).ok().flatten()
+    }
+    /// Releases the memoized line transitions behind the painted spans.
+    ///
+    /// Nothing visible changes: the stored highlights, scopes and checkpoints
+    /// stay, and only a later re-parse of those lines is slower. Call it for a
+    /// document that is off screen.
+    pub(crate) fn release_line_caches(&mut self) {
+        self.service.send(HighlightCommand::Trim);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn with_policy(
