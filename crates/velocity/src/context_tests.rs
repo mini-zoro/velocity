@@ -93,7 +93,11 @@ fn reveal_in_finder_uses_the_platform_file_manager_name() {
     assert!(macos.iter().any(|caption| caption == "Reveal in Finder"));
     assert!(!macos.iter().any(|caption| caption == "Reveal in Explorer"));
     let windows = captions("Windows");
-    assert!(windows.iter().any(|caption| caption == "Reveal in Explorer"));
+    assert!(
+        windows
+            .iter()
+            .any(|caption| caption == "Reveal in Explorer")
+    );
     assert!(!windows.iter().any(|caption| caption == "Reveal in Finder"));
 }
 

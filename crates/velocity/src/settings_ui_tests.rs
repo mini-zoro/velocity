@@ -621,9 +621,7 @@ fn settings_window_accessibility_roles() {
     node(&app, Role::PopupButton, "Interface language, Automatic");
     node(&app, Role::Button, "Edit Settings in JSON…");
     painted(&mut app, 900.);
-    assert!(
-        node(&app, Role::TextField, "Sync settings through this folder").editable
-    );
+    assert!(node(&app, Role::TextField, "Sync settings through this folder").editable);
     show(&mut app, Pane::page("sidebar"));
     painted(&mut app, 480.);
     assert_eq!(
