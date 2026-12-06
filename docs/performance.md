@@ -281,6 +281,16 @@ fragmented heap. The
 released after the release settles. That check needs an interactive desktop and
 is not part of the macOS footprint gate.
 
+Windows graphical memory is dominated by the DX12 suballocator, not by document
+data. wgpu's default `MemoryHints::Performance` starts the allocator at 128 MiB
+device blocks and 64 MiB host blocks, which an editor never fills: an empty
+window measured 279 MiB of GPU-visible memory and 316 MiB of private commit on an
+integrated Intel GPU. The renderer now asks for `MemoryHints::MemoryUsage`, so
+blocks start at 8 MiB and 4 MiB and grow on demand; the same empty window settles
+at 99 MiB of GPU memory and 138 MiB of commit. A finer `Manual` range measured
+worse because each extra block carries its own fixed cost. Apple silicon has no
+equivalent to configure, so the macOS gate is unaffected.
+
 ## Memory gate
 
 The [macOS GUI workflow](../.github/workflows/gui-e2e.yml) builds with the bundled
