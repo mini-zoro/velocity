@@ -114,6 +114,7 @@ impl Watchdog {
     /// An idle editor produces no messages, so without this instant the loop
     /// blocks indefinitely and neither the periodic sample nor the background
     /// trim ever runs.
+    #[cfg(windows)]
     fn wake(&self, now: Instant) -> Option<Instant> {
         if self.pending.is_some() || self.next_tick.is_none() {
             // Queued pressure or a watchdog that never ticked is already due.
