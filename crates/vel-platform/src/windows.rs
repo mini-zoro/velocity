@@ -675,9 +675,9 @@ impl Runtime {
         // time this fires the workers that held the closed document are gone.
         // Wait for a quiet moment as well: purging the working set while the
         // user is typing only makes the next frame fault the pages back in.
-        let quiet = LAST_PROMPT_INPUT
-            .get()
-            .is_none_or(|at| now.saturating_duration_since(at) >= memory_guard::windows::CLOSE_RELEASE_QUIET);
+        let quiet = LAST_PROMPT_INPUT.get().is_none_or(|at| {
+            now.saturating_duration_since(at) >= memory_guard::windows::CLOSE_RELEASE_QUIET
+        });
         let _ = memory_guard::windows::flush_close_release(now, quiet);
         let ready = |host: &Host| host.ready.get() && !host.closing.get();
         memory_guard::service(
@@ -894,10 +894,7 @@ impl Runtime {
             Some(quiet_at) => due.max(quiet_at),
             None => due,
         });
-        close
-            .into_iter()
-            .chain(memory_guard::next_wake(now))
-            .min()
+        close.into_iter().chain(memory_guard::next_wake(now)).min()
     }
 
     fn release_template(&self, host: Rc<Host>) {

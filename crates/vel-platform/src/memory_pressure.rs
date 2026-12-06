@@ -376,8 +376,8 @@ mod tests {
         );
         // A close just before the cooldown ends would otherwise be released at
         // the cooldown boundary, before its own settle window passed.
-        let closed = start + CLOSE_RELEASE_SETTLE + CLOSE_RELEASE_COOLDOWN
-            - Duration::from_millis(200);
+        let closed =
+            start + CLOSE_RELEASE_SETTLE + CLOSE_RELEASE_COOLDOWN - Duration::from_millis(200);
         release.note(CLOSE_RELEASE_BYTES as usize, closed);
         let cooldown_end = start + CLOSE_RELEASE_SETTLE + CLOSE_RELEASE_COOLDOWN;
         assert_eq!(release.take_due(cooldown_end), None);
@@ -425,7 +425,10 @@ mod tests {
         let forced = closed + CLOSE_RELEASE_COOLDOWN;
         release.note(CLOSE_RELEASE_FORCE_BYTES as usize, forced);
         release.note(CLOSE_RELEASE_BYTES as usize, forced);
-        assert_eq!(release.take_due(forced + CLOSE_RELEASE_FORCE_SETTLE / 2), None);
+        assert_eq!(
+            release.take_due(forced + CLOSE_RELEASE_FORCE_SETTLE / 2),
+            None
+        );
         assert_eq!(
             release.take_due(forced + CLOSE_RELEASE_FORCE_SETTLE),
             Some(CLOSE_RELEASE_FORCE_BYTES + CLOSE_RELEASE_BYTES)
