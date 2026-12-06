@@ -49,6 +49,12 @@
         {
           "title": "Settings File",
           "items": [{"button": "Edit Settings in JSON…", "action": "json"}]
+        },
+        {
+          "title": "Settings Sync",
+          "items": [
+            {"key": "settings_sync_dir", "label": "Sync settings through this folder"}
+          ]
         }
       ]
     },

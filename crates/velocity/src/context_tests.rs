@@ -76,6 +76,28 @@ fn workspace_file(path: &Path) -> Workspace {
 }
 
 #[test]
+fn reveal_in_finder_uses_the_platform_file_manager_name() {
+    let items: Vec<vel_config::ui::MenuItem> = vel_config::ui::parse(include_str!(
+        "../resources/Packages/Default/Side Bar.sublime-menu"
+    ))
+    .unwrap();
+    let captions = |platform: &str| {
+        vel_config::ui::resolve_menu(&items, platform, &json!({}), |_| {
+            vel_config::ui::CommandState::default()
+        })
+        .into_iter()
+        .map(|row| row.caption)
+        .collect::<Vec<_>>()
+    };
+    let macos = captions("OSX");
+    assert!(macos.iter().any(|caption| caption == "Reveal in Finder"));
+    assert!(!macos.iter().any(|caption| caption == "Reveal in Explorer"));
+    let windows = captions("Windows");
+    assert!(windows.iter().any(|caption| caption == "Reveal in Explorer"));
+    assert!(!windows.iter().any(|caption| caption == "Reveal in Finder"));
+}
+
+#[test]
 fn original_resources_parse_dynamic_rows_keep_order_and_route_identical_context() {
     let mut resources = Resources::default();
     for (name, source) in [
