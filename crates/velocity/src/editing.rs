@@ -620,6 +620,7 @@ impl Editor {
         self.annotations.borrow_mut().change(
             &self.buffer,
             &self.settings,
+            &old,
             before_version,
             &changes,
         );

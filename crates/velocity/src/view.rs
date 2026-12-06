@@ -2843,6 +2843,15 @@ impl View {
             .current
             .as_ref()
             .filter(|p| p.identity.1.0 == e.revision && e.marked.is_none());
+        let gutter_hunks: &[_] = if !e.preferences.gutter {
+            &[]
+        } else if let Some(p) = publication {
+            &p.hunks
+        } else if e.display_preserves_line_positions() {
+            annotations.gutter_hunks(&e.buffer)
+        } else {
+            &[]
+        };
         self.profile_step(&mut phase, 2);
         for visual in first..last {
             if let Some((boundary, offset)) = layout.inline_at(visual) {
@@ -3015,11 +3024,10 @@ impl View {
                 }
             }
             if subrow == 0 && e.preferences.gutter {
-                if let Some(p) = publication {
-                    let at = p
-                        .hunks
-                        .partition_point(|h| h.new.end.max(h.new.start + 1) <= row);
-                    if let Some(h) = p.hunks.get(at).filter(|h| {
+                if !gutter_hunks.is_empty() {
+                    let at =
+                        gutter_hunks.partition_point(|h| h.new.end.max(h.new.start + 1) <= row);
+                    if let Some(h) = gutter_hunks.get(at).filter(|h| {
                         h.new.start.min(e.text.len_lines() - 1) <= row
                             && row
                                 < h.new
