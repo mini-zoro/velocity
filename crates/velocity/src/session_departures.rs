@@ -117,7 +117,7 @@ impl Journal {
         journal
     }
 
-    pub(super) fn stage(&mut self, session: Session) -> Result<PathBuf, String> {
+    pub(super) fn stage(&mut self, session: Session) -> Result<(u64, PathBuf), String> {
         let dir = self
             .directory
             .as_ref()
@@ -149,11 +149,17 @@ impl Journal {
         if let Some(warning) = stage.publish(&path, true).map_err(error)?.warning {
             return Err(warning);
         }
-        Ok(path)
+        Ok((id, path))
     }
 
     pub(super) fn adopt(&mut self) {
         self.adopted = self.loaded;
+    }
+
+    /// Marks a record staged during this process as consumed, so a later cold
+    /// launch does not append the same window again.
+    pub(super) fn adopt_through(&mut self, id: u64) {
+        self.adopted = self.adopted.max(id);
     }
 
     pub(super) fn adopted(&self) -> u64 {

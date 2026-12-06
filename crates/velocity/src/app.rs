@@ -6324,11 +6324,19 @@ impl AppHandler for App {
         // A window closed with unsaved buffers in this process reopens with them.
         let draft = self.sessions.borrow_mut().take_reopen_draft();
         let restored = draft.as_ref().map(|(window, _)| window.clone());
-        if let Some((_, documents)) = draft {
-            self.sessions.borrow_mut().restored.documents = documents;
+        if let Some((_, documents)) = &draft {
+            self.sessions.borrow_mut().restored.documents = documents.clone();
         }
-        if let Err(error) = self.open_native_window(w, restored, None, false) {
-            self.named_error(Some(w), &error);
+        match self.open_native_window(w, restored, None, false) {
+            // The reopened window owns the buffers now. Adopt the detached record
+            // it came from so the next cold launch does not open it a second time.
+            Ok(_) => self.sessions.borrow_mut().adopt_reopen_departure(),
+            Err(error) => {
+                if let Some(draft) = draft {
+                    self.sessions.borrow_mut().reopen_draft = Some(draft);
+                }
+                self.named_error(Some(w), &error);
+            }
         }
     }
     fn on_idle(&mut self, w: &WindowHandle) {
