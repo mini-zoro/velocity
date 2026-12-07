@@ -63,3 +63,12 @@ jobs:
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck scripts/*.sh crates/velocity/packaging/velocity
           fi
+
+  deny:
+    name: cargo deny (advisories, licenses, bans, sources)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      # Configuration lives in deny.toml; the action runs every check by default.
+      - uses: EmbarkStudios/cargo-deny-action@v2
