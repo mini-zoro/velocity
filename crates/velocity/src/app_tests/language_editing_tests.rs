@@ -1374,7 +1374,8 @@ fn wheel_notches_ease_while_precise_scrolling_stays_immediate() {
         long.workspace.editor(),
         Instant::now() + std::time::Duration::from_secs(3),
     );
-    assert_eq!(long.view.scroll_y, before - 3. * long.view.line_height);
+    // The fallback path (no mouse-map binding) moves one line per notch.
+    assert_eq!(long.view.scroll_y, before - long.view.line_height);
     assert!(!long.view.scrolling());
 
     // A trackpad gesture is already continuous; it must not trail an animation.
