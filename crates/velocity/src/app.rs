@@ -6913,14 +6913,7 @@ impl AppHandler for App {
             let animating = self.view.scrolling()
                 || self.workspace.themes.ui.borrow().animating()
                 || self.tab_slides.is_some();
-            let poll_at = now
-                + Duration::from_millis(if busy {
-                    8
-                } else if animating {
-                    16
-                } else {
-                    200
-                });
+            let poll_at = now + poll_interval(busy, animating, w.maximum_frames_per_second());
             w.request_frame_at(caret_deadline.map_or(poll_at, |due| due.min(poll_at)));
             let caret_due = match (self.caret_deadline, caret_deadline) {
                 (None, None) => false,
@@ -7409,6 +7402,27 @@ impl AppHandler for App {
             return CursorShape::Arrow;
         }
         self.pointer_cursor(point)
+    }
+}
+
+/// Delay to the next poll frame. Animation follows the display's own period: a
+/// fixed 16 ms poll assumes 60 Hz, and on a 120/144 Hz panel its drift against
+/// vsync lands a frame just late often enough to read as a dropped one.
+pub(crate) fn poll_interval(busy: bool, animating: bool, maximum_fps: f32) -> Duration {
+    if busy {
+        Duration::from_millis(8)
+    } else if animating {
+        // The platform reports a nominal integer rate, validated to 10..=1000
+        // when queried. Anything outside that is a failed query, not a cadence
+        // to trust, so fall back to 60 Hz rather than freezing animation.
+        let fps = if maximum_fps.is_finite() {
+            f64::from(maximum_fps).clamp(10., 1000.)
+        } else {
+            60.
+        };
+        Duration::from_secs_f64(1. / fps)
+    } else {
+        Duration::from_millis(200)
     }
 }
 
@@ -8019,6 +8033,9 @@ mod find_files_tests;
 #[cfg(test)]
 #[path = "app_tests/find_tests.rs"]
 mod find_tests;
+#[cfg(test)]
+#[path = "app_tests/frame_pacing_tests.rs"]
+mod frame_pacing_tests;
 #[cfg(test)]
 #[path = "app_tests/goto_and_open_tests.rs"]
 mod goto_and_open_tests;

@@ -798,11 +798,24 @@ impl App {
             self.named_changed(w, false);
             return;
         }
+        let from = self.view.scroll_position();
         self.view.scroll(
             self.workspace.editor(),
             -event.delta_x * scale,
             -event.delta_y * scale,
         );
+        // A wheel notch is a discrete jump; easing it over the same short curve
+        // keyboard scrolling uses makes the text glide instead of step. Precise
+        // (trackpad) input is already continuous, so it stays 1:1 with the
+        // gesture rather than trailing a 180 ms animation.
+        if !event.precise && (event.delta_x != 0. || event.delta_y != 0.) {
+            self.view.animate_scroll_from(
+                self.workspace.editor(),
+                from,
+                Instant::now(),
+                self.accessibility_preferences.reduce_motion,
+            );
+        }
         self.named_changed(w, false);
     }
 }
