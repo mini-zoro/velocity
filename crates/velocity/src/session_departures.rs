@@ -221,7 +221,8 @@ fn append(
     for (window_at, window) in record.windows.iter_mut().enumerate() {
         let mut sheets = BTreeMap::new();
         let mut lost = Vec::new();
-        for sheet in &mut window.sheets {
+        let mut kept = Vec::with_capacity(window.sheets.len());
+        for mut sheet in std::mem::take(&mut window.sheets) {
             let old = sheet.id;
             let Some(document) = docs.get(&sheet.document).copied() else {
                 lost.push(old);
@@ -230,7 +231,9 @@ fn append(
             sheet.id = new_id();
             sheet.document = document;
             sheets.insert(old, sheet.id);
+            kept.push(sheet);
         }
+        window.sheets = kept;
         if !lost.is_empty() {
             repairs.push(format!(
                 "window {}: dropped {} tab(s) whose document was missing (sheet {})",
