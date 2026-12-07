@@ -10,31 +10,49 @@ pub(crate) struct MenuPalette {
     pub(crate) background: Rgb,
     pub(crate) text: Rgb,
     pub(crate) disabled: Rgb,
-    /// Hovered or open menu bar item, and the selected menu row.
+    /// Hovered menu bar item, and the selected row of an inactive window.
     pub(crate) hot: Rgb,
     pub(crate) separator: Rgb,
+    /// Selected row of an active menu: the system accent, so a highlighted
+    /// command reads the way it does in the rest of the desktop.
+    pub(crate) accent: Rgb,
+    /// Text, check marks and submenu arrows on top of `accent`.
+    pub(crate) on_accent: Rgb,
 }
 
 const DARK_BACKGROUND: Rgb = [0x20, 0x20, 0x20];
 const LIGHT_BACKGROUND: Rgb = [0xff, 0xff, 0xff];
 const DARK_TEXT: Rgb = [0x1a, 0x1a, 0x1a];
 const LIGHT_TEXT: Rgb = [0xf2, 0xf2, 0xf2];
+const DARK_ACCENT: Rgb = [0x0a, 0x84, 0xff];
+const LIGHT_ACCENT: Rgb = [0x00, 0x7a, 0xff];
+const ON_LIGHT_ACCENT: Rgb = [0xff, 0xff, 0xff];
+const ON_DARK_ACCENT: Rgb = [0x1a, 0x1a, 0x1a];
 
 /// Menus match the title bar: the theme's opaque title-bar background when it
 /// has one, otherwise the system's light or dark menu color. Text uses the same
-/// luminance cut as the caption text.
-pub(crate) fn menu_palette(dark: bool, background: Option<[f32; 4]>) -> MenuPalette {
+/// luminance cut as the caption text. `accent` is the user's system accent color
+/// when it is known; without one the menu falls back to the platform blue.
+pub(crate) fn menu_palette(
+    dark: bool,
+    background: Option<[f32; 4]>,
+    accent: Option<Rgb>,
+) -> MenuPalette {
     let background = background
         .filter(|color| color[3] >= 1.)
-        .map(|color| [color[0], color[1], color[2]].map(|v| (v.clamp(0., 1.) * 255.).round() as u8))
+        .map(channels)
         .unwrap_or(if dark {
             DARK_BACKGROUND
         } else {
             LIGHT_BACKGROUND
         });
-    let [r, g, b] = background.map(|v| f32::from(v) / 255.);
-    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    let text = if luminance > 0.55 {
+    let accent = accent.unwrap_or(if dark { DARK_ACCENT } else { LIGHT_ACCENT });
+    let on_accent = if luminance(accent) > 0.62 {
+        ON_DARK_ACCENT
+    } else {
+        ON_LIGHT_ACCENT
+    };
+    let text = if luminance(background) > 0.55 {
         DARK_TEXT
     } else {
         LIGHT_TEXT
@@ -45,11 +63,23 @@ pub(crate) fn menu_palette(dark: bool, background: Option<[f32; 4]>) -> MenuPale
         disabled: mix(text, background, 0.45),
         hot: mix(text, background, 0.12),
         separator: mix(text, background, 0.18),
+        accent,
+        on_accent,
     }
 }
 
+/// Straight sRGB components of a normalized color.
+fn channels(color: [f32; 4]) -> Rgb {
+    [color[0], color[1], color[2]].map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
+}
+
+fn luminance(color: Rgb) -> f32 {
+    let [r, g, b] = color.map(|v| f32::from(v) / 255.);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
 /// `amount` of `over` laid on `base`.
-fn mix(over: Rgb, base: Rgb, amount: f32) -> Rgb {
+pub(crate) fn mix(over: Rgb, base: Rgb, amount: f32) -> Rgb {
     let mut out = base;
     for ((out, over), base) in out.iter_mut().zip(over).zip(base) {
         *out = (f32::from(base) + (f32::from(over) - f32::from(base)) * amount).round() as u8;
@@ -73,7 +103,7 @@ pub(crate) fn bar_padding(dpi: u32) -> i32 {
 }
 
 pub(crate) fn check_column(dpi: u32) -> i32 {
-    px(28, dpi)
+    px(24, dpi)
 }
 
 pub(crate) fn arrow_column(dpi: u32) -> i32 {
@@ -86,6 +116,73 @@ pub(crate) fn shortcut_gap(dpi: u32) -> i32 {
 
 pub(crate) fn separator_inset(dpi: u32) -> i32 {
     px(10, dpi)
+}
+
+/// Corner radius of the rounded highlight.
+pub(crate) fn highlight_radius(dpi: u32) -> i32 {
+    px(5, dpi)
+}
+
+/// Space between a menu bar item and its highlight.
+pub(crate) fn bar_inset_x(dpi: u32) -> i32 {
+    px(4, dpi)
+}
+
+pub(crate) fn bar_inset_y(dpi: u32) -> i32 {
+    px(2, dpi)
+}
+
+/// Space between a popup's edge and a row's highlight.
+pub(crate) fn popup_inset_x(dpi: u32) -> i32 {
+    px(5, dpi)
+}
+
+pub(crate) fn popup_inset_y(dpi: u32) -> i32 {
+    px(3, dpi)
+}
+
+/// A highlight rectangle: the item inset on every side, centered in the item
+/// when the item is too small to take the insets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Inset {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) right: i32,
+    pub(crate) bottom: i32,
+}
+
+impl Inset {
+    pub(crate) fn width(self) -> i32 {
+        self.right - self.left
+    }
+
+    pub(crate) fn height(self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+pub(crate) fn inset_rect(left: i32, top: i32, right: i32, bottom: i32, x: i32, y: i32) -> Inset {
+    Inset {
+        left: inset_edge(left, right, x).0,
+        top: inset_edge(top, bottom, y).0,
+        right: inset_edge(left, right, x).1,
+        bottom: inset_edge(top, bottom, y).1,
+    }
+}
+
+fn inset_edge(start: i32, end: i32, amount: i32) -> (i32, i32) {
+    if start + amount <= end - amount {
+        (start + amount, end - amount)
+    } else {
+        let center = start + (end - start) / 2;
+        (center, center)
+    }
+}
+
+/// A radius never exceeds half the shorter side of the rectangle it rounds.
+pub(crate) fn clamp_radius(width: i32, height: i32, radius: i32) -> i32 {
+    let side = width.max(0).min(height.max(0));
+    radius.clamp(0, side / 2)
 }
 
 /// A menu bar item never asks for more height than the system bar, so the
@@ -119,6 +216,8 @@ pub(crate) fn separator_height(dpi: u32) -> i32 {
 mod tests {
     use super::*;
 
+    const ACCENT: Rgb = [0x00, 0x78, 0xd7];
+
     #[test]
     fn menus_follow_the_title_bar_and_contrast_with_it() {
         // A dark theme's title bar: light text, a lighter hover, dimmer disabled text.
@@ -130,6 +229,7 @@ mod tests {
                 0x1e as f32 / 255.,
                 1.,
             ]),
+            Some(ACCENT),
         );
         assert_eq!(dark.background, [0x0d, 0x17, 0x1e]);
         assert_eq!(dark.text, LIGHT_TEXT);
@@ -137,16 +237,68 @@ mod tests {
         assert!(sum(dark.background) < sum(dark.hot) && sum(dark.hot) < sum(dark.disabled));
         assert!(sum(dark.disabled) < sum(dark.text));
         // A light theme's title bar: dark text even when the system is dark.
-        let light = menu_palette(true, Some([0.96, 0.96, 0.96, 1.]));
+        let light = menu_palette(true, Some([0.96, 0.96, 0.96, 1.]), None);
         assert_eq!(light.text, DARK_TEXT);
         assert!(sum(light.hot) < sum(light.background));
         // No theme color, or a translucent one: the system appearance decides.
-        assert_eq!(menu_palette(true, None).background, DARK_BACKGROUND);
-        assert_eq!(menu_palette(false, None).background, LIGHT_BACKGROUND);
+        assert_eq!(menu_palette(true, None, None).background, DARK_BACKGROUND);
+        assert_eq!(menu_palette(false, None, None).background, LIGHT_BACKGROUND);
         assert_eq!(
-            menu_palette(false, Some([0., 0., 0., 0.5])).background,
+            menu_palette(false, Some([0., 0., 0., 0.5]), None).background,
             LIGHT_BACKGROUND
         );
+    }
+
+    #[test]
+    fn selection_uses_the_accent_with_readable_text() {
+        let dark = menu_palette(true, None, Some(ACCENT));
+        assert_eq!(dark.accent, ACCENT);
+        // A saturated accent takes white text, a pale one dark text.
+        assert_eq!(dark.on_accent, ON_LIGHT_ACCENT);
+        let pale = menu_palette(false, None, Some([0xf0, 0xd0, 0x60]));
+        assert_eq!(pale.on_accent, ON_DARK_ACCENT);
+        // The system accent is optional: the platform blue stands in.
+        assert_eq!(menu_palette(true, None, None).accent, DARK_ACCENT);
+        assert_eq!(menu_palette(false, None, None).accent, LIGHT_ACCENT);
+        assert_eq!(menu_palette(true, None, None).on_accent, ON_LIGHT_ACCENT);
+    }
+
+    #[test]
+    fn highlights_are_inset_inside_their_item() {
+        let item = (0, 0, 200, 26);
+        let highlight = inset_rect(item.0, item.1, item.2, item.3, 5, 3);
+        assert_eq!(
+            highlight,
+            Inset {
+                left: 5,
+                top: 3,
+                right: 195,
+                bottom: 23
+            }
+        );
+        assert_eq!((highlight.width(), highlight.height()), (190, 20));
+        // An item narrower than the insets collapses to its center, never inverts.
+        let tiny = inset_rect(0, 0, 6, 20, 5, 3);
+        assert_eq!((tiny.width(), tiny.height()), (0, 14));
+        // The bar keeps its system height, so the highlight is inset vertically.
+        let bar = inset_rect(0, 0, 56, 19, 4, 2);
+        assert_eq!(
+            bar,
+            Inset {
+                left: 4,
+                top: 2,
+                right: 52,
+                bottom: 17
+            }
+        );
+    }
+
+    #[test]
+    fn radii_are_clamped_to_half_the_shorter_side() {
+        assert_eq!(clamp_radius(190, 20, 5), 5);
+        assert_eq!(clamp_radius(10, 8, 9), 4);
+        assert_eq!(clamp_radius(190, 20, -3), 0);
+        assert_eq!(clamp_radius(0, 0, 5), 0);
     }
 
     #[test]
@@ -158,11 +310,11 @@ mod tests {
         assert_eq!(bar_item_size((40, 15), 20, 96), (56, 19));
         assert_eq!(bar_item_size((40, 15), 0, 96), (56, 21));
         let plain = popup_item_size((80, 15), 0, 96);
-        assert_eq!(plain, (28 + 80 + 24, 26));
+        assert_eq!(plain, (24 + 80 + 24, 26));
         let with_shortcut = popup_item_size((80, 15), 50, 96);
         assert_eq!(with_shortcut.0, plain.0 + 32 + 50);
         let large = popup_item_size((120, 22), 75, 144);
-        assert_eq!(large, (42 + 120 + 48 + 75 + 36, 24 + 16));
+        assert_eq!(large, (36 + 120 + 48 + 75 + 36, 24 + 16));
         assert_eq!(separator_height(144), 14);
     }
 }
