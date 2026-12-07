@@ -286,7 +286,7 @@ fn identical_internal_grammar_resource_reuses_the_shipped_syntax_set() {
     let packed = crate::language::Assets::packed().is_some();
     let shipped_resources = || {
         let mut resources = vel_config::resources::Resources::default();
-        crate::shipped::register(&crate::language::packages_root(), &mut resources);
+        crate::shipped::register(&crate::language::packages_roots(), &mut resources);
         resources
     };
     let find_results = INTERNAL_SYNTAXES

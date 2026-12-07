@@ -15,11 +15,18 @@ mod i18n;
 
 fn main() -> io::Result<()> {
     let root = Path::new("../../third_party/sublime-packages");
+    // Velocity's own clean-room packages live in a separate root so that
+    // scripts/sync-sublime-packages.sh (rsync --delete) never removes them.
+    let extra_root = Path::new("../../third_party/velocity-packages");
     println!("cargo:rerun-if-changed={}", root.display());
+    println!("cargo:rerun-if-changed={}", extra_root.display());
     println!("cargo:rerun-if-changed=src/bundled_syntax.rs");
     println!("cargo:rerun-if-changed=resources/Packages/Default/Find Results.sublime-syntax");
     let mut files = Vec::new();
     inventory(root, root, &mut files)?;
+    if extra_root.is_dir() {
+        inventory(extra_root, extra_root, &mut files)?;
+    }
     // The runtime binary-searches these slash-separated resource IDs.
     files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));

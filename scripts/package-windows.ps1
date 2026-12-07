@@ -91,6 +91,7 @@ try {
     $resources = Join-Path $payload 'Resources'
     Copy-ResourceTree 'crates/velocity/resources' $resources
     Copy-ResourceTree 'third_party/sublime-packages' (Join-Path $resources 'Syntaxes') -LanguageCorpus
+    Copy-ResourceTree 'third_party/velocity-packages' (Join-Path $resources 'Syntaxes') -LanguageCorpus
     Copy-ResourceTree 'crates/vel-spell/dictionaries/en_US' (Join-Path $resources 'Dictionaries/en_US')
     Copy-ResourceTree 'crates/vel-spell/LICENSES' (Join-Path $resources 'LICENSES/vel-spell')
     Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $resources 'LICENSES/Velocity-LICENSE')

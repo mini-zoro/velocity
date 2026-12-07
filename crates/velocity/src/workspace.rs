@@ -1536,7 +1536,7 @@ impl Configuration {
         let mut mouse_warnings = Vec::new();
         let mut scheme_warnings = Vec::new();
         let mut resource_log = Vec::new();
-        crate::shipped::register(&crate::language::packages_root(), &mut resources);
+        crate::shipped::register(&crate::language::packages_roots(), &mut resources);
         if let Some(bundle) = crate::release::bundle_resources() {
             collect_resource_warnings(
                 "package",
