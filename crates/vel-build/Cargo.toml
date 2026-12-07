@@ -14,7 +14,7 @@ vel-scope = { path = "../vel-scope" }
 vel-snippet = { path = "../vel-snippet" }
 vel-text = { path = "../vel-text" }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 regex = "=1.13.1"
 globset = "0.4"
 libc = "=0.2.191"

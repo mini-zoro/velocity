@@ -156,7 +156,8 @@ All 34 crates are described in [docs/architecture.md](docs/architecture.md).
 
 Bug reports and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) first,
 in particular the **clean-room policy**: Velocity re-implements Sublime Text's behavior from
-public information only.
+public information only. Security reports go through the private channel in
+[SECURITY.md](SECURITY.md), not a public issue.
 
 ## Credits
 

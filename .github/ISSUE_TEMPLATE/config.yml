@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/mini-zoro/velocity/blob/main/docs/README.md
+    about: Architecture, behavior, settings, parity, performance and release notes.
+  - name: Security report
+    url: https://github.com/mini-zoro/velocity/security/advisories/new
+    about: Report vulnerabilities privately; do not open a public issue.

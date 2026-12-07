@@ -49,7 +49,7 @@ vel-render = { path = "../vel-render" }
 image = { version = "=0.25.9", default-features = false, features = ["png", "jpeg", "gif", "tga"] }
 vel-text = { path = "../vel-text", default-features = false }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 unicode-segmentation = "=1.13.3"
 unicode-width = "=0.2.3"
 tempfile = "=3.27.0"
@@ -70,7 +70,7 @@ vel-snippet = { path = "../vel-snippet" }
 vel-update = { path = "../vel-update", features = ["test-fixtures"] }
 regex = "=1.13.1"
 regex-automata = "=0.4.18"
-zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [

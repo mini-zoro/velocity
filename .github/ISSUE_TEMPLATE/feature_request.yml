@@ -1,0 +1,60 @@
+name: Feature request
+description: Suggest a capability or a change in behavior.
+title: "[Feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Velocity tracks Sublime Text 4 parity item by item in
+        [docs/parity.md](../blob/main/docs/parity.md). If your request is already
+        listed there as done, partial or out of scope, say so in the description.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the workflow that is currently awkward or impossible.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: What should Velocity do instead? Examples, commands or settings are welcome.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing commands, settings, or external tools that come close.
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Editing and selection
+        - Search and navigation
+        - Files, projects and sessions
+        - Windows, tabs and display
+        - Language, completion and Vintage
+        - Customization and resources
+        - Build, Git and command line
+        - macOS-specific behavior
+        - Windows-specific behavior
+        - Documentation
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched the existing issues and docs/parity.md.
+          required: true
