@@ -38,6 +38,20 @@ Key bindings and command names are functional facts and may match Sublime Text s
 
 ## AI-assisted development
 
-Much of the code is written by AI coding agents working from the specs in `specs/`. The same rules
-apply to agent-written code: it must follow the clean-room policy, pass the tests and benchmarks,
-and be reviewed before it is merged.
+Much of the code is written by AI coding agents from internal design notes that are not part of
+this repository. The same rules apply to agent-written code: it must follow the clean-room policy,
+pass the tests and benchmarks, and be reviewed before it is merged.
+
+## Community
+
+Participation is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+## Security reports
+
+Do not open a public issue for a vulnerability. See [SECURITY.md](SECURITY.md) for the private
+reporting channel and the in-scope surface.
+
+## Licensing of contributions
+
+By submitting a pull request you agree that your contribution is licensed under Apache-2.0, the
+project's license (inbound = outbound). No CLA and no `Signed-off-by` line are required.
