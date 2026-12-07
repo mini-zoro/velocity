@@ -11,6 +11,7 @@ use crate::{
     requests::MenuCommand,
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
@@ -19,11 +20,12 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{
-        ClientToScreen, CreateFontIndirectW, CreatePen, CreateSolidBrush, DEFAULT_GUI_FONT,
-        DT_CALCRECT, DT_CENTER, DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-        DT_VCENTER, DeleteObject, DrawTextW, ExcludeClipRect, FillRect, GetDC, GetStockObject,
-        GetWindowDC, HBRUSH, HDC, HFONT, PS_SOLID, Polyline, ReleaseDC, SelectObject, SetBkMode,
-        SetTextColor, TRANSPARENT,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
+        CreateDIBSection, CreateFontIndirectW, CreatePen, CreateSolidBrush, DEFAULT_GUI_FONT,
+        DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
+        DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, ExcludeClipRect, FillRect,
+        GetDC, GetStockObject, GetWindowDC, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PS_SOLID,
+        Polyline, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     },
     UI::{
         Controls::{
@@ -237,6 +239,9 @@ impl Drop for OwnedMenu {
     }
 }
 
+/// Size, radius and colors identify one rendered highlight.
+type PillKey = (i32, i32, i32, Rgb, Rgb);
+
 /// The GDI objects one menu tree draws with. Declared after the menu it
 /// paints, so the menu is destroyed before its brush.
 pub(super) struct Skin {
@@ -245,11 +250,16 @@ pub(super) struct Skin {
     font: HFONT,
     owns_font: bool,
     dpi: u32,
+    /// Rounded highlights, rendered once per size and color pair.
+    pills: RefCell<HashMap<PillKey, Pill>>,
 }
 
 impl Skin {
     fn new(dark: bool, background: Option<[f32; 4]>, dpi: u32) -> Self {
-        let palette = menu_skin::menu_palette(dark, background);
+        let accent = super::accent_color().map(|color| {
+            [color[0], color[1], color[2]].map(|value| (value.clamp(0., 1.) * 255.).round() as u8)
+        });
+        let palette = menu_skin::menu_palette(dark, background, accent);
         // SAFETY: A solid brush is a plain GDI object owned by this skin.
         let brush = unsafe { CreateSolidBrush(colorref(palette.background)) };
         // SAFETY: NONCLIENTMETRICSW is plain data; zeroed is valid until the
@@ -283,12 +293,50 @@ impl Skin {
             font,
             owns_font,
             dpi,
+            pills: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Fills `rect` with a rounded, antialiased highlight. The bitmap is built
+    /// once per size and color pair, so moving the highlight between rows costs
+    /// one blit and never touches the frame loop.
+    ///
+    /// # Safety
+    /// `hdc` is a live DC that `rect` lies inside.
+    unsafe fn fill_pill(&self, hdc: HDC, rect: &RECT, radius: i32, color: Rgb) {
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let key = (width, height, radius, color, self.palette.background);
+        // Painting is single-threaded; a reentrant paint would fall back to a
+        // plain rectangle instead of panicking on the borrow.
+        let Ok(mut pills) = self.pills.try_borrow_mut() else {
+            return;
+        };
+        let pill = pills
+            .entry(key)
+            .or_insert_with(|| Pill::new(width, height, radius, color, self.palette.background));
+        if pill.dc.is_null() || pill.bitmap.is_null() {
+            // SAFETY: The caller guarantees the DC is live for `rect`.
+            unsafe { fill(hdc, rect, color) };
+            return;
+        }
+        // SAFETY: Both DCs belong to this thread and the bitmap is exactly
+        // item-sized and top-down, so the blit covers `rect` only.
+        unsafe {
+            BitBlt(
+                hdc, rect.left, rect.top, width, height, pill.dc, 0, 0, SRCCOPY,
+            );
         }
     }
 }
 
 impl Drop for Skin {
     fn drop(&mut self) {
+        // RefCell holds nothing during drop; the pills free their own GDI
+        // objects.
+        self.pills.get_mut().clear();
         // SAFETY: Both objects were created for this skin and are no longer
         // selected into a DC or referenced by a live menu.
         unsafe {
@@ -300,6 +348,121 @@ impl Drop for Skin {
             }
         }
     }
+}
+
+/// One rendered highlight: an opaque top-down bitmap that already contains the
+/// menu background, so drawing it needs no alpha blending.
+struct Pill {
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous: HGDIOBJ,
+}
+
+impl Pill {
+    fn new(width: i32, height: i32, radius: i32, foreground: Rgb, background: Rgb) -> Self {
+        // SAFETY: BITMAPINFO is plain data; all-zero is a valid starting value
+        // before the fields below are filled in.
+        let mut info: BITMAPINFO = unsafe { zeroed() };
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        // Negative height makes the rows top-down, so no rows are flipped.
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        // SAFETY: The header describes the buffer the call allocates; the
+        // returned bitmap owns it until this pill is dropped.
+        let bitmap = unsafe {
+            CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0)
+        };
+        if !bitmap.is_null() && !bits.is_null() {
+            // SAFETY: CreateDIBSection returns exactly `width * height` BGRA
+            // pixels, and nothing else writes them while they are filled.
+            let pixels = unsafe {
+                std::slice::from_raw_parts_mut(bits.cast::<u8>(), (width * height * 4) as usize)
+            };
+            paint_pill(pixels, width, height, radius, foreground, background);
+        }
+        // SAFETY: A fresh memory DC, or null; the bitmap is only selected in
+        // when both objects exist.
+        let dc = unsafe { CreateCompatibleDC(null_mut()) };
+        let previous = if dc.is_null() || bitmap.is_null() {
+            null_mut()
+        } else {
+            // SAFETY: The DC and bitmap are live and compatible.
+            unsafe { SelectObject(dc, bitmap) }
+        };
+        Self {
+            dc,
+            bitmap,
+            previous,
+        }
+    }
+}
+
+impl Drop for Pill {
+    fn drop(&mut self) {
+        // SAFETY: Every object here was created for this pill; the bitmap is
+        // deselected before either is deleted.
+        unsafe {
+            if !self.dc.is_null() {
+                if !self.previous.is_null() {
+                    SelectObject(self.dc, self.previous);
+                }
+                DeleteDC(self.dc);
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+        }
+    }
+}
+
+/// Paints a rounded rectangle into a BGRA buffer with 4×4 supersampling, so the
+/// corners blend against the menu background instead of stepping.
+fn paint_pill(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    radius: i32,
+    foreground: Rgb,
+    background: Rgb,
+) {
+    const SAMPLES: i32 = 4;
+    let (w, h) = (width as f32, height as f32);
+    let radius = menu_skin::clamp_radius(width, height, radius) as f32;
+    let per_axis = SAMPLES as f32;
+    let total = (SAMPLES * SAMPLES) as f32;
+    for y in 0..height {
+        for x in 0..width {
+            let mut inside = 0;
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let px = x as f32 + (sx as f32 + 0.5) / per_axis;
+                    let py = y as f32 + (sy as f32 + 0.5) / per_axis;
+                    if in_rounded(px, py, w, h, radius) {
+                        inside += 1;
+                    }
+                }
+            }
+            let coverage = inside as f32 / total;
+            let [r, g, b] = menu_skin::mix(foreground, background, coverage);
+            let at = ((y * width + x) * 4) as usize;
+            pixels[at] = b;
+            pixels[at + 1] = g;
+            pixels[at + 2] = r;
+            pixels[at + 3] = 0xff;
+        }
+    }
+}
+
+fn in_rounded(x: f32, y: f32, width: f32, height: f32, radius: f32) -> bool {
+    // `radius` is already clamped to half the shorter side, so both bounds hold.
+    let cx = x.clamp(radius, width - radius);
+    let cy = y.clamp(radius, height - radius);
+    let (dx, dy) = (x - cx, y - cy);
+    dx * dx + dy * dy <= radius * radius
 }
 
 fn colorref([r, g, b]: Rgb) -> u32 {
@@ -866,6 +1029,27 @@ unsafe fn extent(hdc: HDC, text: &[u16], flags: u32) -> (i32, i32) {
     (rect.right - rect.left, rect.bottom - rect.top)
 }
 
+/// The rounded highlight inside an item: inset on every side, with a radius
+/// that never exceeds half of its shorter side.
+fn highlight(item: &RECT, inset_x: i32, inset_y: i32, radius: i32) -> (RECT, i32) {
+    let area = menu_skin::inset_rect(
+        item.left,
+        item.top,
+        item.right,
+        item.bottom,
+        inset_x,
+        inset_y,
+    );
+    let rect = RECT {
+        left: area.left,
+        top: area.top,
+        right: area.right,
+        bottom: area.bottom,
+    };
+    let radius = menu_skin::clamp_radius(area.width(), area.height(), radius);
+    (rect, radius)
+}
+
 /// # Safety
 /// `hdc` is a live DC.
 unsafe fn fill(hdc: HDC, rect: &RECT, color: Rgb) {
@@ -938,11 +1122,16 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, look: &Look, skin: &Skin) {
             }
             Kind::Bar => {
                 let hot = state & (ODS_HOTLIGHT | ODS_SELECTED) != 0;
-                fill(
-                    hdc,
-                    &rect,
-                    if hot { palette.hot } else { palette.background },
-                );
+                fill(hdc, &rect, palette.background);
+                if hot {
+                    let (pill, radius) = highlight(
+                        &rect,
+                        menu_skin::bar_inset_x(dpi),
+                        menu_skin::bar_inset_y(dpi),
+                        menu_skin::highlight_radius(dpi),
+                    );
+                    skin.fill_pill(hdc, &pill, radius, palette.hot);
+                }
                 let color = if state & ODS_INACTIVE != 0 {
                     palette.disabled
                 } else {
@@ -953,17 +1142,31 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, look: &Look, skin: &Skin) {
             Kind::Item { submenu } => {
                 let disabled = state & (ODS_GRAYED | ODS_DISABLED) != 0;
                 let selected = state & ODS_SELECTED != 0;
-                fill(
-                    hdc,
-                    &rect,
-                    if selected {
-                        palette.hot
-                    } else {
-                        palette.background
-                    },
-                );
+                // An inactive window dims its highlight instead of coloring it.
+                let emphasized = selected && state & ODS_INACTIVE == 0;
+                fill(hdc, &rect, palette.background);
+                if selected {
+                    let (pill, radius) = highlight(
+                        &rect,
+                        menu_skin::popup_inset_x(dpi),
+                        menu_skin::popup_inset_y(dpi),
+                        menu_skin::highlight_radius(dpi),
+                    );
+                    skin.fill_pill(
+                        hdc,
+                        &pill,
+                        radius,
+                        if emphasized {
+                            palette.accent
+                        } else {
+                            palette.hot
+                        },
+                    );
+                }
                 let color = if disabled {
                     palette.disabled
+                } else if emphasized {
+                    palette.on_accent
                 } else {
                     palette.text
                 };
