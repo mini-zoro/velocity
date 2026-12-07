@@ -1,4 +1,8 @@
 //! File-backed Windows fonts, with collection members selected by PostScript name.
+//!
+//! The registered font list maps a family to its files, so the faces a launch
+//! needs parse only their own files. Scanning every installed face is reserved
+//! for the font chooser and for a family the registry does not know.
 use super::{FontDescriptor, cluster_characters};
 use std::{
     fs,
@@ -6,8 +10,13 @@ use std::{
     sync::OnceLock,
 };
 use swash::{FontDataRef, FontRef, StringId, Style};
+use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumValueW,
+    RegOpenKeyExW,
+};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Entry {
     face: FontDescriptor,
     names: Vec<String>,
@@ -90,13 +99,9 @@ fn read_faces(path: &Path) -> Vec<Entry> {
 fn database() -> &'static [Entry] {
     static DATABASE: OnceLock<Vec<Entry>> = OnceLock::new();
     DATABASE.get_or_init(|| {
-        let user = std::env::var_os("LOCALAPPDATA")
-            .map(|root| PathBuf::from(root).join("Microsoft/Windows/Fonts"));
-        let system = std::env::var_os("SystemRoot")
-            .or_else(|| std::env::var_os("WINDIR"))
-            .map(|root| PathBuf::from(root).join("Fonts"));
-        user.into_iter()
-            .chain(system)
+        user_font_dir()
+            .into_iter()
+            .chain(system_font_dir())
             .filter_map(|dir| fs::read_dir(dir).ok())
             .flat_map(|dir| {
                 let mut paths: Vec<_> = dir.flatten().map(|entry| entry.path()).collect();
@@ -108,18 +113,162 @@ fn database() -> &'static [Entry] {
     })
 }
 
-fn family_face(name: &str) -> Option<&'static Entry> {
-    let name = name.to_lowercase();
+fn user_font_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|root| PathBuf::from(root).join("Microsoft/Windows/Fonts"))
+}
+
+fn system_font_dir() -> Option<PathBuf> {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(|root| PathBuf::from(root).join("Fonts"))
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Visits the machine and per-user registered font lists: the value name names
+/// a family and style, and the value is the file under a font directory.
+fn registered_fonts(mut visit: impl FnMut(&str, &str)) {
+    for (root, subkey) in [
+        (
+            HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
+        ),
+        (
+            HKEY_CURRENT_USER,
+            "Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts",
+        ),
+    ] {
+        let subkey = wide(subkey);
+        let mut key: HKEY = std::ptr::null_mut();
+        // SAFETY: the key path is NUL-terminated and `key` is closed below.
+        if unsafe { RegOpenKeyExW(root, subkey.as_ptr(), 0, KEY_READ, &mut key) } != ERROR_SUCCESS {
+            continue;
+        }
+        let mut index = 0;
+        loop {
+            let mut name = [0u16; 1024];
+            let mut name_len = name.len() as u32;
+            let mut data = [0u16; 4096];
+            let mut data_len = (data.len() * std::mem::size_of::<u16>()) as u32;
+            // SAFETY: both buffers are writable and their lengths describe them.
+            let status = unsafe {
+                RegEnumValueW(
+                    key,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null::<u32>(),
+                    std::ptr::null_mut(),
+                    data.as_mut_ptr().cast(),
+                    &mut data_len,
+                )
+            };
+            if status == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            index += 1;
+            if status != ERROR_SUCCESS {
+                continue;
+            }
+            let value_name = String::from_utf16_lossy(&name[..name_len as usize]);
+            let units = (data_len as usize / std::mem::size_of::<u16>()).min(data.len());
+            let value = String::from_utf16_lossy(&data[..units]);
+            visit(&value_name, value.trim_end_matches('\0'));
+        }
+        // SAFETY: `key` is the live handle opened above.
+        unsafe { RegCloseKey(key) };
+    }
+}
+
+/// Whether a registered value name ("Consolas Bold (TrueType)") names `family`,
+/// which is already lowercase.
+fn registered_name_matches(value_name: &str, family: &str) -> bool {
+    let stem = value_name
+        .rsplit_once(" (")
+        .map_or(value_name, |(stem, _)| stem)
+        .to_lowercase();
+    stem.split(" & ").any(|part| {
+        let part = part.trim();
+        part == family
+            || part
+                .strip_prefix(family)
+                .is_some_and(|rest| rest.starts_with(' '))
+    })
+}
+
+fn resolve_registered_file(
+    value: &str,
+    system: Option<&Path>,
+    user: Option<&Path>,
+) -> Option<PathBuf> {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_owned());
+    }
+    [system, user]
+        .into_iter()
+        .flatten()
+        .map(|dir| dir.join(value))
+        .find(|path| path.is_file())
+}
+
+/// The files the registry associates with `family`, without reading any other
+/// installed face.
+fn registered_paths(family: &str) -> Vec<PathBuf> {
+    let family = family.to_lowercase();
+    let (system, user) = (system_font_dir(), user_font_dir());
+    let mut paths = Vec::new();
+    registered_fonts(|name, value| {
+        if registered_name_matches(name, &family)
+            && let Some(path) = resolve_registered_file(value, system.as_deref(), user.as_deref())
+        {
+            paths.push(path);
+        }
+    });
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn quick_faces(family: &str) -> Vec<Entry> {
+    registered_paths(family)
+        .into_iter()
+        .flat_map(|path| read_faces(&path))
+        .collect()
+}
+
+fn family_matches(entry: &Entry, lower: &str) -> bool {
+    entry.names.iter().any(|name| name == lower)
+        || entry
+            .families
+            .iter()
+            .any(|family| family.to_lowercase() == lower)
+}
+
+fn family_rank(entry: &Entry, lower: &str) -> (bool, (bool, u16)) {
+    (
+        !entry.names.iter().any(|name| name == lower),
+        entry.score(false, false),
+    )
+}
+
+fn quick_family_face(name: &str) -> Option<Entry> {
+    let lower = name.to_lowercase();
+    quick_faces(name)
+        .into_iter()
+        .filter(|entry| family_matches(entry, &lower))
+        .min_by_key(|entry| family_rank(entry, &lower))
+}
+
+fn family_face(name: &str) -> Option<Entry> {
+    let lower = name.to_lowercase();
     database()
         .iter()
-        .filter(|entry| {
-            entry.names.contains(&name)
-                || entry
-                    .families
-                    .iter()
-                    .any(|family| family.to_lowercase() == name)
-        })
-        .min_by_key(|entry| (!entry.names.contains(&name), entry.score(false, false)))
+        .filter(|entry| family_matches(entry, &lower))
+        .min_by_key(|entry| family_rank(entry, &lower))
+        .cloned()
 }
 
 /// Discover an installed Windows face from its family, full name, or PostScript name.
@@ -130,9 +279,17 @@ pub fn font_named(name: &str) -> Option<FontDescriptor> {
         "serif" => "Times New Roman",
         _ => name,
     };
-    family_face(name)
-        .or_else(|| family_face(alias))
-        .map(|entry| entry.face.clone())
+    let mut found = quick_family_face(name);
+    if found.is_none() && alias != name {
+        found = quick_family_face(alias);
+    }
+    if found.is_none() {
+        found = family_face(name);
+    }
+    if found.is_none() && alias != name {
+        found = family_face(alias);
+    }
+    found.map(|entry| entry.face)
 }
 
 /// Family names for the font chooser, using the same catalog as rendering.
@@ -148,6 +305,28 @@ pub fn font_families() -> Vec<String> {
 
 /// Discover the closest available weight and slope within the selected face's family.
 pub fn font_style(face: &FontDescriptor, bold: bool, italic: bool) -> Option<FontDescriptor> {
+    let base_faces = read_faces(&face.path);
+    let Some(base) = base_faces.iter().find(|entry| {
+        entry.face.path == face.path && entry.face.postscript_name == face.postscript_name
+    }) else {
+        return style_from_database(face, bold, italic);
+    };
+    let families = base.families.clone();
+    let mut entries: Vec<Entry> = families
+        .iter()
+        .flat_map(|family| quick_faces(family))
+        .collect();
+    if entries.is_empty() {
+        entries = database().to_vec();
+    }
+    entries
+        .into_iter()
+        .filter(|entry| entry.families.iter().any(|name| families.contains(name)))
+        .min_by_key(|entry| entry.score(bold, italic))
+        .map(|entry| entry.face)
+}
+
+fn style_from_database(face: &FontDescriptor, bold: bool, italic: bool) -> Option<FontDescriptor> {
     let base = database().iter().find(|entry| {
         entry.face.path == face.path && entry.face.postscript_name == face.postscript_name
     })?;
@@ -177,19 +356,42 @@ pub(super) fn fallback(primary: &str, text: &str) -> Option<FontDescriptor> {
     };
     candidates
         .into_iter()
-        .filter_map(family_face)
+        .filter_map(quick_family_face)
         .find(|entry| entry.covers(text))
         .or_else(|| {
             database()
                 .iter()
                 .find(|entry| !entry.italic && entry.covers(text))
+                .cloned()
         })
-        .map(|entry| entry.face.clone())
+        .map(|entry| entry.face)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn registered_value_names_select_a_family_and_its_styles() {
+        assert!(registered_name_matches("Consolas (TrueType)", "consolas"));
+        assert!(registered_name_matches(
+            "Consolas Bold (TrueType)",
+            "consolas"
+        ));
+        assert!(registered_name_matches(
+            "Microsoft YaHei & Microsoft YaHei UI (TrueType)",
+            "microsoft yahei"
+        ));
+        assert!(registered_name_matches(
+            "Segoe UI Semibold (TrueType)",
+            "segoe ui"
+        ));
+        assert!(!registered_name_matches(
+            "Lucida Console (TrueType)",
+            "consolas"
+        ));
+        assert!(!registered_name_matches("Arial (TrueType)", "segoe ui"));
+    }
+
     #[test]
     fn windows_server_has_a_monospace_and_system_cascade() {
         assert!(font_named("Consolas").unwrap().path.is_file());
