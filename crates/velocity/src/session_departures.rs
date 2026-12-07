@@ -1,6 +1,6 @@
 //! Detached Hot Exit windows are immutable, individually durable records.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
@@ -97,19 +97,29 @@ impl Journal {
                 break;
             }
             let mut record = vel_session::load(&path);
+            let readable = record.source.is_some();
             recovery.messages.append(&mut record.messages);
-            if record.source.is_none() {
-                // Do not advance the committed cursor over a record that could
-                // not be read, and preserve any text recovered from it.
-                append(session, record.session, &mut next_id);
-                recovery.messages.push(format!(
-                    "Could not fully restore detached drafts from {}",
-                    path.display()
-                ));
+            let mut repairs = Vec::new();
+            if !append(session, record.session, &mut next_id, &mut repairs) {
+                recovery.messages.push("More detached Hot Exit drafts remain on disk; reopen after freeing session space.".into());
                 break;
             }
-            if !append(session, record.session, &mut next_id) {
-                recovery.messages.push("More detached Hot Exit drafts remain on disk; reopen after freeing session space.".into());
+            // A damaged record still restores the drafts it holds. Name the file
+            // and every dropped reference so a report from a user is actionable.
+            if !repairs.is_empty() {
+                recovery.messages.push(format!(
+                    "Detached draft {} was repaired while restoring: {}",
+                    path.display(),
+                    repairs.join("; ")
+                ));
+            }
+            if !readable {
+                // Do not advance the committed cursor over a record that could
+                // not be read, and preserve any text recovered from it.
+                recovery.messages.push(format!(
+                    "Detached draft {} could not be read in full; only the recoverable part was restored.",
+                    path.display()
+                ));
                 break;
             }
             journal.loaded = id;
@@ -177,7 +187,19 @@ struct Header {
     adopted_departure: u64,
 }
 
-fn append(into: &mut Session, mut record: Session, next: &mut u64) -> bool {
+/// Merges one detached record into the recovered session, renumbering identities
+/// so they cannot collide with what is already restored.
+///
+/// Returns `false` when the merge would exceed the session bounds. A record with
+/// dangling references is repaired rather than rejected: the drafts it still
+/// holds are kept and `repairs` names every dropped reference, so a record
+/// written by an older or interrupted run can never make startup fail.
+fn append(
+    into: &mut Session,
+    mut record: Session,
+    next: &mut u64,
+    repairs: &mut Vec<String>,
+) -> bool {
     if into.windows.len() + record.windows.len() > 128
         || into.documents.len() + record.documents.len() > 10_000
     {
@@ -196,27 +218,220 @@ fn append(into: &mut Session, mut record: Session, next: &mut u64) -> bool {
             (old, doc.id)
         })
         .collect();
-    for window in &mut record.windows {
-        let sheets: BTreeMap<_, _> = window
-            .sheets
-            .iter_mut()
-            .map(|sheet| {
-                let old = sheet.id;
-                sheet.id = new_id();
-                sheet.document = docs[&sheet.document];
-                (old, sheet.id)
-            })
-            .collect();
-        for group in &mut window.workbench.groups {
-            for id in group.sheets.iter_mut().chain(&mut group.mru) {
-                *id = sheets[id];
+    for (window_at, window) in record.windows.iter_mut().enumerate() {
+        let mut sheets = BTreeMap::new();
+        let mut lost = Vec::new();
+        for sheet in &mut window.sheets {
+            let old = sheet.id;
+            let Some(document) = docs.get(&sheet.document).copied() else {
+                lost.push(old);
+                continue;
+            };
+            sheet.id = new_id();
+            sheet.document = document;
+            sheets.insert(old, sheet.id);
+        }
+        if !lost.is_empty() {
+            repairs.push(format!(
+                "window {}: dropped {} tab(s) whose document was missing (sheet {})",
+                window_at + 1,
+                lost.len(),
+                id_list(&lost)
+            ));
+        }
+        for (group_at, group) in window.workbench.groups.iter_mut().enumerate() {
+            let mut stale = Vec::new();
+            group.sheets.retain_mut(|id| remap(id, &sheets, &mut stale));
+            group.mru.retain_mut(|id| remap(id, &sheets, &mut stale));
+            group.selected = group
+                .selected
+                .iter()
+                .filter_map(|id| remap_copy(*id, &sheets, &mut stale))
+                .collect();
+            group.focused = group
+                .focused
+                .and_then(|id| remap_copy(id, &sheets, &mut stale));
+            group.anchor = group
+                .anchor
+                .and_then(|id| remap_copy(id, &sheets, &mut stale));
+            if !stale.is_empty() {
+                repairs.push(format!(
+                    "window {}, group {}: dropped {} reference(s) to tabs that were not open (sheet {})",
+                    window_at + 1,
+                    group_at + 1,
+                    stale.len(),
+                    id_list(&stale)
+                ));
             }
-            group.selected = group.selected.iter().map(|id| sheets[id]).collect();
-            group.focused = group.focused.map(|id| sheets[&id]);
-            group.anchor = group.anchor.map(|id| sheets[&id]);
+        }
+        // Focus and selection must stay consistent with the sheets that remain,
+        // or the next load of the session would reject the whole window.
+        let ids: BTreeSet<u64> = sheets.values().copied().collect();
+        if window.workbench.normalize(&ids) {
+            repairs.push(format!("window {}: layout normalized", window_at + 1));
         }
     }
     into.windows.extend(record.windows);
     into.documents.extend(record.documents);
     true
+}
+
+/// Renames a group reference in place, recording ids the window no longer has.
+fn remap(id: &mut u64, sheets: &BTreeMap<u64, u64>, stale: &mut Vec<u64>) -> bool {
+    match sheets.get(id) {
+        Some(new) => {
+            *id = *new;
+            true
+        }
+        None => {
+            stale.push(*id);
+            false
+        }
+    }
+}
+
+fn remap_copy(id: u64, sheets: &BTreeMap<u64, u64>, stale: &mut Vec<u64>) -> Option<u64> {
+    match sheets.get(&id) {
+        Some(new) => Some(*new),
+        None => {
+            stale.push(id);
+            None
+        }
+    }
+}
+
+/// Up to five ids, with a count for the rest, so one damaged record cannot
+/// produce an unbounded diagnostic.
+fn id_list(ids: &[u64]) -> String {
+    let mut list: Vec<String> = ids.iter().take(5).map(u64::to_string).collect();
+    if ids.len() > 5 {
+        list.push(format!("+{} more", ids.len() - 5));
+    }
+    list.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vel_session::{Document, Sheet, Window};
+
+    fn document(id: u64) -> Document {
+        Document {
+            id,
+            path: None,
+            disk: None,
+            disk_content: None,
+            saved_in_effective_encoding: false,
+            effective_encoding: None,
+            encoding: "UTF-8".into(),
+            encoding_chosen: false,
+            preferred_encoding: None,
+            encoding_display_name: None,
+            bom: false,
+            line_ending: "LF".into(),
+            dirty: true,
+            history: None,
+        }
+    }
+
+    fn sheet(id: u64, document: u64) -> Sheet {
+        Sheet {
+            settings: None,
+            html: None,
+            id,
+            document,
+            view: Default::default(),
+            syntax: None,
+            transient: false,
+            name: None,
+            untitled_name: None,
+        }
+    }
+
+    /// A window showing one focused tab, as a detached record writes it.
+    fn window(sheet: Sheet, mru: Vec<u64>) -> Window {
+        let mut window = Window::default();
+        let group = &mut window.workbench.groups[0];
+        group.sheets = vec![sheet.id];
+        group.selected = [sheet.id].into();
+        group.focused = Some(sheet.id);
+        group.anchor = Some(sheet.id);
+        group.mru = mru;
+        window.sheets = vec![sheet];
+        window
+    }
+
+    fn record() -> Session {
+        let mut record = Session::default();
+        record.documents.push(document(8));
+        record
+    }
+
+    #[test]
+    fn a_recent_tab_that_is_no_longer_open_is_dropped_and_named() {
+        let mut record = record();
+        record.windows.push(window(sheet(6, 8), vec![9, 6]));
+        let mut into = Session::default();
+        let mut repairs = Vec::new();
+        assert!(append(&mut into, record, &mut 0, &mut repairs));
+        assert_eq!(into.windows[0].workbench.groups[0].mru.len(), 1);
+        assert_eq!(repairs.len(), 1, "{repairs:?}");
+        assert!(repairs[0].contains("(sheet 9)"), "{repairs:?}");
+        into.validate()
+            .expect("a repaired record is a valid session");
+    }
+
+    #[test]
+    fn a_tab_whose_document_is_missing_is_dropped_and_named() {
+        let mut record = record();
+        let mut window = window(sheet(6, 8), vec![6]);
+        window.sheets.push(sheet(7, 99));
+        record.windows.push(window);
+        let mut into = Session::default();
+        let mut repairs = Vec::new();
+        assert!(append(&mut into, record, &mut 0, &mut repairs));
+        assert_eq!(into.windows[0].sheets.len(), 1);
+        assert!(
+            repairs.iter().any(|repair| repair.contains("(sheet 7)")),
+            "{repairs:?}"
+        );
+        into.validate()
+            .expect("a repaired record is a valid session");
+    }
+
+    #[test]
+    fn a_consistent_record_restores_without_a_repair_message() {
+        let mut record = record();
+        record.windows.push(window(sheet(6, 8), vec![6]));
+        let mut into = Session::default();
+        let mut repairs = Vec::new();
+        assert!(append(&mut into, record, &mut 0, &mut repairs));
+        assert!(repairs.is_empty(), "{repairs:?}");
+        into.validate()
+            .expect("an untouched record is a valid session");
+    }
+
+    #[test]
+    fn a_damaged_detached_record_does_not_stop_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let detached = directory.path().join("Sessions/Detached");
+        fs::create_dir_all(&detached).unwrap();
+        let mut record = record();
+        record.windows.push(window(sheet(6, 8), vec![9, 6]));
+        let path = detached.join("31.session");
+        fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let mut recovery = vel_session::Recovery::default();
+        let journal = Journal::recover(Some(directory.path()), &mut recovery);
+        assert_eq!(recovery.session.windows.len(), 1, "{:?}", recovery.messages);
+        assert_eq!(recovery.session.documents.len(), 1);
+        assert!(
+            recovery
+                .messages
+                .iter()
+                .any(|message| { message.contains("31.session") && message.contains("(sheet 9)") }),
+            "{:?}",
+            recovery.messages
+        );
+        assert_eq!(journal.loaded, 31, "a repaired record is still consumed");
+    }
 }

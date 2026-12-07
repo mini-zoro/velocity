@@ -312,6 +312,56 @@ pub fn memory_guard_log_path() -> Option<PathBuf> {
         .ok()
         .map(|p| p.join("memory-guard.log"))
 }
+
+/// Appends startup diagnostics to a plain-text log beside the run logs.
+///
+/// Interactive runs keep this file even when measurement output is off, so a
+/// report from a user's machine carries the exact session-recovery messages
+/// instead of a bare crash. Best effort: a missing directory or an unwritable
+/// file never affects startup.
+pub fn append_diagnostics(name: &str, lines: &[String]) {
+    let dir = std::env::var_os("VELOCITY_LOG_DIR");
+    let home = std::env::var_os(if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "HOME"
+    });
+    if let Ok(directory) = log_directory(dir.as_deref(), home.as_deref()) {
+        append_diagnostics_in(&directory, name, lines);
+    }
+}
+
+/// Rotated once past this size, so a diagnostic log never grows without bound.
+const DIAGNOSTIC_LOG_LIMIT: u64 = 256 * 1024;
+
+fn append_diagnostics_in(directory: &Path, name: &str, lines: &[String]) {
+    let lines: Vec<&String> = lines.iter().filter(|line| !line.is_empty()).collect();
+    if lines.is_empty() || std::fs::create_dir_all(directory).is_err() {
+        return;
+    }
+    let path = directory.join(name);
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > DIAGNOSTIC_LOG_LIMIT) {
+        let _ = std::fs::rename(&path, directory.join(format!("{name}.old")));
+    }
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) else {
+        return;
+    };
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    for line in lines {
+        let _ = writeln!(file, "{at} {}", one_line(line));
+    }
+}
+
+/// Keeps one message on one line and bounds its length.
+fn one_line(message: &str) -> String {
+    message
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(2000)
+        .collect()
+}
 fn log_directory(log_dir: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, String> {
     #[cfg(windows)]
     let default = || vel_config::paths::windows_log_dir(home);
@@ -390,6 +440,21 @@ impl Drop for Watchdog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostics_stay_on_one_line_and_rotate_once() {
+        let directory = tempfile::tempdir().unwrap();
+        append_diagnostics_in(directory.path(), "session.log", &["first\nsecond".into()]);
+        let log = directory.path().join("session.log");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("first second"), "{text:?}");
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        std::fs::write(&log, vec![b'x'; DIAGNOSTIC_LOG_LIMIT as usize + 1]).unwrap();
+        append_diagnostics_in(directory.path(), "session.log", &["again".into()]);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("again"), "{text:?}");
+        let previous = std::fs::read_to_string(directory.path().join("session.log.old")).unwrap();
+        assert!(previous.len() > DIAGNOSTIC_LOG_LIMIT as usize);
+    }
     #[test]
     fn ordinary_interactive_reporter_has_no_sink_or_output() {
         let reporter = Reporter::for_options(&Options::default(), Instant::now()).unwrap();
