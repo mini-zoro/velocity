@@ -504,6 +504,9 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
     };
     if let Some(warning) = &restore_safety.warning {
         eprintln!("velocity: {warning}");
+        if options.mode == Mode::Interactive {
+            report::append_diagnostics("session.log", std::slice::from_ref(warning));
+        }
     }
     let mut clock = Clock::new(entered, wall);
     let reporter = Reporter::for_options(&options, entered)?;
@@ -639,11 +642,23 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
                     && !restore_safety.keep_original_closed
                     && (interactive_setup || options.restore_session)
             });
+            // Static stage markers: if anything below panics, the crash report's
+            // last log lines show how far recovery got.
+            if let Some(crash) = &crash {
+                crash
+                    .reporter
+                    .record(vel_crash::Level::Info, "session restore started");
+            }
             let sessions = std::rc::Rc::new(std::cell::RefCell::new(if interactive_setup {
                 session::Sessions::new_for_startup(session_data)
             } else {
                 session::Sessions::new(session_data)
             }));
+            if let Some(crash) = &crash {
+                crash
+                    .reporter
+                    .record(vel_crash::Level::Info, "session restore finished");
+            }
             if options.mode == Mode::Interactive
                 && instance.is_some()
                 && let Some(data) = session_data
@@ -738,9 +753,13 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
             if let Some(path) = workspace.project_path().map(Path::to_owned) {
                 workbench::remember(&mut workspace.recent_projects, path);
             }
-            workspace
-                .messages
-                .append(&mut sessions.borrow_mut().messages);
+            // Persist what recovery had to report before the UI consumes it, so a
+            // session problem leaves a trace the user can hand back to us.
+            let recovered = std::mem::take(&mut sessions.borrow_mut().messages);
+            if options.mode == Mode::Interactive {
+                report::append_diagnostics("session.log", &recovered);
+            }
+            workspace.messages.extend(recovered);
             if let Some(window) = &first {
                 if let Err(e) = workspace.restore_window(window, &restored.documents) {
                     workspace.messages.push(format!("Session restore: {e}"));
