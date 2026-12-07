@@ -5,9 +5,10 @@
 //! for the font chooser and for a family the registry does not know.
 use super::{FontDescriptor, cluster_characters};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 use swash::{FontDataRef, FontRef, StringId, Style};
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
@@ -214,29 +215,66 @@ fn resolve_registered_file(
         .find(|path| path.is_file())
 }
 
+/// The registered (value name, file) pairs, read once. Files are resolved only
+/// when a family asks for them, so this costs no file system access.
+fn registered() -> &'static [(String, String)] {
+    static REGISTERED: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    REGISTERED.get_or_init(|| {
+        let mut entries = Vec::new();
+        registered_fonts(|name, value| entries.push((name.to_owned(), value.to_owned())));
+        entries
+    })
+}
+
 /// The files the registry associates with `family`, without reading any other
 /// installed face.
 fn registered_paths(family: &str) -> Vec<PathBuf> {
     let family = family.to_lowercase();
     let (system, user) = (system_font_dir(), user_font_dir());
-    let mut paths = Vec::new();
-    registered_fonts(|name, value| {
-        if registered_name_matches(name, &family)
-            && let Some(path) = resolve_registered_file(value, system.as_deref(), user.as_deref())
-        {
-            paths.push(path);
-        }
-    });
+    let mut paths: Vec<_> = registered()
+        .iter()
+        .filter(|(name, _)| registered_name_matches(name, &family))
+        .filter_map(|(_, value)| resolve_registered_file(value, system.as_deref(), user.as_deref()))
+        .collect();
     paths.sort();
     paths.dedup();
     paths
 }
 
+/// The faces in one file, parsed once per process: fallback requests and style
+/// lookups ask for the same few files again and again.
+fn faces_in(path: &Path) -> Arc<[Entry]> {
+    static FACES: OnceLock<Mutex<HashMap<PathBuf, Arc<[Entry]>>>> = OnceLock::new();
+    let cache = FACES.get_or_init(Default::default);
+    if let Some(faces) = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(path)
+    {
+        return Arc::clone(faces);
+    }
+    // Parse outside the lock; a concurrent parse of the same file keeps the first.
+    let faces: Arc<[Entry]> = read_faces(path).into();
+    Arc::clone(
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(path.to_owned())
+            .or_insert(faces),
+    )
+}
+
 fn quick_faces(family: &str) -> Vec<Entry> {
     registered_paths(family)
-        .into_iter()
-        .flat_map(|path| read_faces(&path))
+        .iter()
+        .flat_map(|path| faces_in(path).iter().cloned().collect::<Vec<_>>())
         .collect()
+}
+
+/// Windows paths compare without regard to ASCII case; the registry and the
+/// directory listing may spell the same file differently.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
 }
 
 fn family_matches(entry: &Entry, lower: &str) -> bool {
@@ -254,12 +292,28 @@ fn family_rank(entry: &Entry, lower: &str) -> (bool, (bool, u16)) {
     )
 }
 
+/// A family's best regular face among its registered files, remembered per name
+/// (including a miss, so an unregistered family does not enumerate again).
 fn quick_family_face(name: &str) -> Option<Entry> {
+    static FAMILIES: OnceLock<Mutex<HashMap<String, Option<Entry>>>> = OnceLock::new();
+    let cache = FAMILIES.get_or_init(Default::default);
     let lower = name.to_lowercase();
-    quick_faces(name)
+    if let Some(found) = cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&lower)
+    {
+        return found.clone();
+    }
+    let found = quick_faces(&lower)
         .into_iter()
         .filter(|entry| family_matches(entry, &lower))
-        .min_by_key(|entry| family_rank(entry, &lower))
+        .min_by_key(|entry| family_rank(entry, &lower));
+    cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(lower, found.clone());
+    found
 }
 
 fn family_face(name: &str) -> Option<Entry> {
@@ -305,30 +359,31 @@ pub fn font_families() -> Vec<String> {
 
 /// Discover the closest available weight and slope within the selected face's family.
 pub fn font_style(face: &FontDescriptor, bold: bool, italic: bool) -> Option<FontDescriptor> {
-    let base_faces = read_faces(&face.path);
-    let Some(base) = base_faces.iter().find(|entry| {
-        entry.face.path == face.path && entry.face.postscript_name == face.postscript_name
-    }) else {
+    let base_faces = faces_in(&face.path);
+    let Some(base) = base_faces
+        .iter()
+        .find(|entry| entry.face.postscript_name == face.postscript_name)
+    else {
         return style_from_database(face, bold, italic);
     };
-    let families = base.families.clone();
-    let mut entries: Vec<Entry> = families
+    let families = &base.families;
+    let best = |entries: &mut dyn Iterator<Item = &Entry>| {
+        entries
+            .filter(|entry| entry.families.iter().any(|name| families.contains(name)))
+            .min_by_key(|entry| entry.score(bold, italic))
+            .map(|entry| entry.face.clone())
+    };
+    let registered: Vec<Entry> = families
         .iter()
         .flat_map(|family| quick_faces(family))
         .collect();
-    if entries.is_empty() {
-        entries = database().to_vec();
-    }
-    entries
-        .into_iter()
-        .filter(|entry| entry.families.iter().any(|name| families.contains(name)))
-        .min_by_key(|entry| entry.score(bold, italic))
-        .map(|entry| entry.face)
+    best(&mut registered.iter()).or_else(|| best(&mut database().iter()))
 }
 
 fn style_from_database(face: &FontDescriptor, bold: bool, italic: bool) -> Option<FontDescriptor> {
     let base = database().iter().find(|entry| {
-        entry.face.path == face.path && entry.face.postscript_name == face.postscript_name
+        same_file(&entry.face.path, &face.path)
+            && entry.face.postscript_name == face.postscript_name
     })?;
     database()
         .iter()
@@ -390,6 +445,45 @@ mod tests {
             "consolas"
         ));
         assert!(!registered_name_matches("Arial (TrueType)", "segoe ui"));
+    }
+
+    #[test]
+    fn registered_lookups_pick_the_face_a_full_scan_picks() {
+        let identity = |face: Option<Entry>| {
+            face.map(|entry| {
+                (
+                    entry.face.postscript_name,
+                    entry
+                        .face
+                        .path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_lowercase()),
+                )
+            })
+        };
+        for family in ["Consolas", "Segoe UI", "Microsoft YaHei"] {
+            let full = identity(family_face(family));
+            if full.is_some() {
+                assert_eq!(identity(quick_family_face(family)), full, "{family}");
+            }
+        }
+        // A family the registry does not list is remembered as a miss.
+        assert!(quick_family_face("No Such Velocity Family").is_none());
+        assert!(quick_family_face("No Such Velocity Family").is_none());
+    }
+
+    #[test]
+    fn styles_resolve_within_the_registered_family() {
+        let regular = font_named("Consolas").unwrap();
+        let bold = font_style(&regular, true, false).unwrap();
+        assert_ne!(bold.postscript_name, regular.postscript_name);
+        assert!(bold.postscript_name.to_lowercase().contains("bold"));
+        // The same lookup again is served from the parsed-file cache.
+        let again = font_style(&regular, true, false).unwrap();
+        assert_eq!(
+            (again.path, again.postscript_name),
+            (bold.path, bold.postscript_name)
+        );
     }
 
     #[test]
