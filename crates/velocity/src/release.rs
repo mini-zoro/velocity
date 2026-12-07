@@ -755,10 +755,11 @@ fn localized_package_job(
                 .collect::<Vec<_>>();
             if command == "package_toggle" {
                 let mut bundled = vel_config::resources::Resources::default();
-                crate::shipped::register(&crate::language::packages_root(), &mut bundled);
+                crate::shipped::register(&crate::language::packages_roots(), &mut bundled);
                 let plugins = bundled.plugins();
-                let shipped = std::fs::read_dir(crate::language::packages_root())
+                let shipped = crate::language::packages_roots()
                     .into_iter()
+                    .flat_map(std::fs::read_dir)
                     .flatten()
                     .flatten()
                     .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))

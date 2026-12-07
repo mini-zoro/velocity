@@ -113,7 +113,11 @@ commands and builds each frame's scene.
 
 Velocity reads Sublime package formats. Syntax definitions come from a vendored copy of
 [sublimehq/Packages](https://github.com/sublimehq/Packages) in `third_party/`, compiled into a
-build-time index. See [NOTICE](../NOTICE) for its pinned revision and license. The default settings, key bindings, menus, theme and color schemes in
+build-time index. Velocity's own clean-room definitions live in
+`third_party/velocity-packages` and are compiled into that same index from a second root, so
+re-syncing the upstream corpus never removes them. Both trees merge into
+`Resources/Syntaxes` in a packaged app. See [NOTICE](../NOTICE) for the pinned revision and
+licenses. The default settings, key bindings, menus, theme and color schemes in
 `crates/velocity/resources/Packages` are Velocity's own, written from scratch under the
 [clean-room policy](../CONTRIBUTING.md).
 

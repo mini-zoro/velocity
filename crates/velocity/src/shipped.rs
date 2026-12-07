@@ -1,5 +1,5 @@
 //! Build-time inventory and on-demand parsing of non-UI language resources.
-use std::{collections::BTreeMap, ops::Deref, path::Path, sync::OnceLock};
+use std::{collections::BTreeMap, ops::Deref, path::PathBuf, sync::OnceLock};
 use vel_config::{
     Value,
     json::Document,
@@ -29,11 +29,16 @@ struct File {
 
 include!(concat!(env!("OUT_DIR"), "/shipped.rs"));
 
-pub(crate) fn register(root: &Path, resources: &mut Resources) {
+pub(crate) fn register(roots: &[PathBuf], resources: &mut Resources) {
     for file in SHIPPED {
         if let Some(bytes) = file.data {
             let relative = file.path.strip_prefix("Packages/").expect("manifest path");
-            resources.insert_embedded(file.path, bytes, root.join(relative));
+            let origin = roots
+                .iter()
+                .map(|root| root.join(relative))
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| roots[0].join(relative));
+            resources.insert_embedded(file.path, bytes, origin);
         } else {
             resources.insert_shipped_plugin(file.path);
         }
@@ -287,7 +292,7 @@ mod tests {
 
     #[test]
     fn manifest_matches_the_corpus_without_shipping_ui_or_plugins() {
-        let root = crate::language::packages_root();
+        let roots = crate::language::packages_roots();
         assert!(
             SHIPPED
                 .windows(2)
@@ -300,7 +305,12 @@ mod tests {
                     .iter()
                     .any(|ext| file.path.ends_with(ext))
             );
-            let path = root.join(file.path.strip_prefix("Packages/").unwrap());
+            let relative = file.path.strip_prefix("Packages/").unwrap();
+            let path = roots
+                .iter()
+                .map(|root| root.join(relative))
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| roots[0].join(relative));
             if let Some(bytes) = file.data {
                 assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", file.path);
                 if let Meta::Snippet {

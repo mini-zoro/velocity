@@ -112,7 +112,7 @@ fn shipped_language_resources_apply_indentation_extensions_and_snippets() {
 #[test]
 fn bundled_resource_inventory_is_visible_to_the_real_loader() {
     let mut resources = vel_config::resources::Resources::default();
-    crate::shipped::register(&crate::language::packages_root(), &mut resources);
+    crate::shipped::register(&crate::language::packages_roots(), &mut resources);
     for (suffix, minimum) in [
         (".sublime-snippet", 873),
         (".sublime-completions", 61),

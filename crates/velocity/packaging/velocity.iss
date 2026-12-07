@@ -50,6 +50,7 @@ Root: HKCU; Subkey: "Software\Classes\.yml\OpenWithProgids"; ValueType: string; 
 Root: HKCU; Subkey: "Software\Classes\.ini\OpenWithProgids"; ValueType: string; ValueName: "Velocity.TextFile"; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\.csv\OpenWithProgids"; ValueType: string; ValueName: "Velocity.TextFile"; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\.xml\OpenWithProgids"; ValueType: string; ValueName: "Velocity.TextFile"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\.sol\OpenWithProgids"; ValueType: string; ValueName: "Velocity.TextFile"; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 [Code]
 const

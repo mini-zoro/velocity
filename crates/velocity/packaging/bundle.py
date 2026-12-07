@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 
 
-EXTENSIONS = "txt text md markdown rst rs c h cc cpp hpp m mm swift py js jsx ts tsx json yaml yml toml xml html css sh bash zsh sql go java rb php lua pl ini cfg conf log csv tsv tex cmake make sublime-project sublime-workspace".split()
+EXTENSIONS = "txt text md markdown rst rs c h cc cpp hpp m mm swift py js jsx ts tsx json yaml yml toml xml html css sh bash zsh sql go java rb php lua pl ini cfg conf log csv tsv tex cmake make sol sublime-project sublime-workspace".split()
 
 ICON_CHUNKS = [
     (b"icp4", "icon_16x16.png", 16), (b"ic11", "icon_16x16@2x.png", 32),
@@ -176,6 +176,8 @@ def assemble(args):
     assemble_finder_extension(app, repo / "crates/velocity/packaging/finder-new-file",
                               plist, args.architectures.split())
     copy_tree(repo / "third_party/sublime-packages", resources / "Syntaxes")
+    # Velocity's own clean-room packages merge into the same Syntaxes root.
+    copy_tree(repo / "third_party/velocity-packages", resources / "Syntaxes")
     copy_tree(repo / "crates/velocity/resources", resources)
     copy_tree(repo / "crates/vel-spell/dictionaries/en_US", resources / "Dictionaries/en_US")
     copy_tree(repo / "crates/vel-spell/LICENSES", resources / "LICENSES/vel-spell")
