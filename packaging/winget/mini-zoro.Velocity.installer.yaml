@@ -1,0 +1,22 @@
+PackageIdentifier: mini-zoro.Velocity
+PackageVersion: 0.1.13
+InstallerLocale: en-US
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.0.0
+InstallerType: inno
+Scope: user
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+InstallerSwitches:
+  Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+  SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/mini-zoro/velocity/releases/download/v0.1.13/Velocity-0.1.13-windows-x64-setup.exe
+    InstallerSha256: 66255BB545202F5176D8351238BB075AD0C9046D4500A9FB23D70087C19A89DC
+ManifestType: installer
+ManifestVersion: 1.6.0
