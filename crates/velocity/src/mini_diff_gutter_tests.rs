@@ -4,11 +4,15 @@ use crate::{editor::Editor, view::View};
 use vel_buffer::{Buffer, EditKind, Region, Selection};
 use vel_color_scheme::ColorScheme;
 use vel_config::{json, settings::Layer};
-use vel_platform::{Rect, Size, TextInput, Utf16Range};
+use vel_platform::{Command, Rect, Size, TextInput, Utf16Range};
 use vel_text::Text;
 
 fn fixture() -> (Editor, View, impl Fn()) {
-    let editor = Editor::new(Text::from("anchor\n"));
+    document_fixture("anchor\n")
+}
+
+fn document_fixture(text: &str) -> (Editor, View, impl Fn()) {
+    let editor = Editor::new(Text::from(text));
     let view = View::new(
         Size {
             width: 640.,
@@ -80,8 +84,17 @@ fn added_rows(e: &mut Editor, v: &mut View, publish: &impl Fn()) -> Vec<Rect> {
 fn gutter_does_not_blink_while_same_line_edits_await_publication() {
     let (mut e, mut v, publish) = fixture();
     let added = added_rows(&mut e, &mut v, &publish);
-    for key in ["x", "y"] {
-        insert(&mut e, key);
+    e.set_caret(2, false);
+    for input in [
+        None,
+        None,
+        Some(Command::DeleteBackward),
+        Some(Command::DeleteForward),
+    ] {
+        match input {
+            Some(command) => e.command(command),
+            None => insert(&mut e, "x"),
+        }
         assert_eq!(markers(&e, &mut v), added, "first pending scene");
         assert_eq!(markers(&e, &mut v), added, "another pending scene");
     }
@@ -96,6 +109,93 @@ fn gutter_does_not_blink_while_same_line_edits_await_publication() {
     assert_eq!(e.actions.last().unwrap().0, "wait_for_diff_command");
     publish();
     assert_eq!(markers(&e, &mut v), added, "latest exact scene");
+}
+
+fn marked_rows(e: &Editor, v: &mut View) -> Vec<usize> {
+    markers(e, v)
+        .iter()
+        .map(|marker| ((marker.y - v.tab_height - 4.) / v.line_height).round() as usize)
+        .collect()
+}
+
+fn replace_document(e: &mut Editor, text: &str) {
+    e.set_selection(Selection::from(Region::new(0, e.text.len_bytes())));
+    insert(e, text);
+}
+
+#[test]
+fn gutter_only_projects_surviving_rows_during_a_split_or_join() {
+    const SAVED: &str = "top seed\nsplit target\njoin target\nanchor\nbottom seed\ntail\n";
+    const MODIFIED: &str = "top marked\nsplit target\njoin target\nanchor\nbottom marked\ntail\n";
+    let cases: [(Command, &str, &[usize], &[usize]); 7] = [
+        (Command::Newline, " target", &[0, 5], &[0, 1, 2, 5]),
+        (Command::DeleteBackward, "join target", &[0, 3], &[0, 1, 3]),
+        (Command::DeleteForward, "\njoin target", &[0, 3], &[0, 1, 3]),
+        (Command::Newline, " marked", &[5], &[0, 1, 5]),
+        (Command::DeleteForward, "\nsplit target", &[3], &[0, 3]),
+        (Command::Newline, "top marked", &[1, 5], &[0, 1, 5]),
+        (Command::Newline, "\nsplit target", &[0, 5], &[0, 1, 5]),
+    ];
+    for (command, at, pending, exact) in cases {
+        let (mut e, mut v, publish) = document_fixture(SAVED);
+        replace_document(&mut e, MODIFIED);
+        assert!(marked_rows(&e, &mut v).is_empty());
+        publish();
+        assert_eq!(marked_rows(&e, &mut v), [0, 4]);
+        e.set_caret(MODIFIED.find(at).unwrap(), false);
+        e.command(command);
+        for _ in 0..2 {
+            assert_eq!(marked_rows(&e, &mut v), pending, "{command:?} at {at:?}");
+        }
+        assert!(
+            e.annotations
+                .borrow()
+                .exact(e.buffer.id(), e.buffer.change_id())
+                .is_none()
+        );
+        publish();
+        assert_eq!(marked_rows(&e, &mut v), exact, "{command:?} at {at:?}");
+    }
+}
+
+#[test]
+fn gutter_drops_a_removed_row_and_keeps_the_shifted_survivor() {
+    let (mut e, mut v, publish) = fixture();
+    added_rows(&mut e, &mut v, &publish);
+    e.set_selection(Selection::from(Region::new(0, "# memo\n".len())));
+    e.command(Command::DeleteForward);
+    assert_eq!(e.text.to_string(), "\nanchor\n");
+    assert_eq!(marked_rows(&e, &mut v), [0]);
+    // Remove that survivor while the previous deletion is still pending.
+    e.command(Command::DeleteForward);
+    assert!(marked_rows(&e, &mut v).is_empty());
+    publish();
+    assert!(marked_rows(&e, &mut v).is_empty());
+    assert!(
+        e.annotations
+            .borrow()
+            .exact(e.buffer.id(), e.buffer.change_id())
+            .unwrap()
+            .hunks
+            .is_empty()
+    );
+}
+
+#[test]
+fn gutter_projects_deletion_marks_only_at_surviving_boundaries() {
+    let (mut e, mut v, publish) = document_fixture("top\nremoved\nleft\nremoved too\nright\nend\n");
+    let modified = "top\nleft\nright\nend\n";
+    replace_document(&mut e, modified);
+    assert!(markers(&e, &mut v).is_empty());
+    publish();
+    assert_eq!(marked_rows(&e, &mut v), [1, 2]);
+    e.set_caret(modified.find("left").unwrap(), false);
+    e.command(Command::Newline);
+    // Both lines still exist, but only the left/right boundary survives the split.
+    assert_eq!(marked_rows(&e, &mut v), [3]);
+    assert_eq!(markers(&e, &mut v)[0].height, 2.);
+    publish();
+    assert!(!markers(&e, &mut v).is_empty());
 }
 
 #[test]
@@ -123,7 +223,7 @@ fn gutter_remains_during_same_line_preedit_and_commit() {
 #[test]
 fn gutter_hides_during_unsafe_committed_edits() {
     for edits in [
-        vec![(0..0, "\n".into())],
+        vec![(0..0, "\n\n".into())],
         // Move a separator: total line count does not change.
         vec![(0..0, "\n".into()), (6..7, String::new())],
     ] {

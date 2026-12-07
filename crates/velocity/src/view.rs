@@ -2843,15 +2843,16 @@ impl View {
             .current
             .as_ref()
             .filter(|p| p.identity.1.0 == e.revision && e.marked.is_none());
-        let gutter_hunks: &[_] = if !e.preferences.gutter {
-            &[]
+        let gutter_diff = if !e.preferences.gutter {
+            crate::annotations::Gutter::default()
         } else if let Some(p) = publication {
-            &p.hunks
+            crate::annotations::Gutter::exact(&p.hunks)
         } else if e.display_preserves_line_positions() {
-            annotations.gutter_hunks(&e.buffer)
+            annotations.gutter(&e.buffer)
         } else {
-            &[]
+            crate::annotations::Gutter::default()
         };
+        let line_count = e.text.len_lines();
         self.profile_step(&mut phase, 2);
         for visual in first..last {
             if let Some((boundary, offset)) = layout.inline_at(visual) {
@@ -3024,40 +3025,30 @@ impl View {
                 }
             }
             if subrow == 0 && e.preferences.gutter {
-                if !gutter_hunks.is_empty() {
-                    let at =
-                        gutter_hunks.partition_point(|h| h.new.end.max(h.new.start + 1) <= row);
-                    if let Some(h) = gutter_hunks.get(at).filter(|h| {
-                        h.new.start.min(e.text.len_lines() - 1) <= row
-                            && row
-                                < h.new
-                                    .end
-                                    .max(h.new.start + 1)
-                                    .max(e.text.len_lines().min(h.new.start + 1))
-                    }) {
-                        let name = match h.kind() {
-                            vel_diff::HunkKind::Added => "line_diff_added",
-                            vel_diff::HunkKind::Modified => "line_diff_modified",
-                            vel_diff::HunkKind::Deleted => "line_diff_deleted",
-                        };
-                        let width = scheme
-                            .globals
-                            .number("line_diff_width")
-                            .unwrap_or(3.)
-                            .clamp(1., 8.);
-                        let deleted = h.kind() == vel_diff::HunkKind::Deleted;
-                        fill(
-                            &mut layer,
-                            Rect {
-                                x: gutter - width,
-                                y: if deleted { y - 1. } else { y },
-                                width: if deleted { width + 4. } else { width },
-                                height: if deleted { 2. } else { self.line_height },
-                            },
-                            all,
-                            global(name),
-                        );
-                    }
+                if let Some(kind) = gutter_diff.kind(row, line_count) {
+                    use vel_diff::HunkKind;
+                    let name = match kind {
+                        HunkKind::Added => "line_diff_added",
+                        HunkKind::Modified => "line_diff_modified",
+                        HunkKind::Deleted => "line_diff_deleted",
+                    };
+                    let width = scheme
+                        .globals
+                        .number("line_diff_width")
+                        .unwrap_or(3.)
+                        .clamp(1., 8.);
+                    let deleted = kind == HunkKind::Deleted;
+                    fill(
+                        &mut layer,
+                        Rect {
+                            x: gutter - width,
+                            y: if deleted { y - 1. } else { y },
+                            width: if deleted { width + 4. } else { width },
+                            height: if deleted { 2. } else { self.line_height },
+                        },
+                        all,
+                        global(name),
+                    );
                 }
                 if !bookmarks.is_empty()
                     && bookmarked_line(

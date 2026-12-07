@@ -14,6 +14,9 @@ use vel_text::Text;
 
 #[path = "fold_state.rs"]
 pub(crate) mod fold_state;
+mod gutter;
+pub(crate) use gutter::Gutter;
+use gutter::GutterRows;
 #[cfg(test)]
 #[path = "mini_diff_gutter_tests.rs"]
 mod mini_diff_gutter_tests;
@@ -229,8 +232,8 @@ pub struct Annotations {
     config: Option<Config>,
     identity: Option<(BufferId, ChangeId)>,
     pub current: Option<Publication>,
-    // Only the gutter can reuse current.hunks between exact publications.
-    gutter_valid: bool,
+    // Only the gutter can project rows from current between exact publications.
+    gutter_rows: GutterRows,
     pub inline: BTreeSet<usize>,
     base: Text,
     path: Option<PathBuf>,
@@ -261,7 +264,7 @@ impl Annotations {
             config: None,
             identity: None,
             current: None,
-            gutter_valid: false,
+            gutter_rows: GutterRows::Hidden,
             inline: BTreeSet::new(),
             base,
             path: None,
@@ -295,7 +298,7 @@ impl Annotations {
         self.refresh_reference();
     }
     fn clear_current(&mut self) {
-        self.gutter_valid = false;
+        self.gutter_rows = GutterRows::Hidden;
         if let Some(old) = self.current.take() {
             crate::language::retire(old);
         }
@@ -356,12 +359,7 @@ impl Annotations {
             && self.settings_identity == settings.cache_identity()
             && self.config.as_ref().is_some_and(|c| c.epoch == self.epoch)
         {
-            self.gutter_valid = self.gutter_valid
-                && preserves_line_positions(
-                    before,
-                    buffer.text(),
-                    changes.changes().iter().map(|change| &change.old_range),
-                );
+            self.gutter_rows.observe(before, buffer.text(), changes);
             let identity = (buffer.id(), buffer.change_id());
             if self
                 .config
@@ -437,7 +435,7 @@ impl Annotations {
             self.inline.clear();
         } else if self.identity != Some(identity) {
             // Without the observed transaction's old snapshot, the rows are unproven.
-            self.gutter_valid = false;
+            self.gutter_rows = GutterRows::Hidden;
             if self
                 .config
                 .as_ref()
@@ -520,7 +518,11 @@ impl Annotations {
                 && self.identity == Some(p.identity)
                 && self.epoch == p.epoch
             {
-                self.gutter_valid = !p.hunks.is_empty();
+                self.gutter_rows = if p.hunks.is_empty() {
+                    GutterRows::Hidden
+                } else {
+                    GutterRows::Same
+                };
                 if let Some(old) = self.current.replace(p) {
                     crate::language::retire(old);
                 }
@@ -534,18 +536,17 @@ impl Annotations {
             .as_ref()
             .filter(|p| p.identity == (buffer, version) && p.epoch == self.epoch)
     }
-    pub(crate) fn gutter_hunks(&self, buffer: &Buffer) -> &[Hunk] {
+    pub(crate) fn gutter(&self, buffer: &Buffer) -> Gutter<'_> {
         let identity = (buffer.id(), buffer.change_id());
-        if self.gutter_valid
-            && self.identity == Some(identity)
+        if self.identity == Some(identity)
             && let Some(p) = &self.current
             && p.identity.0 == identity.0
             && p.epoch == self.epoch
             && (p.identity == identity || self.pending != 0)
         {
-            &p.hunks
+            Gutter::new(&p.hunks, self.gutter_rows)
         } else {
-            &[]
+            Gutter::default()
         }
     }
 }
