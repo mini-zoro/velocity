@@ -199,6 +199,16 @@
     "args": {}
   },
   {
+    "caption": "Toggle Follow File Changes",
+    "command": "toggle_follow_file",
+    "args": {}
+  },
+  {
+    "caption": "Sync Settings Now",
+    "command": "sync_settings",
+    "args": {}
+  },
+  {
     "caption": "Toggle Word Wrap",
     "command": "toggle_setting",
     "args": {

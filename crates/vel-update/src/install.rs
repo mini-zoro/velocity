@@ -15,14 +15,25 @@ pub const STARTUP: &str = "VELOCITY_UPDATE_STARTUP";
 pub const RECOVERY: &str = "VELOCITY_UPDATE_RECOVERY";
 const WAIT: Duration = Duration::from_secs(120);
 const ZIP: &str = "release.zip";
+const SETUP: &str = "setup.exe";
 const SUMS: &str = "SHA256SUMS";
 const SIG: &str = "SHA256SUMS.sig";
+
+/// What the running copy is: a macOS bundle, the portable ZIP layout, or the same
+/// payload placed by the per-user installer (which also owns uninstall data).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Bundle,
+    Portable,
+    Installer,
+}
 
 #[derive(Debug)]
 pub struct Install {
     target: PathBuf,
     platform: Platform,
     current: Version,
+    layout: Layout,
 }
 
 #[derive(Debug)]
@@ -110,11 +121,12 @@ impl Install {
             return Err(unsupported());
         }
         let current = Version::parse(current).map_err(|_| unsupported())?;
-        validate_target(target, platform, &current).map_err(|_| unsupported())?;
+        let layout = validate_target(target, platform, &current).map_err(|_| unsupported())?;
         let install = Self {
             target: target.into(),
             platform,
             current,
+            layout,
         };
         install.writable()?;
         Ok(install)
@@ -132,10 +144,20 @@ impl Install {
         Ok(())
     }
 
+    /// A Setup-installed copy updates through the release's installer, so an
+    /// offer without one is a manual install.
+    pub fn accepts(&self, offer: &Offer) -> Result<()> {
+        if self.layout == Layout::Installer && offer.installer.is_none() {
+            return Err(unsupported());
+        }
+        Ok(())
+    }
+
     pub fn stage(self, client: &Client, data: &Path, offer: Offer) -> Result<Stage> {
         if offer.platform != self.platform || !offer.version.cmp_precedence(&self.current).is_gt() {
             return Err(unsupported());
         }
+        self.accepts(&offer)?;
         self.writable()?;
         let updates = updates_dir(data)?;
         if updates.starts_with(&self.target) {
@@ -162,6 +184,14 @@ impl Install {
             &offer.digest,
         )?;
         let helper_digest = verify::digest(File::open(executable(&candidate, self.platform))?)?;
+        if self.layout == Layout::Installer {
+            // The new version's helper runs this installer after quit; it re-checks
+            // the signed digest before starting it.
+            let (url, digest) = offer.installer.as_deref().ok_or_else(unsupported)?;
+            let setup = work.path().join(SETUP);
+            client.download(url, &mut File::create(&setup)?, ARCHIVE_LIMIT)?;
+            verify::check_digest(File::open(&setup)?, digest)?;
+        }
         Ok(Stage {
             work,
             install: self,
@@ -216,23 +246,53 @@ fn executable(path: &Path, platform: Platform) -> PathBuf {
     })
 }
 
-fn validate_target(path: &Path, platform: Platform, version: &Version) -> Result<()> {
+fn validate_target(path: &Path, platform: Platform, version: &Version) -> Result<Layout> {
     match platform {
-        Platform::Mac => validate_bundle(path, version),
-        Platform::Windows => validate_portable(path, version),
+        Platform::Mac => validate_bundle(path, version).map(|()| Layout::Bundle),
+        Platform::Windows => validate_windows(path, version, true),
     }
 }
 
+/// A release candidate: exactly the portable ZIP payload.
 fn validate_portable(path: &Path, version: &Version) -> Result<()> {
+    validate_windows(path, version, false).map(|_| ())
+}
+
+/// Inno Setup's uninstaller files: `unins000.exe`, `unins000.dat`, `unins000.msg`.
+fn uninstaller_file(name: &str) -> Option<bool> {
+    let (stem, extension) = name.split_once('.')?;
+    let number = stem.strip_prefix("unins")?;
+    if number.len() != 3 || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match extension {
+        "exe" => Some(true),
+        "dat" | "msg" => Some(false),
+        _ => None,
+    }
+}
+
+fn validate_windows(path: &Path, version: &Version, installed: bool) -> Result<Layout> {
     plain(path, true)?;
-    // A directory swap must not move projects or uninstallers in with the old ZIP.
+    // A directory swap must not move projects in with the old ZIP. The installer's
+    // own uninstall files mark a copy that Setup, not a swap, must update.
+    let (mut uninstaller, mut uninstall_data) = (false, false);
     for entry in fs::read_dir(path)? {
-        if !matches!(
-            entry?.file_name().to_str(),
-            Some("velocity.exe" | "vel.exe" | "Resources" | "README-Windows.txt")
-        ) {
-            return Err(unsupported());
+        let entry = entry?;
+        let name = entry.file_name();
+        match name.to_str() {
+            Some("velocity.exe" | "vel.exe" | "Resources" | "README-Windows.txt") => {}
+            Some(name) if installed && uninstaller_file(name).is_some() => {
+                plain(&entry.path(), false)?;
+                uninstaller |= uninstaller_file(name) == Some(true);
+                uninstall_data = true;
+            }
+            _ => return Err(unsupported()),
         }
+    }
+    // Uninstall data without its uninstaller is neither layout.
+    if uninstall_data && !uninstaller {
+        return Err(unsupported());
     }
     plain(&path.join("Resources"), true)?;
     for name in [
@@ -255,7 +315,11 @@ fn validate_portable(path: &Path, version: &Version) -> Result<()> {
     if info.version != *version || info.target != "x86_64-pc-windows-msvc" {
         return Err(unsupported());
     }
-    Ok(())
+    Ok(if uninstaller {
+        Layout::Installer
+    } else {
+        Layout::Portable
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -608,12 +672,15 @@ pub fn apply_update(args: impl IntoIterator<Item = OsString>) -> Result<()> {
     }
     wait_for_exit(pid, WAIT)?;
     let result = (|| {
-        let digest = verify::signed_digest(
-            &bounded_read(&work.join(SUMS), 65536)?,
-            &bounded_read(&work.join(SIG), 1024)?,
-            &verify::trusted_keys()?,
-            &platform.asset(&next),
-        )?;
+        let sums = bounded_read(&work.join(SUMS), 65536)?;
+        let signature = bounded_read(&work.join(SIG), 1024)?;
+        let keys = verify::trusted_keys()?;
+        if validate_target(&target, platform, &current)? == Layout::Installer {
+            let name = platform.installer(&next).ok_or_else(unsupported)?;
+            let digest = verify::signed_digest(&sums, &signature, &keys, &name)?;
+            return install(&work, &target, &data, &next, &digest);
+        }
+        let digest = verify::signed_digest(&sums, &signature, &keys, &platform.asset(&next))?;
         replace(&work, &target, &data, platform, &current, &next, &digest)
     })();
     if result.is_err() && validate_target(&target, platform, &current).is_ok() {
@@ -636,7 +703,9 @@ fn replace(
     next: &Version,
     digest: &[u8; 32],
 ) -> Result<()> {
-    validate_target(target, platform, current)?;
+    if validate_target(target, platform, current)? == Layout::Installer {
+        return Err(unsupported());
+    }
     let parent = target.parent().ok_or_else(unsupported)?;
     let backup = old_path(target)?;
     absent(&backup)?;
@@ -676,6 +745,147 @@ fn trial_replace(
         Reason::Staging,
         "replacement did not confirm startup; restored previous version",
     ))
+}
+
+/// Runs the verified installer over a Setup-installed copy. A copy of the previous
+/// folder is kept until the new version confirms startup, then removed; on any
+/// failure that copy is put back so the previous version still starts.
+fn install(
+    work: &Path,
+    target: &Path,
+    data: &Path,
+    next: &Version,
+    digest: &[u8; 32],
+) -> Result<()> {
+    let setup = work.join(SETUP);
+    plain(&setup, false)?;
+    verify::check_digest(File::open(&setup)?, digest)?;
+    let parent = target.parent().ok_or_else(unsupported)?;
+    let backup = old_path(target)?;
+    let reservation = private_tempdir(parent, ".velocity-update-")
+        .map_err(|e| Error::new(Reason::NotWritable, e))?;
+    let marker = work.join("started");
+    absent(&marker)?;
+    installer_replace(
+        target,
+        &backup,
+        &reservation.path().join("failed"),
+        next,
+        || run_setup(&setup, target, &work.join("setup.log")),
+        || {
+            launch(target, Platform::Windows, data, Some(&marker))
+                .is_ok_and(|mut child| startup(&mut child, &marker, WAIT))
+        },
+    )
+}
+
+fn installer_replace(
+    target: &Path,
+    backup: &Path,
+    displaced: &Path,
+    next: &Version,
+    run: impl FnOnce() -> Result<()>,
+    confirm: impl FnOnce() -> bool,
+) -> Result<()> {
+    absent(backup)?;
+    if let Err(error) = copy_tree(target, backup) {
+        let _ = fs::remove_dir_all(backup);
+        return Err(Error::new(Reason::NotWritable, error));
+    }
+    let installed = run().and_then(
+        |()| match validate_target(target, Platform::Windows, next)? {
+            Layout::Installer => Ok(()),
+            _ => Err(Error::new(
+                Reason::Staging,
+                "installer left an unexpected folder",
+            )),
+        },
+    );
+    if installed.is_ok() && confirm() {
+        // This is the only success path that removes the previous copy.
+        fs::remove_dir_all(backup)?;
+        return Ok(());
+    }
+    if target.symlink_metadata().is_ok() {
+        fs::rename(target, displaced)?;
+    }
+    if let Err(error) = fs::rename(backup, target) {
+        if displaced.symlink_metadata().is_ok() {
+            fs::rename(displaced, target)?;
+        }
+        return Err(error.into());
+    }
+    let _ = fs::remove_dir_all(displaced);
+    installed?;
+    Err(Error::new(
+        Reason::Staging,
+        "replacement did not confirm startup; restored previous version",
+    ))
+}
+
+fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let destination = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &destination)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), destination)?;
+        } else {
+            return Err(io::Error::other("unexpected file type in update path"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+/// Inno Setup reads `/DIR` with its own parser, which does not accept the
+/// `\\?\` form that `canonicalize` returns.
+fn setup_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        path.into_owned()
+    }
+}
+
+#[cfg(windows)]
+fn run_setup(setup: &Path, target: &Path, log: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let mut command = Command::new(setup);
+    detached_io(&mut command, setup.parent().unwrap_or(setup));
+    // Progress only: no wizard pages, prompts or cancel, and no reboot. The
+    // installer is per-user, so no elevation is requested.
+    command
+        .args([
+            "/SILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/NOCANCEL",
+            "/SP-",
+            "/CLOSEAPPLICATIONS",
+        ])
+        .raw_arg(format!("/DIR=\"{}\"", setup_path(target)))
+        .raw_arg(format!("/LOG=\"{}\"", setup_path(log)));
+    let status = command.status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(Error::new(
+            Reason::Staging,
+            format_args!("installer exited with {status}"),
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn run_setup(_setup: &Path, _target: &Path, _log: &Path) -> Result<()> {
+    Err(unsupported())
 }
 
 fn prune_completed(updates: &Path) {

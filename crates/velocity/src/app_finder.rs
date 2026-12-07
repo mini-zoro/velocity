@@ -1,6 +1,8 @@
 //! The app, not the sandboxed Finder extension, creates and opens the document.
 use super::*;
+use crate::session::FinderElection;
 use std::{fs, io};
+use vel_config::settings::Layer;
 
 const EXTENSION_ID: &str = "dev.velocity.Velocity.FinderNewFile";
 
@@ -73,6 +75,152 @@ impl App {
         }
     }
 
+    /// Reads PluginKit once after launch, reconciles it with the preference, and
+    /// queues the one-time prompt when neither side has decided.
+    pub(super) fn poll_finder_extension(&mut self, window: &WindowHandle) {
+        if self.options.mode != Mode::Interactive || self.settings_window || !self.startup_done {
+            return;
+        }
+        // Only a packaged app carries the extension; a bare binary has nothing to elect.
+        if Platform::finder_new_text_file_extension().is_none() {
+            return;
+        }
+        {
+            let mut sessions = self.sessions.borrow_mut();
+            if sessions.finder.checked {
+                let ask = sessions.finder.ask;
+                drop(sessions);
+                self.apply_finder_preference();
+                if ask {
+                    // Another dialog took the turn; ask again on the next idle pass.
+                    window.request_idle_prompt();
+                }
+                return;
+            }
+            if !sessions.finder.running {
+                let (tx, rx) = std::sync::mpsc::channel();
+                if std::thread::Builder::new()
+                    .name("velocity-finder".into())
+                    .spawn(move || {
+                        let _ = tx.send(election_from_pluginkit());
+                    })
+                    .is_ok()
+                {
+                    sessions.finder.running = true;
+                    sessions.finder.worker = Some(rx);
+                } else {
+                    sessions.finder.checked = true;
+                }
+                return;
+            }
+            let reply = sessions
+                .finder
+                .worker
+                .as_ref()
+                .and_then(|worker| worker.try_recv().ok());
+            let Some(election) = reply else {
+                return;
+            };
+            sessions.finder.worker = None;
+            sessions.finder.running = false;
+            sessions.finder.checked = true;
+            sessions.finder.election = election;
+        }
+        let preference = self.finder_preference();
+        let election = self.sessions.borrow().finder.election;
+        match reconcile(election, preference) {
+            FinderAction::Enable => {
+                self.sessions.borrow_mut().finder.applied = Some(true);
+                self.set_finder_new_text_file_enabled(true);
+            }
+            FinderAction::Disable => {
+                self.sessions.borrow_mut().finder.applied = Some(false);
+                self.set_finder_new_text_file_enabled(false);
+            }
+            FinderAction::Mirror(value) => {
+                self.sessions.borrow_mut().finder.applied = Some(value);
+                let _ = self
+                    .workspace
+                    .set_user_preference("finder_new_text_file", json!(value));
+            }
+            FinderAction::Nothing => {
+                self.sessions.borrow_mut().finder.applied = preference;
+            }
+            FinderAction::Ask => {
+                self.sessions.borrow_mut().finder.ask = true;
+                window.request_idle_prompt();
+            }
+        }
+    }
+
+    /// Applies a toggle changed in Settings through the same registration path.
+    pub(super) fn apply_finder_preference(&mut self) {
+        let preference = self.finder_preference();
+        if self.sessions.borrow().finder.applied == preference {
+            return;
+        }
+        self.sessions.borrow_mut().finder.applied = preference;
+        self.set_finder_new_text_file_enabled(preference.unwrap_or(false));
+    }
+
+    fn finder_preference(&self) -> Option<bool> {
+        self.workspace
+            .settings
+            .layer(Layer::User)
+            .get("finder_new_text_file")
+            .and_then(Value::as_bool)
+    }
+
+    /// Shows the one-time launch prompt once the workbench is idle.
+    pub(super) fn show_pending_finder_prompt(&mut self, window: &WindowHandle) -> bool {
+        if !self.sessions.borrow().finder.ask
+            || Platform::finder_new_text_file_extension().is_none()
+            || !self.startup_done
+            || self.settings_window
+            || self.options.mode != Mode::Interactive
+            || window.is_closed()
+        {
+            return false;
+        }
+        let native = window.prompt_activity();
+        if !self.prompt_context(native, Instant::now()).idle_ready() {
+            window.request_idle_prompt();
+            return false;
+        }
+        self.sessions.borrow_mut().finder.ask = false;
+        let decision = Dialog::new(
+            UiText::tr("Finder Extension"),
+            UiText::tr(
+                "Add \u{201c}New Text File\u{201d} to the Finder context menu so you can create a text file from any folder.",
+            ),
+            [
+                UiText::tr("Enable"),
+                UiText::tr("Not Now"),
+                UiText::tr("Don't Ask Again"),
+            ],
+        )
+        .with_cancel(1)
+        .show(&self.workspace.translations, window);
+        match decision {
+            0 => {
+                self.sessions.borrow_mut().finder.applied = Some(true);
+                let _ = self
+                    .workspace
+                    .set_user_preference(FINDER_PREFERENCE, json!(true));
+                self.set_finder_new_text_file_enabled(true);
+            }
+            2 => {
+                self.sessions.borrow_mut().finder.applied = Some(false);
+                let _ = self
+                    .workspace
+                    .set_user_preference(FINDER_PREFERENCE, json!(false));
+            }
+            _ => {}
+        }
+        window.request_frame();
+        true
+    }
+
     pub(super) fn set_finder_new_text_file_enabled(&mut self, enabled: bool) {
         let Some(extension) = Platform::finder_new_text_file_extension() else {
             self.status_error(UiText::tr("This copy of Velocity has no Finder extension"));
@@ -116,6 +264,51 @@ fn run_pluginkit(args: &[&std::ffi::OsStr]) -> Result<(), String> {
     } else {
         detail.to_owned()
     })
+}
+
+const FINDER_PREFERENCE: &str = "finder_new_text_file";
+
+/// PluginKit's election for the extension, read from `pluginkit -m`.
+fn parse_election(stdout: &str) -> FinderElection {
+    match stdout.lines().next().and_then(|line| line.chars().next()) {
+        Some('+') => FinderElection::Enabled,
+        Some('-') => FinderElection::Disabled,
+        _ => FinderElection::Undecided,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinderAction {
+    Enable,
+    Disable,
+    Mirror(bool),
+    Nothing,
+    Ask,
+}
+
+/// Combines the system election with Velocity's stored preference.
+fn reconcile(election: FinderElection, preference: Option<bool>) -> FinderAction {
+    match (election, preference) {
+        (FinderElection::Enabled, Some(true)) | (FinderElection::Disabled, Some(false)) => {
+            FinderAction::Nothing
+        }
+        // The user enabled or disabled it in System Settings; keep the toggle honest.
+        (FinderElection::Enabled, _) => FinderAction::Mirror(true),
+        (FinderElection::Disabled, _) => FinderAction::Mirror(false),
+        (FinderElection::Undecided, Some(true)) => FinderAction::Enable,
+        (FinderElection::Undecided, Some(false)) => FinderAction::Disable,
+        (FinderElection::Undecided, None) => FinderAction::Ask,
+    }
+}
+
+fn election_from_pluginkit() -> FinderElection {
+    std::process::Command::new("/usr/bin/pluginkit")
+        .args(["-m", "-i", EXTENSION_ID])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| parse_election(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or(FinderElection::Undecided)
 }
 
 fn create_text_file(directory: &Path, stem: &str) -> io::Result<PathBuf> {
@@ -172,6 +365,48 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             std::rc::Rc::new(std::cell::RefCell::new(crate::session::Sessions::new(None))),
         )
+    }
+
+    #[test]
+    fn pluginkit_output_tells_the_election() {
+        assert_eq!(
+            parse_election("+ dev.velocity.Velocity.FinderNewFile(1.0)\n"),
+            FinderElection::Enabled
+        );
+        assert_eq!(
+            parse_election("- dev.velocity.Velocity.FinderNewFile(1.0)\n"),
+            FinderElection::Disabled
+        );
+        assert_eq!(
+            parse_election("  dev.velocity.Velocity.FinderNewFile(1.0)\n"),
+            FinderElection::Undecided
+        );
+        assert_eq!(parse_election(""), FinderElection::Undecided);
+        assert_eq!(parse_election("\n"), FinderElection::Undecided);
+    }
+
+    #[test]
+    fn reconciliation_prefers_election_and_prompts_only_once() {
+        use FinderAction::*;
+        for preference in [None, Some(true), Some(false)] {
+            assert_eq!(
+                reconcile(FinderElection::Enabled, preference),
+                match preference {
+                    Some(true) => Nothing,
+                    _ => Mirror(true),
+                }
+            );
+            assert_eq!(
+                reconcile(FinderElection::Disabled, preference),
+                match preference {
+                    Some(false) => Nothing,
+                    _ => Mirror(false),
+                }
+            );
+        }
+        assert_eq!(reconcile(FinderElection::Undecided, Some(true)), Enable);
+        assert_eq!(reconcile(FinderElection::Undecided, Some(false)), Disable);
+        assert_eq!(reconcile(FinderElection::Undecided, None), Ask);
     }
 
     #[test]

@@ -260,6 +260,37 @@ cooldown. This is why a sample immediately after closing a tab or returning to
 idle is not comparable to a settled reading. A cold recompile after idle also
 needs to be accounted for when timing the next highlight.
 
+Windows has no allocator relief equivalent, so closing a tab that released at
+least 1 MiB compacts the process heap and trims the process working set. The
+release is deferred until the highlight and analysis workers have dropped their
+snapshots of the document (about half a second after the close; 150 ms for a
+close of 8 MiB or more) and until input has been quiet for 750 ms; closes within
+two seconds coalesce, and a continuous burst releases at least every two seconds.
+Every cache trim the watchdog performs returns the working set as well, and the
+Windows watchdog engages above 512 MiB plus twice the loaded document bytes.
+Closing a window runs the same release for its surface and frame buffers. A
+document that is in no workbench group is never painted, so a trim also asks its
+highlighter to drop the memoized line transitions behind the already computed
+spans: nothing visible changes, and the next visit to that tab re-parses instead
+of replaying the cache. The Windows build embeds a Segment Heap manifest, so the
+process heap — which is what the Rust default allocator uses on Windows — keeps
+many small transient allocations in size-class segments instead of one
+fragmented heap. The
+[Windows Desktop workflow](../scripts/windows-desktop/README.md) check 12 opens a
+50 MiB document, closes its tab and requires at least 16 MiB of working set to be
+released after the release settles. That check needs an interactive desktop and
+is not part of the macOS footprint gate.
+
+Windows graphical memory is dominated by the DX12 suballocator, not by document
+data. wgpu's default `MemoryHints::Performance` starts the allocator at 128 MiB
+device blocks and 64 MiB host blocks, which an editor never fills: an empty
+window measured 279 MiB of GPU-visible memory and 316 MiB of private commit on an
+integrated Intel GPU. The renderer now asks for `MemoryHints::MemoryUsage`, so
+blocks start at 8 MiB and 4 MiB and grow on demand; the same empty window settles
+at 99 MiB of GPU memory and 138 MiB of commit. A finer `Manual` range measured
+worse because each extra block carries its own fixed cost. Apple silicon has no
+equivalent to configure, so the macOS gate is unaffected.
+
 ## Memory gate
 
 The [macOS GUI workflow](../.github/workflows/gui-e2e.yml) builds with the bundled

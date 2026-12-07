@@ -62,19 +62,55 @@ fn windows_swap_rolls_back_and_never_overwrites_old() {
     assert!(!old.exists());
 }
 
+fn installed(path: &Path, version: &str) {
+    portable(path, version);
+    fs::write(path.join("unins000.exe"), b"uninstaller").unwrap();
+    fs::write(path.join("unins000.dat"), b"uninstall log").unwrap();
+}
+
+fn offer(installer: bool) -> Offer {
+    Offer {
+        version: Version::new(0, 2, 0),
+        summary: Default::default(),
+        platform: Platform::Windows,
+        asset_url: String::new(),
+        digest: [0; 32],
+        installer: installer.then(|| Box::new((String::new(), [0; 32]))),
+        proof: (Vec::new(), Vec::new()),
+    }
+}
+
 #[test]
 fn windows_installer_and_nonportable_paths_fall_back() {
     let tmp = tempfile::tempdir().unwrap();
     let target = tmp.path().join("Velocity");
     portable(&target, "0.1.3");
     let inspect = || Install::detect(&target.join("velocity.exe"), Platform::Windows, "0.1.3");
-    inspect().unwrap();
-    for extra in ["unins000.exe", "unins001.dat", "a project.txt"] {
+    assert_eq!(inspect().unwrap().layout, Layout::Portable);
+    for extra in [
+        "unins001.dat",
+        "unins000.msg",
+        "uninstall.exe",
+        "a project.txt",
+    ] {
         fs::write(target.join(extra), b"keep this").unwrap();
         assert_eq!(inspect().unwrap_err().reason, Reason::ManualInstall);
         assert!(target.join(extra).exists());
         fs::remove_file(target.join(extra)).unwrap();
     }
+    // Setup's uninstaller marks a copy that its installer updates.
+    installed(&target, "0.1.3");
+    let install = inspect().unwrap();
+    assert_eq!(install.layout, Layout::Installer);
+    install.accepts(&offer(true)).unwrap();
+    assert_eq!(
+        install.accepts(&offer(false)).unwrap_err().reason,
+        Reason::ManualInstall
+    );
+    // A release candidate is the ZIP payload only.
+    assert!(validate_portable(&target, &Version::new(0, 1, 3)).is_err());
+    fs::write(target.join("a project.txt"), b"keep this").unwrap();
+    assert_eq!(inspect().unwrap_err().reason, Reason::ManualInstall);
     for path in [
         "/Velocity/file",
         "Velocity/../file",
@@ -90,6 +126,151 @@ fn windows_installer_and_nonportable_paths_fall_back() {
         Platform::Windows,
     )
     .unwrap();
+}
+
+#[test]
+fn installer_update_keeps_the_previous_copy_until_startup_confirms() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("Velocity with spaces");
+    let backup = old_path(&target).unwrap();
+    let displaced = tmp.path().join("displaced");
+    let (before, after) = (Version::new(0, 1, 3), Version::new(0, 2, 0));
+    let previous = || {
+        assert_eq!(
+            validate_target(&target, Platform::Windows, &before).unwrap(),
+            Layout::Installer
+        );
+        assert_eq!(fs::read(target.join("velocity.exe")).unwrap(), b"fake gui");
+        assert!(!backup.exists() && !displaced.exists());
+    };
+    let upgrade = || {
+        portable(&target, "0.2.0");
+        fs::write(target.join("velocity.exe"), b"new gui").unwrap();
+        Ok(())
+    };
+    installed(&target, "0.1.3");
+
+    // An existing backup is never overwritten.
+    fs::create_dir(&backup).unwrap();
+    assert!(installer_replace(&target, &backup, &displaced, &after, upgrade, || true).is_err());
+    fs::remove_dir(&backup).unwrap();
+    previous();
+
+    // Setup fails after changing files: the copy comes back.
+    let failed = || {
+        fs::write(target.join("velocity.exe"), b"half written").unwrap();
+        Err(Error::new(Reason::Staging, "installer exited with 1"))
+    };
+    let error = installer_replace(&target, &backup, &displaced, &after, failed, || {
+        panic!("a failed install is not started")
+    })
+    .unwrap_err();
+    assert_eq!(error.reason, Reason::Staging);
+    previous();
+
+    // Setup succeeds but leaves something that is not an installed copy.
+    let stray = || {
+        portable(&target, "0.2.0");
+        fs::remove_file(target.join("unins000.exe")).unwrap();
+        fs::remove_file(target.join("unins000.dat")).unwrap();
+        Ok(())
+    };
+    assert!(installer_replace(&target, &backup, &displaced, &after, stray, || true).is_err());
+    previous();
+
+    // The new version does not confirm startup.
+    assert!(installer_replace(&target, &backup, &displaced, &after, upgrade, || false).is_err());
+    previous();
+
+    // Success removes the copy only after the new version confirms.
+    installer_replace(&target, &backup, &displaced, &after, upgrade, || {
+        assert!(backup.exists());
+        true
+    })
+    .unwrap();
+    assert_eq!(
+        validate_target(&target, Platform::Windows, &after).unwrap(),
+        Layout::Installer
+    );
+    assert_eq!(fs::read(target.join("velocity.exe")).unwrap(), b"new gui");
+    assert!(target.join("unins000.dat").exists());
+    assert!(!backup.exists());
+}
+
+#[test]
+fn installer_paths_drop_the_verbatim_prefix() {
+    for (path, expected) in [
+        (
+            r"\\?\C:\Users\a b\AppData\Local\Programs\Velocity",
+            r"C:\Users\a b\AppData\Local\Programs\Velocity",
+        ),
+        (r"\\?\UNC\server\share\Velocity", r"\\server\share\Velocity"),
+        (r"C:\Velocity", r"C:\Velocity"),
+    ] {
+        assert_eq!(setup_path(Path::new(path)), expected);
+    }
+}
+
+#[test]
+fn staging_an_installed_copy_downloads_the_verified_installer() {
+    use std::io::{BufRead, BufReader, Write};
+    let zip = {
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        for (path, bytes) in portable_files("0.2.0") {
+            writer
+                .start_file(
+                    format!("Velocity/{path}"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(&bytes).unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    };
+    let setup = b"the authentic installer".to_vec();
+    let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let served = [("/zip", zip.clone()), ("/setup", setup.clone())];
+    let thread = std::thread::spawn(move || {
+        for (path, bytes) in served {
+            let (mut client, _) = server.accept().unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let request = BufReader::new(&client)
+                .lines()
+                .map(|line| line.unwrap())
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(request[0], format!("GET {path} HTTP/1.1"));
+            write!(
+                client,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            )
+            .unwrap();
+            client.write_all(&bytes).unwrap();
+        }
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("Velocity");
+    installed(&target, "0.1.3");
+    let data = tmp.path().join("data");
+    let install =
+        Install::detect(&target.join("velocity.exe"), Platform::Windows, "0.1.3").unwrap();
+    let client = Client::new("0.1.3", Platform::Windows)
+        .unwrap()
+        .with_fixture(base.clone(), [0; 32]);
+    let mut offer = offer(true);
+    offer.asset_url = format!("{base}/zip");
+    offer.digest = verify::digest(&zip[..]).unwrap();
+    offer.installer = Some(Box::new((
+        format!("{base}/setup"),
+        verify::digest(&setup[..]).unwrap(),
+    )));
+    let staged = install.stage(&client, &data, offer).unwrap();
+    assert_eq!(fs::read(staged.work.path().join(SETUP)).unwrap(), setup);
+    thread.join().unwrap();
 }
 
 #[cfg(target_os = "macos")]

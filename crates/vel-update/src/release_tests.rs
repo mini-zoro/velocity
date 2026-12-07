@@ -103,6 +103,62 @@ fn signed(asset: &[u8], name: &str, key: &SigningKey) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[test]
+fn installer_offer_needs_the_signed_installer_asset() {
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let keys = [key.verifying_key().to_bytes()];
+    let version = v("0.2.0");
+    let setup = "Velocity-0.2.0-windows-x64-setup.exe";
+    let hex = |bytes: &[u8]| -> String {
+        verify::digest(bytes)
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+    let sums = format!(
+        "{}  Velocity-0.2.0-windows-x64.zip\n{}  {setup}\n",
+        hex(b"zip"),
+        hex(b"setup")
+    )
+    .into_bytes();
+    let signature = key.sign(&sums).to_bytes().to_vec();
+    let mut release = Release {
+        tag_name: "v0.2.0".into(),
+        draft: false,
+        prerelease: false,
+        assets: vec![Asset {
+            name: setup.into(),
+            browser_download_url: format!("{RELEASES}/download/v0.2.0/{setup}"),
+        }],
+        body: None,
+    };
+    let windows = Client::new("0.1.3", Platform::Windows).unwrap();
+    let (url, digest) = *windows
+        .installer_asset(&release, &version, &sums, &signature, &keys)
+        .unwrap();
+    assert!(url.ends_with(setup));
+    assert_eq!(digest, verify::digest(&b"setup"[..]).unwrap());
+    let mac = Client::new("0.1.3", Platform::Mac).unwrap();
+    assert!(
+        mac.installer_asset(&release, &version, &sums, &signature, &keys)
+            .is_none()
+    );
+    let unlisted = format!("{}  Velocity-0.2.0-windows-x64.zip\n", hex(b"zip")).into_bytes();
+    let unlisted_signature = key.sign(&unlisted).to_bytes().to_vec();
+    assert!(
+        windows
+            .installer_asset(&release, &version, &unlisted, &unlisted_signature, &keys)
+            .is_none()
+    );
+    release.assets.clear();
+    assert!(
+        windows
+            .installer_asset(&release, &version, &sums, &signature, &keys)
+            .is_none()
+    );
+}
+
+#[test]
 fn fail_closed_verification() {
     let key = SigningKey::from_bytes(&[7; 32]);
     let public = key.verifying_key().to_bytes();
@@ -239,6 +295,29 @@ fn legacy_state_keeps_etag_and_loads_without_prompt_or_release_body() {
     assert_eq!(state.last_check, Some(100));
     assert_eq!(state.skipped, Some(version));
     assert_eq!(state.cached.unwrap().0, "old-etag");
+}
+
+#[test]
+fn transient_network_failures_retry_and_other_failures_do_not() {
+    let mut attempts = 0;
+    let value: Result<u8> = retrying(|| {
+        attempts += 1;
+        if attempts < 3 {
+            Err(Error::new(Reason::Network, "connection reset"))
+        } else {
+            Ok(7)
+        }
+    });
+    assert_eq!(value.unwrap(), 7);
+    assert_eq!(attempts, 3);
+
+    let mut attempts = 0;
+    let value: Result<u8> = retrying(|| {
+        attempts += 1;
+        Err(Error::new(Reason::Checksum, "bad checksum"))
+    });
+    assert_eq!(value.unwrap_err().reason, Reason::Checksum);
+    assert_eq!(attempts, 1);
 }
 
 #[test]

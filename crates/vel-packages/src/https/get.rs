@@ -92,8 +92,10 @@ impl HttpsClient {
                 protocol,
                 "--user-agent",
                 agent,
+                // The handshake through a VPN or proxy can take several seconds;
+                // the total request timeout still bounds the fetch.
                 "--connect-timeout",
-                "5",
+                "15",
                 "--max-time",
                 &self.timeout.as_secs_f64().to_string(),
                 "--max-filesize",

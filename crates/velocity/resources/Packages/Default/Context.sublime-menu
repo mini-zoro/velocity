@@ -49,6 +49,12 @@
   },
   {
     "caption": "Reveal in Finder",
-    "command": "reveal_in_finder"
+    "command": "reveal_in_finder",
+    "platform": "OSX"
+  },
+  {
+    "caption": "Reveal in Explorer",
+    "command": "reveal_in_finder",
+    "platform": "Windows"
   }
 ]

@@ -34,6 +34,12 @@
           ]
         },
         {
+          "title": "Finder",
+          "items": [
+            {"key": "finder_new_text_file", "label": "Show \u201cNew Text File\u201d in the Finder context menu", "platform": "macos"}
+          ]
+        },
+        {
           "title": "Window Behavior",
           "items": [
             {"key": "open_files_in_new_window", "label": "Open files in a new window", "choices": ["never", "finder_only", "always"]},
@@ -43,6 +49,12 @@
         {
           "title": "Settings File",
           "items": [{"button": "Edit Settings in JSON…", "action": "json"}]
+        },
+        {
+          "title": "Settings Sync",
+          "items": [
+            {"key": "settings_sync_dir", "label": "Sync settings through this folder"}
+          ]
         }
       ]
     },

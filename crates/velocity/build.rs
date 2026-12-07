@@ -15,11 +15,18 @@ mod i18n;
 
 fn main() -> io::Result<()> {
     let root = Path::new("../../third_party/sublime-packages");
+    // Velocity's own clean-room packages live in a separate root so that
+    // scripts/sync-sublime-packages.sh (rsync --delete) never removes them.
+    let extra_root = Path::new("../../third_party/velocity-packages");
     println!("cargo:rerun-if-changed={}", root.display());
+    println!("cargo:rerun-if-changed={}", extra_root.display());
     println!("cargo:rerun-if-changed=src/bundled_syntax.rs");
     println!("cargo:rerun-if-changed=resources/Packages/Default/Find Results.sublime-syntax");
     let mut files = Vec::new();
     inventory(root, root, &mut files)?;
+    if extra_root.is_dir() {
+        inventory(extra_root, extra_root, &mut files)?;
+    }
     // The runtime binary-searches these slash-separated resource IDs.
     files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
@@ -32,8 +39,12 @@ fn main() -> io::Result<()> {
     let index = fs::File::create(out.join("startup-syntaxes.bin"))?;
     // Context bodies in this index are already individually compressed and lazy.
     // The build and the legacy runtime loader use exactly the same corpus/linker.
-    if root.is_dir() {
-        let set = vel_syntax::SyntaxSet::load_roots(&[root], &bundled_syntax::INTERNAL_SYNTAXES)
+    let roots: Vec<&Path> = [root, extra_root]
+        .into_iter()
+        .filter(|root| root.is_dir())
+        .collect();
+    if !roots.is_empty() {
+        let set = vel_syntax::SyntaxSet::load_roots(&roots, &bundled_syntax::INTERNAL_SYNTAXES)
             .map_err(io::Error::other)?;
         let mut index = BufWriter::new(index);
         bincode::serialize_into(&mut index, &set).map_err(io::Error::other)?;
@@ -112,6 +123,7 @@ fn windows_resources(out: &Path) -> io::Result<()> {
     let source = packaging.join("velocity.rc");
     println!("cargo:rerun-if-changed=packaging/velocity.ico");
     println!("cargo:rerun-if-changed=packaging/velocity.rc");
+    println!("cargo:rerun-if-changed=packaging/velocity.manifest");
     let template = fs::read_to_string(source)?;
     for (bin, subsystem) in [
         ("velocity", "Velocity editor"),

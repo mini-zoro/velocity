@@ -105,6 +105,7 @@
 
   // Files and Encoding.
   "default_encoding": {"group": "files", "control": "text", "aliases": ["文件编码"], "name": "Default Encoding", "description": "Set the initial encoding of new documents."},
+  "settings_sync_dir": {"group": "general", "control": "text", "aliases": ["同步","sync"], "name": "Settings Sync Folder", "description": "Sync settings, keymaps, snippets and other User files through this folder at startup and from Sync Settings Now. Leave empty to disable."},
   "fallback_encoding": {"group": "files", "control": "text", "aliases": ["编码","character set"], "name": "Fallback Encoding", "description": "Try this encoding when a file cannot be decoded as UTF-8."},
   "default_line_ending": {"group": "files", "control": "enum", "choices": ["system","unix","windows"], "labels": ["System Default","Unix (LF)","Windows (CRLF)"], "name": "Default Line Ending", "description": "Set the line ending format for new documents."},
   "default_dir": {"group": "files", "control": "text", "name": "Default Save Directory", "description": "Set the initial directory for the save dialog."},
@@ -120,7 +121,7 @@
   "close_windows_when_empty": {"group": "files", "control": "bool", "name": "Close Empty Windows", "description": "Close a window when you close its last document, unless it has folders or a saved project."},
   "hot_exit": {"group": "files", "control": "enum", "choices": ["always","only_on_quit","disabled",true,false], "labels": ["Always","Only When Quitting","Never",null,null], "name": "Hot Exit", "description": "Choose when to keep unsaved edits for the next session."},
   "remember_open_files": {"group": "files", "control": "bool", "name": "Remember Open Files", "description": "Restore open files from the previous session."},
-  "update_check": {"group": "general", "control": "bool", "name": "Automatically Check for Updates", "description": "Check GitHub for new stable Velocity releases once a day. Manual checks are always available."},
+  "update_check": {"group": "general", "control": "bool", "name": "Automatically Check for Updates", "description": "Check GitHub for new stable Velocity releases at launch and every two hours. Manual checks are always available."},
   "set_unsaved_view_name": {"group": "files", "control": "bool", "name": "Name Untitled Tabs from Text", "description": "Use the first line of text to name untitled tabs."},
   "open_files_in_new_window": {"group": "files", "control": "enum", "choices": ["never","finder_only","always",true,false], "labels": ["Never","Only from {file_manager}","Always",null,null], "name": "Open Files in New Window", "description": "Choose when opening a file creates a new window."},
   "new_window_settings": {"group": "files", "control": "json_only", "name": "New Window Settings", "description": "Override preferences for windows created with New Window."},
@@ -242,6 +243,7 @@
   "auto_hide_status_bar": {"group": "appearance", "control": "bool", "name": "Auto-Hide Status Bar", "description": "Hide the status bar while typing in the editor; show it again on pointer activity."},
   "show_project_first": {"group": "appearance", "control": "bool", "name": "Project Name First", "description": "Put the project name before the file name in the window title."},
   "click_through": {"group": "appearance", "control": "bool", "name": "Click Through Inactive Windows", "description": "Let the first click also act in a Velocity window it activates on macOS."},
+  "finder_new_text_file": {"group": "files", "control": "bool", "name": "Finder New Text File", "description": "Show \u201cNew Text File\u201d in the Finder context menu by enabling the bundled Finder extension on macOS. Turning it off removes the menu item."},
   "hide_pointer_while_typing": {"group": "appearance", "control": "bool", "name": "Hide Pointer While Typing", "description": "Hide the mouse pointer after typing in the editor until it moves."},
   "set_unsaved_view_name_for_syntax": {"group": "files", "control": "bool", "name": "Name Unsaved Syntax Tabs", "description": "Allow automatic first-line titles in unsaved buffers with a syntax other than plain text."},
   "selection_description_column_type": {"group": "appearance", "control": "enum", "choices": ["display","character","utf16","byte"], "name": "Status Bar Column Units", "description": "Count tab-expanded columns, characters, UTF-16 units, or bytes in the status bar."},

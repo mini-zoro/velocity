@@ -396,6 +396,14 @@ impl DeviceParts {
             label: Some("Velocity renderer"),
             required_features: features,
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            // wgpu's default already asks the DX12 allocator for 128 MiB device
+            // blocks and 64 MiB host blocks. An editor's GPU resources are a few
+            // MiB of atlas and a viewport-sized instance buffer, so the default
+            // costs a few hundred MiB of commit on an integrated GPU for room
+            // that never gets used. Smaller blocks grow only as needed; an even
+            // finer Manual range measured worse, because each block carries its
+            // own fixed cost.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .map_err(|e| e.to_string())?;

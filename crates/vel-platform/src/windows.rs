@@ -37,6 +37,7 @@ use windows_sys::Win32::{
         },
     },
     UI::{
+        Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_MENU},
         HiDpi::*,
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, GetFocus, IsWindowEnabled, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
@@ -422,6 +423,7 @@ struct Host {
     menu_tracking: Cell<bool>,
     taskbar_busy: Cell<bool>,
     menu: RefCell<Option<menu::MenuBar>>,
+    context_menu: RefCell<Option<menu::ContextMenu>>,
     context: RefCell<ContextRequest<POINT>>,
     clicks: RefCell<model::Clicks>,
     pressed: Cell<u8>,
@@ -467,6 +469,7 @@ impl Host {
             menu_tracking: Cell::new(false),
             taskbar_busy: Cell::new(false),
             menu: RefCell::new(None),
+            context_menu: RefCell::new(None),
             context: RefCell::new(ContextRequest::default()),
             clicks: RefCell::new(model::Clicks::default()),
             pressed: Cell::new(0),
@@ -668,6 +671,14 @@ struct Runtime {
 
 impl Runtime {
     fn poll_memory(&self, now: Instant, windows: &[Rc<Host>]) {
+        // Close-driven releases are deferred by the settle window, so by the
+        // time this fires the workers that held the closed document are gone.
+        // Wait for a quiet moment as well: purging the working set while the
+        // user is typing only makes the next frame fault the pages back in.
+        let quiet = LAST_PROMPT_INPUT.get().is_none_or(|at| {
+            now.saturating_duration_since(at) >= memory_guard::windows::CLOSE_RELEASE_QUIET
+        });
+        let _ = memory_guard::windows::flush_close_release(now, quiet);
         let ready = |host: &Host| host.ready.get() && !host.closing.get();
         memory_guard::service(
             now,
@@ -828,10 +839,22 @@ impl Runtime {
         let mut retain = self.windows.borrow().is_empty();
         for host in closing.into_iter().rev() {
             if retain {
-                // Keep the last handler for its profile pipe and reopen callback,
-                // but release its rendering resources while the HWND is live.
-                host.with_app(|app, _| app.on_retire_window());
                 retain = false;
+                // Windows quits when its last window closes. A hidden template
+                // would keep every open document, undo history and cache
+                // resident after the user closed the app (about 6.5% of RAM in
+                // a reported case). Ask the app to finish quitting; a staged
+                // update arms its helper here. Only if it declines does the
+                // hidden host stay for the profile pipe and reopen callback.
+                let approved = host
+                    .with_app(|app, window| app.on_quit_approved(window))
+                    .unwrap_or(true);
+                if approved {
+                    self.release_template(host);
+                    self.stop.set(true);
+                    continue;
+                }
+                host.with_app(|app, _| app.on_retire_window());
                 host.visible.set(false);
                 host.ready.set(false);
                 host.events.borrow_mut().clear();
@@ -848,10 +871,30 @@ impl Runtime {
                 if let Some(old) = self.template.replace(Some(host)) {
                     self.release_template(old);
                 }
+                memory_guard::windows::request_window_close_release();
             } else {
                 self.release_template(host);
+                // The window's surface, frame buffers and document caches are
+                // gone now; schedule the deferred release that lets the figure
+                // in Task Manager follow them down.
+                memory_guard::windows::request_window_close_release();
             }
         }
+    }
+
+    /// Wakes the loop for memory work that no window drives: the deferred
+    /// close release and the watchdog's next sample. An idle window contributes
+    /// no deadline, so without this the loop blocks on the next message and a
+    /// closed tab keeps its pages until the user happens to move the mouse.
+    fn memory_wake(&self, now: Instant) -> Option<Instant> {
+        let quiet_at = LAST_PROMPT_INPUT
+            .get()
+            .map(|at| at + memory_guard::windows::CLOSE_RELEASE_QUIET);
+        let close = memory_guard::windows::close_release_due().map(|due| match quiet_at {
+            Some(quiet_at) => due.max(quiet_at),
+            None => due,
+        });
+        close.into_iter().chain(memory_guard::next_wake(now)).min()
     }
 
     fn release_template(&self, host: Rc<Host>) {
@@ -1030,6 +1073,7 @@ impl Runtime {
                     (!self.external_open.borrow().is_empty())
                         .then_some(self.reopen_not_before.get()),
                 )
+                .chain(self.memory_wake(now))
                 .min();
             timer.wait(deadline)?;
         }
@@ -1370,6 +1414,32 @@ impl Host {
                 };
                 runtime.external_open.borrow_mut().extend(paths);
                 return Some(1);
+            }
+            WM_MEASUREITEM if lparam != 0 => {
+                // SAFETY: WM_MEASUREITEM passes a writable MEASUREITEMSTRUCT
+                // that stays valid until the message returns.
+                let item = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
+                if item.CtlType != ODT_MENU {
+                    return None;
+                }
+                self.measure_menu_item(hwnd, item);
+                return Some(1);
+            }
+            WM_DRAWITEM if lparam != 0 => {
+                // SAFETY: WM_DRAWITEM passes a readable DRAWITEMSTRUCT whose DC
+                // is valid until the message returns.
+                let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                if item.CtlType != ODT_MENU {
+                    return None;
+                }
+                self.draw_menu_item(item);
+                return Some(1);
+            }
+            WM_NCPAINT | WM_NCACTIVATE => {
+                // SAFETY: Default frame painting with the original arguments.
+                let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+                self.paint_menu_bar_edge(hwnd);
+                return Some(result);
             }
             WM_ENTERMENULOOP => self.menu_tracking.set(true),
             WM_EXITMENULOOP => self.menu_tracking.set(false),

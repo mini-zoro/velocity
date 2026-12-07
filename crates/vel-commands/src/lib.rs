@@ -290,6 +290,8 @@ const WINDOW: &[&str] = &[
     "current_result",
     "set_file_type",
     "toggle_minimap",
+    "toggle_follow_file",
+    "sync_settings",
     "show_overlay",
     "show_panel",
     "hide_panel",

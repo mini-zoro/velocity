@@ -41,14 +41,23 @@ fn append_log(path: &Path, entry: &str) -> std::io::Result<()> {
     file.write_all(entry.as_bytes())
 }
 
+#[cfg(any(not(windows), test))]
 const GIB: u64 = 1 << 30;
+/// macOS returns large blocks with allocator relief and keeps the looser
+/// ceiling. On Windows nothing gives freed pages back until an explicit trim,
+/// so the watchdog has to engage at a figure users actually see instead of
+/// waiting for a gigabyte of private commit.
+#[cfg(windows)]
+const BASE_CEILING: u64 = 512 * 1024 * 1024;
+#[cfg(not(windows))]
+const BASE_CEILING: u64 = GIB;
 const QUIET: Duration = Duration::from_millis(750);
 const BACKGROUND: Duration = Duration::from_secs(60);
 const SAMPLE: Duration = Duration::from_secs(30);
 const COOLDOWN: Duration = Duration::from_secs(5 * 60);
 
 fn ceiling(documents: u64) -> u64 {
-    GIB.saturating_add(documents.saturating_mul(2))
+    BASE_CEILING.saturating_add(documents.saturating_mul(2))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +110,28 @@ impl Watchdog {
         self.input.is_none_or(|at| now - at >= QUIET)
     }
 
+    /// When this watchdog next has work, for the event loop's wake deadline.
+    /// An idle editor produces no messages, so without this instant the loop
+    /// blocks indefinitely and neither the periodic sample nor the background
+    /// trim ever runs.
+    #[cfg(windows)]
+    fn wake(&self, now: Instant) -> Option<Instant> {
+        if self.pending.is_some() || self.next_tick.is_none() {
+            // Queued pressure or a watchdog that never ticked is already due.
+            return Some(self.next_tick.unwrap_or(now));
+        }
+        // The sample is the real cadence; the cooldown can push it out.
+        let sample = self.next_sample.map(|at| match self.last_trim {
+            Some(trimmed) => at.max(trimmed + COOLDOWN),
+            None => at,
+        });
+        let background = (!self.background_trimmed)
+            .then_some(self.background)
+            .flatten()
+            .map(|at| at + BACKGROUND);
+        sample.into_iter().chain(background).min()
+    }
+
     fn tick(
         &mut self,
         now: Instant,
@@ -132,7 +163,7 @@ impl Watchdog {
             && self.last_trim.is_none_or(|at| now - at >= COOLDOWN)
         {
             self.next_sample = Some(now + SAMPLE);
-            if let Some(before) = footprint().filter(|&bytes| bytes > GIB)
+            if let Some(before) = footprint().filter(|&bytes| bytes > BASE_CEILING)
                 && let Some(documents) = loaded_bytes()
                 && before > ceiling(documents)
                 && let Some(live) = confirm_usage(before)
@@ -183,6 +214,14 @@ pub(crate) fn queue_pressure(level: MemoryPressure) {
 #[cfg(any(target_os = "macos", windows))]
 pub(crate) fn sum_documents(bytes: impl Iterator<Item = u64>) -> Option<u64> {
     bytes.reduce(u64::saturating_add)
+}
+
+/// When the watchdog next needs the event loop, so an idle editor still
+/// samples and trims. Windows drives the loop from its own message wait; macOS
+/// keeps a separate worker and does not need this.
+#[cfg(windows)]
+pub(crate) fn next_wake(now: Instant) -> Option<Instant> {
+    WATCHDOG.with_borrow(|wd| wd.wake(now))
 }
 
 #[cfg(any(target_os = "macos", windows))]
@@ -318,9 +357,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn watchdog_wakes_an_idle_loop_only_when_it_has_work() {
+        let start = Instant::now();
+        let mut guard = Watchdog::default();
+        // A watchdog that never ticked is due now; without this the loop would
+        // sleep before the first sample.
+        assert_eq!(guard.wake(start), Some(start));
+        guard.tick(start, true, || Some(0), || Some(0), Some);
+        assert_eq!(guard.wake(start), Some(start + SAMPLE));
+        // With no foreground window the background trim also needs a wake, but
+        // the earlier of the two wins.
+        guard.tick(start + SAMPLE, false, || Some(0), || Some(0), Some);
+        assert_eq!(guard.wake(start + SAMPLE), Some(start + SAMPLE + SAMPLE));
+    }
+
+    #[test]
     fn watchdog_ceiling_and_rate_limit() {
-        assert_eq!(ceiling(0), GIB);
-        assert_eq!(ceiling(123), GIB + 246);
+        assert_eq!(ceiling(0), BASE_CEILING);
+        assert_eq!(ceiling(123), BASE_CEILING + 246);
         assert_eq!(ceiling(u64::MAX), u64::MAX);
 
         let start = Instant::now();

@@ -194,6 +194,9 @@ pub struct App {
     data_loss_dialogs: Vec<Dialog>,
     #[cfg(test)]
     open_file_choices: Option<Vec<PathBuf>>,
+    /// Stands in for the native folder panel, which cannot run headlessly.
+    #[cfg(test)]
+    folder_choices: Option<PathBuf>,
     pending_menu: Option<context_adapter::PendingMenu>,
     menu_cache: Option<((u64, u64, u64), Vec<MenuEntry>)>,
     /// Whether this window's menu is the one installed in the menu bar. Only the key window
@@ -458,6 +461,8 @@ impl App {
             data_loss_dialogs: Vec::new(),
             #[cfg(test)]
             open_file_choices: None,
+            #[cfg(test)]
+            folder_choices: None,
             pending_menu: None,
             menu_cache: None,
             menu_owner: false,
@@ -974,7 +979,7 @@ impl App {
         let staged = {
             let mut sessions = self.sessions.borrow_mut();
             sessions.flush()?;
-            sessions.stage_departure(self.session_id, retain, layout)?
+            sessions.stage_departure(self.session_id, retain, layout, false)?
         };
         if let Err(error) = switch(self) {
             if let Some(path) = staged
@@ -1034,6 +1039,11 @@ impl App {
         window.frame = self.window_frame;
         Ok((window, documents))
     }
+    /// A relaunch that opens nothing restores the window that closed last,
+    /// including its unsaved buffers.
+    fn reopens_for(&self, request: &crate::instance::Request) -> bool {
+        request.is_bare_launch() && self.sessions.borrow().reopen_draft.is_some()
+    }
     fn prepare_window_close(&mut self, window: Option<&WindowHandle>) -> bool {
         self.ensure_startup_services();
         let policy = self.session_policy(false, true);
@@ -1050,14 +1060,14 @@ impl App {
         if !retain_close && !self.can_close_many(window, &indices) {
             return false;
         }
-        if retain_close && !project_hot_exit {
+        if retain_close {
             // Publish the latest text, then keep the window's dirty documents as
             // detached drafts. The next launch restores them, so closing a file
             // that already has a path never forces a save.
             let staged = self.checkpoint_reason(false, true).and_then(|()| {
                 let mut sessions = self.sessions.borrow_mut();
                 sessions.flush()?;
-                sessions.stage_departure(self.session_id, true, policy.remember_layout)
+                sessions.stage_departure(self.session_id, true, policy.remember_layout, true)
             });
             if let Err(error) = staged {
                 self.data_loss_error(
@@ -2797,6 +2807,7 @@ impl App {
                 | "reopen_last_file"
                 | "open_recent_file"
                 | "prompt_open_file"
+                | "sync_settings"
         ) {
             let result = self.apply_named_action(window, name, args);
             // The file picker can open valid paths in a batch that also reports errors.
@@ -3414,6 +3425,83 @@ impl App {
         }
         true
     }
+    /// Pushes and pulls `Packages/User` through the folder in `settings_sync_dir`.
+    fn sync_settings(&mut self) {
+        let message = match &self.workspace.data_dir {
+            None => self
+                .workspace
+                .translations
+                .tr("Settings Sync needs a profile folder")
+                .into_owned(),
+            Some(dir) => {
+                let remote = self
+                    .workspace
+                    .settings
+                    .string("settings_sync_dir", "")
+                    .to_owned();
+                if remote.trim().is_empty() {
+                    self.workspace
+                        .translations
+                        .tr("Set Settings Sync Folder in Settings first")
+                        .into_owned()
+                } else {
+                    match crate::settings_sync::sync_to(dir, &remote) {
+                        Ok(report) => self.sync_report_text(&report),
+                        Err(error) => self
+                            .workspace
+                            .translations
+                            .tr_fmt("Settings Sync failed: {detail}", &[("detail", error)]),
+                    }
+                }
+            }
+        };
+        self.panels.set_message(message);
+    }
+
+    fn sync_report_text(&self, report: &crate::settings_sync::Report) -> String {
+        let tr = &self.workspace.translations;
+        if report.is_empty() {
+            return tr.tr("Settings already in sync").into_owned();
+        }
+        let count = |items: &Vec<String>| [("count", items.len().to_string())];
+        let mut parts = Vec::new();
+        if !report.imported.is_empty() {
+            parts.push(tr.tr_fmt("Imported {count}", &count(&report.imported)));
+        }
+        if !report.exported.is_empty() {
+            parts.push(tr.tr_fmt("Exported {count}", &count(&report.exported)));
+        }
+        if !report.conflicts.is_empty() {
+            parts.push(tr.tr_fmt("Conflict copies {count}", &count(&report.conflicts)));
+        }
+        if !report.errors.is_empty() {
+            parts.push(tr.tr_fmt("Failed {count}", &count(&report.errors)));
+        }
+        format!("{}: {}", tr.tr("Settings Sync"), parts.join(", "))
+    }
+
+    /// The folder an Add Folder picker result names. A folder-mode panel
+    /// returns the folder itself; a platform panel left in file mode returns a
+    /// file inside the folder the user entered, so that folder is the choice.
+    fn chosen_folder(path: PathBuf) -> PathBuf {
+        if path.is_file()
+            && let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            return parent.to_owned();
+        }
+        path
+    }
+    /// Asks for a project folder. `add_folder`, `open_dir` and Open Folder in
+    /// New Window all use this so the chosen folder is handled alike. The test
+    /// hook stands in for the native panel, which cannot run headlessly.
+    fn pick_folder(&mut self, window: Option<&WindowHandle>) -> Option<PathBuf> {
+        let chosen = window.and_then(WindowHandle::open_directory);
+        #[cfg(test)]
+        let chosen = chosen.or_else(|| self.folder_choices.take());
+        chosen.map(Self::chosen_folder)
+    }
     fn apply_named_action(
         &mut self,
         window: Option<&WindowHandle>,
@@ -3423,7 +3511,11 @@ impl App {
         if matches!(name, "enable_finder_new_file" | "disable_finder_new_file") {
             #[cfg(target_os = "macos")]
             if window.is_some() {
-                self.set_finder_new_text_file_enabled(name == "enable_finder_new_file");
+                let enabled = name == "enable_finder_new_file";
+                self.sessions.borrow_mut().finder.applied = Some(enabled);
+                self.set_finder_new_text_file_enabled(enabled);
+                self.workspace
+                    .set_user_preference("finder_new_text_file", json!(enabled))?;
             }
             return Ok(());
         }
@@ -3432,6 +3524,10 @@ impl App {
             if window.is_some() {
                 launch.open()?;
             }
+            return Ok(());
+        }
+        if name == "sync_settings" {
+            self.sync_settings();
             return Ok(());
         }
         if name == "choose_font" {
@@ -3495,7 +3591,7 @@ impl App {
         if name == "add_folder" && args["dir"].is_null() {
             // Folder selection precedes the add_folder action.
             // https://docs.sublimetext.io/reference/commands.html
-            if let Some(path) = window.and_then(WindowHandle::open_directory) {
+            if let Some(path) = self.pick_folder(window) {
                 self.panels.add_folder(&mut self.workspace, path)?;
             }
             return Ok(());
@@ -3889,7 +3985,8 @@ impl App {
         }
         match name {
             "prompt_open_folder_in_new_window" => {
-                if let Some(request) = Self::folder_window_request(w.open_directory())? {
+                let chosen = self.pick_folder(Some(w));
+                if let Some(request) = Self::folder_window_request(chosen)? {
                     self.open_request_in_new_window(w, request)?;
                 }
             }
@@ -4017,7 +4114,7 @@ impl App {
             _ => {}
         }
         if matches!(name, "open_dir" | "add_folder") && args["dir"].is_null() {
-            if let Some(path) = w.open_directory() {
+            if let Some(path) = self.pick_folder(Some(w)) {
                 self.panels.add_folder(&mut self.workspace, path)?;
             }
             return Ok(());
@@ -4258,6 +4355,12 @@ impl App {
             return;
         }
         self.closed_sheet_generation = self.workspace.closed_sheet_generation;
+        // The published session snapshot keeps the closed document's text and
+        // undo history alive until the next checkpoint. Schedule one shortly so
+        // a closed tab stops being retained and its pages can go back to the
+        // OS; the debounce coalesces a burst of closes into one publish.
+        self.session_due
+            .get_or_insert_with(|| Instant::now() + Duration::from_millis(300));
         let live: std::collections::HashSet<u64> =
             self.workspace.tabs.iter().map(|tab| tab.sheet).collect();
         self.sheet_views.retain(|sheet, _| live.contains(sheet));
@@ -6249,10 +6352,25 @@ impl AppHandler for App {
         self.finder_new_text_file(window, directory);
     }
     fn on_reopen(&mut self, w: &WindowHandle) {
-        if self.options.mode == Mode::Interactive
-            && let Err(error) = self.open_native_window(w, None, None, false)
-        {
-            self.named_error(Some(w), &error);
+        if self.options.mode != Mode::Interactive {
+            return;
+        }
+        // A window closed with unsaved buffers in this process reopens with them.
+        let draft = self.sessions.borrow_mut().take_reopen_draft();
+        let restored = draft.as_ref().map(|(window, _)| window.clone());
+        if let Some((_, documents)) = &draft {
+            self.sessions.borrow_mut().restored.documents = documents.clone();
+        }
+        match self.open_native_window(w, restored, None, false) {
+            // The reopened window owns the buffers now. Adopt the detached record
+            // it came from so the next cold launch does not open it a second time.
+            Ok(_) => self.sessions.borrow_mut().adopt_reopen_departure(),
+            Err(error) => {
+                if let Some(draft) = draft {
+                    self.sessions.borrow_mut().reopen_draft = Some(draft);
+                }
+                self.named_error(Some(w), &error);
+            }
         }
     }
     fn on_idle(&mut self, w: &WindowHandle) {
@@ -6277,6 +6395,8 @@ impl AppHandler for App {
                 if self.poll_updates(w) {
                     w.request_frame();
                 }
+                #[cfg(target_os = "macos")]
+                self.poll_finder_extension(w);
             }
             if self.poll_problem_ui(w) {
                 w.request_frame();
@@ -6293,17 +6413,35 @@ impl AppHandler for App {
             .as_ref()
             .and_then(|i| i.next());
         if let Some(mut incoming) = incoming {
-            // There is no live key window; route this request into a fresh one.
-            incoming.request.new_window = true;
-            if let Err(error) = self.receive_request(w, incoming) {
-                self.named_error(Some(w), &error);
+            if self.reopens_for(&incoming.request) {
+                // Windows keeps the process alive after the last window closes.
+                // A relaunch with nothing to open is the reopen that brings back
+                // the buffers that window closed with.
+                self.on_reopen(w);
+                if let Err(error) = crate::instance::Waiter::acknowledge(
+                    incoming,
+                    &mut self.workspace,
+                    Default::default(),
+                ) {
+                    self.named_error(Some(w), &error);
+                }
+            } else {
+                // There is no live key window; route this request into a fresh one.
+                incoming.request.new_window = true;
+                if let Err(error) = self.receive_request(w, incoming) {
+                    self.named_error(Some(w), &error);
+                }
             }
         }
         self.poll_updates(w);
     }
     fn on_idle_prompt(&mut self, w: &WindowHandle) {
-        if !self.show_pending_problem_prompt(w) && !self.conflicts_precede_update() {
-            self.show_pending_update_prompt(w);
+        if !self.show_pending_problem_prompt(w)
+            && !self.conflicts_precede_update()
+            && !self.show_pending_update_prompt(w)
+        {
+            #[cfg(target_os = "macos")]
+            self.show_pending_finder_prompt(w);
         }
     }
     fn memory_guard_document_bytes(&self) -> Option<u64> {
@@ -6399,6 +6537,7 @@ impl AppHandler for App {
             "toggle_setting" => args["setting"]
                 .as_str()
                 .is_some_and(|key| editor.settings.bool(key, false)),
+            "toggle_follow_file" => editor.follow_file,
             // Submenu checkmarks reflect the current state, not the action's label.
             // https://developer.apple.com/design/human-interface-guidelines/menus
             "set_layout" => crate::workbench::menu_layout(&args)
@@ -6712,6 +6851,9 @@ impl AppHandler for App {
                 w.request_frame_at(deadline);
             }
             self.sync_active_view();
+            if std::mem::take(&mut self.workspace.tabs[self.workspace.active].follow_reveal) {
+                self.view.reveal(self.workspace.editor());
+            }
             changed |= self
                 .view
                 .advance_scroll(self.workspace.editor(), Instant::now());
@@ -6771,14 +6913,7 @@ impl AppHandler for App {
             let animating = self.view.scrolling()
                 || self.workspace.themes.ui.borrow().animating()
                 || self.tab_slides.is_some();
-            let poll_at = now
-                + Duration::from_millis(if busy {
-                    8
-                } else if animating {
-                    16
-                } else {
-                    200
-                });
+            let poll_at = now + poll_interval(busy, animating, w.maximum_frames_per_second());
             w.request_frame_at(caret_deadline.map_or(poll_at, |due| due.min(poll_at)));
             let caret_due = match (self.caret_deadline, caret_deadline) {
                 (None, None) => false,
@@ -7267,6 +7402,27 @@ impl AppHandler for App {
             return CursorShape::Arrow;
         }
         self.pointer_cursor(point)
+    }
+}
+
+/// Delay to the next poll frame. Animation follows the display's own period: a
+/// fixed 16 ms poll assumes 60 Hz, and on a 120/144 Hz panel its drift against
+/// vsync lands a frame just late often enough to read as a dropped one.
+pub(crate) fn poll_interval(busy: bool, animating: bool, maximum_fps: f32) -> Duration {
+    if busy {
+        Duration::from_millis(8)
+    } else if animating {
+        // The platform reports a nominal integer rate, validated to 10..=1000
+        // when queried. Anything outside that is a failed query, not a cadence
+        // to trust, so fall back to 60 Hz rather than freezing animation.
+        let fps = if maximum_fps.is_finite() {
+            f64::from(maximum_fps).clamp(10., 1000.)
+        } else {
+            60.
+        };
+        Duration::from_secs_f64(1. / fps)
+    } else {
+        Duration::from_millis(200)
     }
 }
 
@@ -7833,6 +7989,9 @@ mod build_commands_tests;
 #[path = "app_tests/build_output_tests.rs"]
 mod build_output_tests;
 #[cfg(test)]
+#[path = "app_tests/close_release_tests.rs"]
+mod close_release_tests;
+#[cfg(test)]
 #[path = "app_tests/decode_policy_tests.rs"]
 mod decode_policy_tests;
 #[cfg(test)]
@@ -7874,6 +8033,9 @@ mod find_files_tests;
 #[cfg(test)]
 #[path = "app_tests/find_tests.rs"]
 mod find_tests;
+#[cfg(test)]
+#[path = "app_tests/frame_pacing_tests.rs"]
+mod frame_pacing_tests;
 #[cfg(test)]
 #[path = "app_tests/goto_and_open_tests.rs"]
 mod goto_and_open_tests;
@@ -7931,6 +8093,9 @@ mod save_dispatch_tests;
 #[cfg(test)]
 #[path = "app_tests/settings_behavior_tests.rs"]
 mod settings_behavior_tests;
+#[cfg(test)]
+#[path = "app_tests/settings_sync_tests.rs"]
+mod settings_sync_tests;
 #[cfg(test)]
 #[path = "app_tests/settings_ui_tests.rs"]
 mod settings_ui_tests;

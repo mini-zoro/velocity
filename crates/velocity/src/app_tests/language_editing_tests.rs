@@ -339,6 +339,11 @@ fn resource_mousemap_reaches_real_press_drag_release_and_scroll_handlers() {
     };
     let before = long.view.scroll_y;
     long.handle_scroll_event(None, event);
+    // A wheel notch eases towards its destination; settle it before comparing.
+    long.view.advance_scroll(
+        long.workspace.editor(),
+        Instant::now() + std::time::Duration::from_secs(3),
+    );
     assert_eq!(long.view.scroll_y, before - 3. * long.view.line_height);
     long.handle_scroll_event(
         None,
@@ -1342,4 +1347,46 @@ fn syntax_warning_provenance_uses_resource_paths_even_when_display_names_collide
             assert!(log.contains("Packages/User/Duplicate.sublime-syntax"));
         }
     }
+}
+
+#[test]
+fn wheel_notches_ease_while_precise_scrolling_stays_immediate() {
+    let mut long = app(&"line\n".repeat(500), None);
+    long.view.scroll_y = 100.;
+    let notch = ScrollEvent {
+        position: point(&long, 8, 1),
+        delta_x: 0.,
+        delta_y: 1.,
+        precise: false,
+        phase: 0,
+        momentum_phase: 0,
+        modifiers: Modifiers(0),
+        timestamp: 0.,
+    };
+    let before = long.view.scroll_y;
+    long.handle_scroll_event(None, notch);
+    assert!(long.view.scrolling(), "a wheel notch eases");
+    assert!(
+        (long.view.scroll_y - before).abs() < 0.01,
+        "the animation starts where the text was, not at the destination"
+    );
+    long.view.advance_scroll(
+        long.workspace.editor(),
+        Instant::now() + std::time::Duration::from_secs(3),
+    );
+    // The fallback path (no mouse-map binding) moves one line per notch.
+    assert_eq!(long.view.scroll_y, before - long.view.line_height);
+    assert!(!long.view.scrolling());
+
+    // A trackpad gesture is already continuous; it must not trail an animation.
+    let before = long.view.scroll_y;
+    long.handle_scroll_event(
+        None,
+        ScrollEvent {
+            precise: true,
+            ..notch
+        },
+    );
+    assert!(!long.view.scrolling());
+    assert_eq!(long.view.scroll_y, before - 1.);
 }

@@ -57,6 +57,23 @@ impl App {
             .image_preview
             .image()
             .map_or(0, |p| p.rgba.len() as u64);
+        // A document that is in no group is never painted, so the memoized line
+        // transitions behind its spans are pure overhead: they are re-parsed if
+        // the tab is shown again, while the spans themselves stay valid.
+        for tab in &self.workspace.tabs {
+            if tab.lazy.is_some()
+                || groups
+                    .iter()
+                    .any(|group| group.selected.contains(&tab.sheet))
+            {
+                continue;
+            }
+            if let Ok(mut cell) = tab.editor.language.try_borrow_mut()
+                && let Some(language) = cell.as_mut()
+            {
+                language.release_line_caches();
+            }
+        }
         sizes.images += self.workspace.themes.ui.borrow_mut().trim_caches() as u64;
         sizes.find = self.panels.trim_find_caches(&self.workspace, pressure) as u64;
         if pressure {

@@ -27,6 +27,9 @@ enum HighlightCommand {
     Scheme(Arc<ColorScheme>, usize, u64),
     Request(ChangeId, Vec<Range<usize>>),
     Measure(mpsc::Sender<Option<vel_highlight::HighlightMemory>>),
+    /// Releases the memoized line transitions of a document that is not on
+    /// screen. Displayed spans stay valid; only the next re-parse is slower.
+    Trim,
 }
 type HighlightEdit = (Text, ChangeId, Option<ChangeSet>, usize);
 #[derive(Debug, Default)]
@@ -35,6 +38,7 @@ struct HighlightCommands {
     scheme: Option<(Arc<ColorScheme>, usize, u64)>,
     request: Option<(ChangeId, Vec<Range<usize>>)>,
     measure: Option<mpsc::Sender<Option<vel_highlight::HighlightMemory>>>,
+    trim: bool,
 }
 #[derive(Debug, Default)]
 struct HighlightResults {
@@ -392,6 +396,11 @@ impl HighlightFrontend {
                             if let Some(reply) = commands.measure {
                                 let _ = reply.send(service.memory_usage());
                             }
+                            if commands.trim {
+                                // The worker applies this on its own thread; the
+                                // dispatcher only forwards the coalesced flag.
+                                service.request_trim();
+                            }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             break;
@@ -526,6 +535,10 @@ impl HighlightFrontend {
                 pending.measure = Some(reply);
                 None
             }
+            HighlightCommand::Trim => {
+                pending.trim = true;
+                None
+            }
         });
     }
 }
@@ -562,9 +575,16 @@ impl Assets {
                     let phase = std::time::Instant::now();
                     let mut syntaxes: SyntaxSet =
                         bincode::deserialize(INDEX).map_err(|e| e.to_string())?;
-                    let root = packages_root();
+                    let roots = packages_roots();
                     let aliases: Vec<_> = crate::shipped::grammars()
-                        .map(|path| (path, root.join(&path["Packages/".len()..])))
+                        .filter_map(|path| {
+                            let relative = &path["Packages/".len()..];
+                            roots
+                                .iter()
+                                .map(|root| root.join(relative))
+                                .find(|file| file.is_file())
+                                .map(|file| (path, file))
+                        })
                         .collect();
                     syntaxes.bind_resource_paths(
                         aliases
@@ -593,13 +613,13 @@ impl Assets {
         static ASSETS: OnceLock<Result<Arc<Assets>, String>> = OnceLock::new();
         ASSETS
             .get_or_init(|| {
-                let root = packages_root();
-                let metadata_root = root.clone();
+                let roots = packages_roots();
+                let metadata_roots = roots.clone();
                 let metadata = std::thread::Builder::new()
                     .name("velocity-metadata".into())
                     .spawn(move || {
                         let phase = std::time::Instant::now();
-                        let result = MetadataSet::load_directories(&[metadata_root])
+                        let result = MetadataSet::load_directories(&metadata_roots)
                             .map_err(|e| e.to_string());
                         (result, phase.elapsed().as_secs_f64() * 1000.)
                     })
@@ -607,9 +627,9 @@ impl Assets {
                 let cache = std::env::temp_dir().join("velocity-syntax-cache");
                 // Internal definitions are virtual, so no staging file or cleanup is needed.
                 let phase = std::time::Instant::now();
-                let syntaxes =
-                    SyntaxSet::load_cached_roots(&[root.as_path()], &INTERNAL_SYNTAXES, &cache)
-                        .map_err(|e| e.to_string());
+                let root_refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+                let syntaxes = SyntaxSet::load_cached_roots(&root_refs, &INTERNAL_SYNTAXES, &cache)
+                    .map_err(|e| e.to_string());
                 let load_ms = phase.elapsed().as_secs_f64() * 1000.;
                 let (metadata, metadata_ms) =
                     metadata.join().map_err(|_| "metadata loader panicked")?;
@@ -629,7 +649,7 @@ impl Assets {
         resources: &vel_config::resources::Resources,
         packed: bool,
     ) -> Result<Arc<Self>, String> {
-        let root = packages_root();
+        let roots = packages_roots();
         // Our own internal grammars (Plain Text, Find Results) are already in every base set.
         // The packaged app also ships Find Results as a resource file; an identical copy must
         // not count as a package override, or every launch rebuilds all grammars (~1.5 s).
@@ -658,8 +678,12 @@ impl Assets {
                 && effective.iter().chain(&preferences).all(|r| r.shipped())
         } else {
             effective.len() + INTERNAL_SYNTAXES.len() == base.syntaxes.syntaxes().len()
-                && effective.iter().all(|r| r.origin.starts_with(&root))
-                && preferences.iter().all(|r| r.origin.starts_with(&root))
+                && effective
+                    .iter()
+                    .all(|r| roots.iter().any(|root| r.origin.starts_with(root)))
+                && preferences
+                    .iter()
+                    .all(|r| roots.iter().any(|root| r.origin.starts_with(root)))
         };
         if unchanged {
             return Ok(base.clone());
@@ -698,16 +722,22 @@ impl Assets {
         }))
     }
 }
-pub(crate) fn packages_root() -> PathBuf {
+/// Every root that ships grammars. The packaged app merges both trees into
+/// `Resources/Syntaxes`; a source checkout keeps them apart so the upstream
+/// corpus can be re-synced without deleting Velocity's own packages.
+pub(crate) fn packages_roots() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(contents) = exe.parent().and_then(Path::parent)
     {
         let resources = contents.join("Resources/Syntaxes");
         if resources.is_dir() {
-            return resources;
+            return vec![resources];
         }
     }
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/sublime-packages")
+    vec![
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/sublime-packages"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/velocity-packages"),
+    ]
 }
 
 #[derive(Clone, Debug)]
@@ -1061,6 +1091,14 @@ impl Language {
         let (reply, answer) = mpsc::channel();
         self.service.send(HighlightCommand::Measure(reply));
         answer.recv_timeout(timeout).ok().flatten()
+    }
+    /// Releases the memoized line transitions behind the painted spans.
+    ///
+    /// Nothing visible changes: the stored highlights, scopes and checkpoints
+    /// stay, and only a later re-parse of those lines is slower. Call it for a
+    /// document that is off screen.
+    pub(crate) fn release_line_caches(&mut self) {
+        self.service.send(HighlightCommand::Trim);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn with_policy(
@@ -2271,6 +2309,20 @@ pub fn command_pairs(language: Option<&Language>, text: &Text, byte: usize) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sol_files_resolve_to_the_shipped_solidity_grammar() {
+        let assets = Assets::bundled().unwrap();
+        let syntax = assets
+            .syntaxes
+            .find_syntax_by_extension("sol")
+            .expect(".sol must map to Solidity");
+        assert_eq!(syntax.name, "Solidity");
+        assert_eq!(
+            syntax.scope,
+            vel_syntax::Scope::new("source.solidity").unwrap()
+        );
+    }
 
     #[test]
     fn capped_highlight_repaints_cached_wrap_on_model_poll() {

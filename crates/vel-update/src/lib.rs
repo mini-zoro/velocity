@@ -33,6 +33,11 @@ impl Platform {
         };
         format!("Velocity-{version}-{suffix}")
     }
+
+    /// The per-user Inno Setup installer that updates an installed (not portable) copy.
+    fn installer(self, version: &semver::Version) -> Option<String> {
+        (self == Self::Windows).then(|| format!("Velocity-{version}-windows-x64-setup.exe"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

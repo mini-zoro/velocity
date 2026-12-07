@@ -577,7 +577,7 @@ Invoke-Check 8 session      'Multiple windows, move/resize, exit and restore' { 
 Invoke-Check 9 clipboard    'CJK clipboard round trip' { Test-ClipboardRoundTrip }
 Invoke-Check 10 project     'CLI folder and sidebar keyboard navigation' { Test-Project }
 Invoke-Check 11 settings    'Paired JSON and graphical settings' { Test-Settings }
-Invoke-Check 12 large-file  '50 MiB text, first frame, scroll and working set' { Test-LargeFile }
+Invoke-Check 12 large-file  '50 MiB text, first frame, scroll, working set and close release' { Test-LargeFile }
 Invoke-Check 13 installer   'Per-user install, launch and uninstall' { Test-Installer }
 Invoke-Check 14 recovery    'Forced termination and dirty-buffer recovery' { Test-Recovery }
 Invoke-Check 15 ime         'Optional Microsoft Pinyin composition' { Test-Pinyin }

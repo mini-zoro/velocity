@@ -147,6 +147,29 @@ pub(crate) fn forget_layout(workbench: &mut vel_ui::workbench::Workbench) -> Res
     }
     Ok(())
 }
+/// PluginKit's election for the Finder extension, or undecided when the
+/// user (or macOS) has never made a choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FinderElection {
+    #[default]
+    Undecided,
+    Enabled,
+    Disabled,
+}
+
+/// The launch query and the one-time Finder extension prompt.
+#[derive(Debug, Default)]
+pub(crate) struct FinderState {
+    pub(crate) checked: bool,
+    pub(crate) running: bool,
+    pub(crate) election: FinderElection,
+    pub(crate) worker: Option<std::sync::mpsc::Receiver<FinderElection>>,
+    /// The launch prompt is due and has not been answered this session.
+    pub(crate) ask: bool,
+    /// The preference value already applied, so the toggle is not replayed.
+    pub(crate) applied: Option<bool>,
+}
+
 #[derive(Debug)]
 pub struct Sessions {
     pub restored: Session,
@@ -160,11 +183,18 @@ pub struct Sessions {
     system_recent_enabled: Option<bool>,
     pub messages: Vec<String>,
     pub(crate) updates: Option<crate::updates::Updates>,
+    pub(crate) finder: FinderState,
     pub(crate) problems: crate::problems::Problems,
     windows: BTreeMap<u64, (Window, Vec<Document>)>,
     departures: departures::Journal,
     writer: Option<Writer>,
     writer_path: Option<PathBuf>,
+    /// The window just closed, kept so a Dock reopen in the same process can
+    /// restore its unsaved buffers instead of opening a blank window.
+    pub(crate) reopen_draft: Option<(Window, Vec<Document>)>,
+    /// The detached record `reopen_draft` came from; adopting it after the
+    /// in-process reopen keeps a cold launch from restoring it a second time.
+    reopen_departure: Option<u64>,
     profile: Option<PathBuf>,
     workspaces: BTreeMap<PathBuf, Writer>,
     failed_writers: BTreeSet<Option<PathBuf>>,
@@ -227,6 +257,38 @@ fn stale_window_cannot_restore_recents_after_repeated_clears() {
     assert_eq!(files, [PathBuf::from("new.txt")]);
     assert_eq!(sessions.recent_heads[&stale].epoch, sessions.recent_epoch);
 }
+/// The dirty documents of a leaving window, with the window reduced to the
+/// sheets that reference them. `None` when nothing would be kept.
+pub(crate) fn closing_draft(
+    window: &Window,
+    documents: &[Document],
+    remember_layout: bool,
+) -> Result<Option<(Window, Vec<Document>)>, String> {
+    let documents: Vec<_> = documents
+        .iter()
+        .filter(|document| {
+            document.dirty
+                || (document.path.is_none()
+                    && document.history.as_ref().is_some_and(|history| {
+                        history.current_text().is_ok_and(|text| !text.is_empty())
+                    }))
+        })
+        .cloned()
+        .collect();
+    if documents.is_empty() {
+        return Ok(None);
+    }
+    let mut window = window.clone();
+    let ids: BTreeSet<_> = documents.iter().map(|d| d.id).collect();
+    window.sheets.retain(|s| ids.contains(&s.document));
+    window.retained_closed = true;
+    repair_window(&mut window, &documents);
+    if !remember_layout {
+        forget_layout(&mut window.workbench)?;
+    }
+    Ok(Some((window, documents)))
+}
+
 impl Sessions {
     pub fn new(data: Option<&Path>) -> Self {
         Self::recover(data, false)
@@ -264,11 +326,14 @@ impl Sessions {
             system_recent_enabled: None,
             messages,
             updates: None,
+            finder: FinderState::default(),
             problems: Default::default(),
             windows: BTreeMap::new(),
             departures,
             writer: None,
             writer_path: path,
+            reopen_draft: None,
+            reopen_departure: None,
             profile: data.map(Path::to_owned),
             workspaces: BTreeMap::new(),
             failed_writers: BTreeSet::new(),
@@ -955,41 +1020,41 @@ impl Sessions {
         id: u64,
         retain: bool,
         remember_layout: bool,
+        for_reopen: bool,
     ) -> Result<Option<PathBuf>, String> {
         let Some((window, documents)) = self.windows.get(&id).filter(|(window, _)| {
-            retain && !(self.persist_project_workspaces && window.project.is_some())
+            retain && (for_reopen || !(self.persist_project_workspaces && window.project.is_some()))
         }) else {
             return Ok(None);
         };
-        let documents: Vec<_> = documents
-            .iter()
-            .filter(|document| {
-                document.dirty
-                    || (document.path.is_none()
-                        && document.history.as_ref().is_some_and(|history| {
-                            history.current_text().is_ok_and(|text| !text.is_empty())
-                        }))
-            })
-            .cloned()
-            .collect();
-        if documents.is_empty() {
+        let Some((window, documents)) = closing_draft(window, documents, remember_layout)? else {
             return Ok(None);
+        };
+        if for_reopen {
+            self.reopen_draft = Some((window.clone(), documents.clone()));
         }
-        let mut window = window.clone();
-        let ids: BTreeSet<_> = documents.iter().map(|d| d.id).collect();
-        window.sheets.retain(|s| ids.contains(&s.document));
-        window.retained_closed = true;
-        repair_window(&mut window, &documents);
-        if !remember_layout {
-            forget_layout(&mut window.workbench)?;
+        let (departure, path) = self.departures.stage(Session {
+            windows: vec![window],
+            documents,
+            ..Session::default()
+        })?;
+        if for_reopen {
+            self.reopen_departure = Some(departure);
         }
-        self.departures
-            .stage(Session {
-                windows: vec![window],
-                documents,
-                ..Session::default()
-            })
-            .map(Some)
+        Ok(Some(path))
+    }
+
+    /// The window that closed last with unsaved buffers, taken once by a reopen.
+    pub(crate) fn take_reopen_draft(&mut self) -> Option<(Window, Vec<Document>)> {
+        self.reopen_draft.take()
+    }
+
+    /// The reopened window owns these buffers now; a cold launch must not
+    /// restore the detached record as a second window.
+    pub(crate) fn adopt_reopen_departure(&mut self) {
+        if let Some(id) = self.reopen_departure.take() {
+            self.departures.adopt_through(id);
+        }
     }
 
     pub fn finish_departure(&mut self, id: u64) -> Result<(), String> {
@@ -1504,7 +1569,7 @@ mod recents_and_project_switch_tests {
             .publish(id, window, documents, Default::default(), policy)
             .unwrap();
         sessions.flush().unwrap();
-        sessions.stage_departure(id, true, true).unwrap();
+        sessions.stage_departure(id, true, true, false).unwrap();
         sessions.finish_departure(id).unwrap();
         let project = dir.path().join("new.sublime-project");
         std::fs::write(&project, "{}").unwrap();
@@ -1550,7 +1615,12 @@ mod project_switch_retention_tests {
             window.project = Some(dir.path().join("departing.sublime-project"));
             window.folders = vec![dir.path().into()];
             sessions.windows.insert(id, (window, documents));
-            assert!(sessions.stage_departure(id, true, true).unwrap().is_none());
+            assert!(
+                sessions
+                    .stage_departure(id, true, true, false)
+                    .unwrap()
+                    .is_none()
+            );
             sessions.finish_departure(id).unwrap();
         }
         for dirty in [false, true] {
@@ -1563,7 +1633,12 @@ mod project_switch_retention_tests {
                     .unwrap();
             }
             sessions.windows.insert(id, unsaved.snapshot().unwrap());
-            assert!(sessions.stage_departure(id, true, true).unwrap().is_some());
+            assert!(
+                sessions
+                    .stage_departure(id, true, true, false)
+                    .unwrap()
+                    .is_some()
+            );
             sessions.finish_departure(id).unwrap();
         }
         assert!(sessions.test_snapshot().windows.is_empty());

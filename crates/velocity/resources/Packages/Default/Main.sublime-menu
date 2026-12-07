@@ -712,6 +712,10 @@
         "command": "toggle_minimap"
       },
       {
+        "caption": "Follow File Changes",
+        "command": "toggle_follow_file"
+      },
+      {
         "caption": "Side Bar",
         "children": [
           {"caption": "Show Side Bar", "id": "side_bar_visibility", "command": "toggle_side_bar"},
@@ -1192,6 +1196,9 @@
       },
       {"caption":"Show Build Results","command":"show_panel","args":{"panel":"output.exec"}},
       {"caption":"Run Syntax Tests","command":"run_syntax_tests"},
+      {"caption":"-"},
+      {"caption":"Git: Open Repository","command":"git_open_repository"},
+      {"caption":"Git: File History","command":"git_file_history"},
       {"caption":"-"},
       {
         "caption": "Start or Stop Macro Recording",

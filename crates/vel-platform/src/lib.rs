@@ -31,6 +31,8 @@ mod macos;
 #[cfg(any(target_os = "macos", windows, test))]
 mod memory_guard;
 pub mod memory_pressure;
+#[cfg(any(windows, test))]
+mod menu_skin;
 pub mod metrics;
 #[cfg(target_os = "macos")]
 pub use macos::WindowHandle;
@@ -689,7 +691,13 @@ impl Platform {
         #[cfg(target_os = "macos")]
         memory_pressure::request();
         #[cfg(windows)]
-        memory_guard::windows::compact_heap();
+        {
+            memory_guard::windows::compact_heap();
+            // Trimming caches frees heap blocks but leaves their pages resident,
+            // so the figure Task Manager shows does not move until the process
+            // working set is returned to standby as well.
+            memory_guard::windows::trim_working_set();
+        }
     }
 
     /// True when Option is held at native launch, before window creation.

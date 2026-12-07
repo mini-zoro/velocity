@@ -101,6 +101,8 @@ pub struct Tab {
     read_from: Option<DiskVersion>,
     /// Pending disk change owned by the real buffer, not by its shadow views.
     reload_deferred: bool,
+    /// A followed file just reloaded; the next frame reveals its new end.
+    pub(crate) follow_reveal: bool,
     pub external: Option<Loaded>,
 }
 /// The disk version a load samples before it reads: the change-detection stamp and the
@@ -175,6 +177,23 @@ fn prepare_disk_load_on(
     }
 }
 impl Tab {
+    /// Bytes this tab's document holds: its text, its binary snapshot and the
+    /// undo history the close will release. Layout and highlight caches live in
+    /// the parked view. Undo is included because a tab with a deep history frees
+    /// far more than its text, and the release threshold is sized from this.
+    pub(crate) fn held_bytes(&self) -> usize {
+        let binary = self
+            .editor
+            .binary
+            .as_ref()
+            .map_or(0, |binary| binary.view.len_bytes());
+        self.editor
+            .text
+            .len_bytes()
+            .max(usize::try_from(binary).unwrap_or(usize::MAX))
+            .saturating_add(self.editor.buffer.history_retained_bytes())
+    }
+
     pub(crate) fn restore_scroll(&mut self, state: &vel_session::ViewState) {
         // Before font metrics, main used this scaled 20 px grid plus logical padding.
         let settings = &self.editor.settings;
@@ -263,6 +282,7 @@ impl Tab {
             disk_stamp: None,
             read_from: None,
             reload_deferred: false,
+            follow_reveal: false,
             external: None,
         };
         crate::workbench::apply_window_layers(&mut tab, settings)?;
@@ -776,7 +796,12 @@ impl Tab {
                     .point_to_byte(loaded.text.clip_point(vel_text::Point { row, column })),
             )
         });
-        if !imported_history {
+        if self.editor.follow_file {
+            let end = self.editor.text.len_bytes();
+            self.editor
+                .set_selection(Selection::from_regions(vec![Region::caret(end)]));
+            self.follow_reveal = true;
+        } else if !imported_history {
             self.editor.set_selection(Selection::from_regions(regions));
         }
         if self.loading.is_none() {
@@ -1355,6 +1380,13 @@ impl Configuration {
         if let Some(path) = &project {
             stamps.push((path.clone(), stamp(path)));
         }
+        // A configured sync folder is reconciled before anything is read, so an
+        // imported Preferences file is what this configuration load sees.
+        if let Some(data_dir) = &data_dir
+            && !matches!(kind, ConfigKind::InteractiveReload)
+        {
+            crate::settings_sync::sync_at_startup(data_dir);
+        }
         let mut resources = Resources::default();
         crate::theme_ui::bundled(&mut resources);
         #[cfg(windows)]
@@ -1504,7 +1536,7 @@ impl Configuration {
         let mut mouse_warnings = Vec::new();
         let mut scheme_warnings = Vec::new();
         let mut resource_log = Vec::new();
-        crate::shipped::register(&crate::language::packages_root(), &mut resources);
+        crate::shipped::register(&crate::language::packages_roots(), &mut resources);
         if let Some(bundle) = crate::release::bundle_resources() {
             collect_resource_warnings(
                 "package",
@@ -3403,9 +3435,14 @@ impl Workspace {
         if let Some(index) = self.tabs.iter().rposition(|tab| tab.goto_preview) {
             let tab = self.tabs.remove(index);
             self.closed_sheet_generation = self.closed_sheet_generation.wrapping_add(1);
-            if tab.editor.text.len_bytes() >= vel_platform::memory_pressure::LARGE_WORK_BYTES {
-                vel_platform::memory_pressure::request();
-            }
+            let held = tab.held_bytes();
+            let document_closed = !self
+                .tabs
+                .iter()
+                .any(|other| other.session_document == tab.session_document);
+            drop(tab);
+            let released = if document_closed { held } else { 0 };
+            vel_platform::memory_pressure::request_close_release(held, released);
             if self.active == index {
                 self.active = self.workbench.groups[self.workbench.active]
                     .focused
@@ -3653,13 +3690,16 @@ impl Workspace {
                 self.closed_files.remove(0);
             }
         }
-        if self.stdout_sheets.contains(&sheet) {
+        let stdout = self.stdout_sheets.contains(&sheet);
+        if stdout {
             self.closed_text.insert(sheet, tab.editor.text.clone());
         }
+        // Text and the binary snapshot are what the tab held. Layout, highlight
+        // and decode caches live in the parked view, pruned on the next sync.
+        let held = tab.held_bytes();
         for group in &mut self.workbench.groups {
             group.remove(sheet);
         }
-        let large = tab.editor.text.len_bytes() >= vel_platform::memory_pressure::LARGE_WORK_BYTES;
         let closed = self.tabs.remove(index);
         self.closed_sheet_generation = self.closed_sheet_generation.wrapping_add(1);
         if let Some(path) = closed.path.as_deref()
@@ -3670,10 +3710,15 @@ impl Workspace {
         {
             watcher.unwatch(path);
         }
+        // A document still open in another tab (or retained for a CLI waiter)
+        // keeps its text, so only the closed tab's own caches went away.
+        let document_closed = !self
+            .tabs
+            .iter()
+            .any(|tab| tab.session_document == closed.session_document);
         drop(closed);
-        if large {
-            vel_platform::memory_pressure::request();
-        }
+        let released = if document_closed && !stdout { held } else { 0 };
+        vel_platform::memory_pressure::request_close_release(held, released);
         if self.tabs.is_empty() {
             self.tabs
                 .push(Tab::new(Text::new(), &self.settings, &self.keymap)?);

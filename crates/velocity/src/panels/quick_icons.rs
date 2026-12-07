@@ -52,6 +52,7 @@ pub(super) fn command(item: &PaletteItem) -> ItemIcon {
         | "clear_bookmarks"
         | "select_all_bookmarks" => return Bookmarks,
         "toggle_minimap"
+        | "toggle_follow_file"
         | "toggle_word_wrap"
         | "fold"
         | "fold_by_level"
@@ -87,7 +88,9 @@ pub(super) fn command(item: &PaletteItem) -> ItemIcon {
         "show_overlay" if item.invocation.args["overlay"] == "syntax" => return Syntax,
         "show_overlay" if item.invocation.args["overlay"] == "goto" => return Goto,
         _ if name.starts_with("package_") => return Package,
-        "show_settings" | "edit_settings" | "edit_syntax_settings" => return Settings,
+        "show_settings" | "edit_settings" | "edit_syntax_settings" | "sync_settings" => {
+            return Settings;
+        }
         _ => {}
     }
     match group {

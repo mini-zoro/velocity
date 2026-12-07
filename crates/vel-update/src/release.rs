@@ -8,7 +8,8 @@ use std::{
 };
 use vel_packages::https::{HttpsClient, Response};
 
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How often an automatic check runs after the launch check.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 const REPO: &str = "mini-zoro/velocity";
 const API: &str = "https://api.github.com/repos/mini-zoro/velocity/releases/latest";
 const METADATA_LIMIT: u64 = 1024 * 1024;
@@ -37,6 +38,8 @@ pub struct Offer {
     pub(crate) platform: Platform,
     pub(crate) asset_url: String,
     pub(crate) digest: [u8; 32],
+    /// Windows only: the signed installer for copies installed by Setup.
+    pub(crate) installer: Option<Box<(String, [u8; 32])>>,
     pub(crate) proof: (Vec<u8>, Vec<u8>),
 }
 
@@ -110,6 +113,7 @@ impl Offer {
             platform: Platform::current(),
             asset_url: String::new(),
             digest: [0; 32],
+            installer: None,
             proof: (Vec::new(), Vec::new()),
         }
     }
@@ -198,6 +202,13 @@ pub struct Client {
 }
 
 impl Client {
+    /// Serves releases and assets from a loopback test server with its own key.
+    #[cfg(test)]
+    pub(crate) fn with_fixture(mut self, base: String, key: [u8; 32]) -> Self {
+        self.fixture = Some((base, key));
+        self
+    }
+
     pub fn new(current: &str, platform: Platform) -> Result<Self> {
         Ok(Self {
             current: Version::parse(current).map_err(|e| Error::new(Reason::Release, e))?,
@@ -214,7 +225,31 @@ impl Client {
         now: SystemTime,
         manual: bool,
     ) -> Result<Outcome> {
-        if !manual && !state.due_in(now).is_zero() {
+        self.check_inner(data, state, now, manual, false)
+    }
+
+    /// Checks even when the persisted interval has not elapsed. The first
+    /// automatic check after launch uses this so every new session looks for
+    /// updates, while later checks respect the interval.
+    pub fn check_forced(
+        &self,
+        data: &Path,
+        state: &mut State,
+        now: SystemTime,
+        manual: bool,
+    ) -> Result<Outcome> {
+        self.check_inner(data, state, now, manual, true)
+    }
+
+    fn check_inner(
+        &self,
+        data: &Path,
+        state: &mut State,
+        now: SystemTime,
+        manual: bool,
+        force: bool,
+    ) -> Result<Outcome> {
+        if !manual && !force && !state.due_in(now).is_zero() {
             return Ok(Outcome::NotDue);
         }
         state.last_check = Some(timestamp(now));
@@ -227,7 +262,6 @@ impl Client {
     }
 
     fn check_release(&self, state: &mut State, manual: bool) -> Result<Outcome> {
-        let mut body = Vec::new();
         #[cfg(test)]
         let endpoint = self
             .fixture
@@ -235,13 +269,19 @@ impl Client {
             .map(|(base, _)| format!("{base}/latest"));
         #[cfg(not(test))]
         let endpoint: Option<String> = None;
-        let response = self.get(
-            endpoint.as_deref().unwrap_or(API),
-            state.cached.as_ref().map(|(tag, _)| tag.as_str()),
-            &mut body,
-            METADATA_LIMIT,
-            Duration::from_secs(20),
-        )?;
+        let endpoint = endpoint.as_deref().unwrap_or(API);
+        let etag = state.cached.as_ref().map(|(tag, _)| tag.as_str());
+        let (response, body) = retrying(|| {
+            let mut body = Vec::new();
+            let response = self.get(
+                endpoint,
+                etag,
+                &mut body,
+                METADATA_LIMIT,
+                Duration::from_secs(30),
+            )?;
+            Ok((response, body))
+        })?;
         let release = match response.status {
             304 => state.cached.as_ref().ok_or_else(invalid_release)?.1.clone(),
             200 | 404 => {
@@ -281,10 +321,17 @@ impl Client {
             .map_err(|_| Error::new(Reason::Checksum, "release has no usable SHA256SUMS"))?;
         let asset_url = self.asset_url(&release, &asset)?;
         let keys = self.keys()?;
-        let mut sums = Vec::new();
-        let mut signature = Vec::new();
-        self.download(&sums_url, &mut sums, 64 * 1024)?;
-        self.download(&sig_url, &mut signature, 1024).map_err(|e| {
+        let sums = retrying(|| {
+            let mut buffer = Vec::new();
+            self.download(&sums_url, &mut buffer, 64 * 1024)?;
+            Ok(buffer)
+        })?;
+        let signature = retrying(|| {
+            let mut buffer = Vec::new();
+            self.download(&sig_url, &mut buffer, 1024)?;
+            Ok(buffer)
+        })
+        .map_err(|e| {
             if e.reason == Reason::MissingSignature {
                 e
             } else {
@@ -292,12 +339,14 @@ impl Client {
             }
         })?;
         let digest = verify::signed_digest(&sums, &signature, &keys, &asset)?;
+        let installer = self.installer_asset(&release, &version, &sums, &signature, &keys);
         Ok(Outcome::Available(Offer {
             version,
             summary: summarize(release.body.as_deref().unwrap_or_default()),
             platform: self.platform,
             asset_url,
             digest,
+            installer,
             proof: (sums, signature),
         }))
     }
@@ -308,6 +357,22 @@ impl Client {
             return Ok(vec![key]);
         }
         verify::trusted_keys()
+    }
+
+    /// The installer's URL and signed digest. A release without one still offers the
+    /// portable ZIP; only a Setup-installed copy then falls back to a manual install.
+    fn installer_asset(
+        &self,
+        release: &Release,
+        version: &Version,
+        sums: &[u8],
+        signature: &[u8],
+        keys: &[[u8; 32]],
+    ) -> Option<Box<(String, [u8; 32])>> {
+        let name = self.platform.installer(version)?;
+        let url = self.asset_url(release, &name).ok()?;
+        let digest = verify::signed_digest(sums, signature, keys, &name).ok()?;
+        Some(Box::new((url, digest)))
     }
 
     fn asset_url(&self, release: &Release, name: &str) -> Result<String> {
@@ -400,6 +465,24 @@ fn allowed_redirect(url: &str) -> bool {
         && url
             .bytes()
             .all(|b| (0x21..=0x7e).contains(&b) && b != b'\\' && b != b'#')
+}
+
+/// Retries transient transport failures (a dropped socket, a slow handshake
+/// through a VPN or proxy). Release data, verification and local failures are
+/// not retried, so a bad release fails once.
+fn retrying<T>(mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut last = None;
+    for wait_ms in [0, 400, 1200] {
+        if wait_ms > 0 {
+            std::thread::sleep(Duration::from_millis(wait_ms));
+        }
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) if error.reason == Reason::Network => last = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.expect("retrying always attempts once"))
 }
 
 fn invalid_release() -> Error {

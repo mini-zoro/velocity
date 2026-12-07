@@ -161,6 +161,11 @@
   "hot_exit": "always",
   "remember_open_files": true,
   "update_check": true,
+  // Sync settings, keymaps and snippets through this folder at startup and from
+  // Sync Settings Now. Empty disables; ~ expands to the home folder.
+  "settings_sync_dir": "",
+  // Show "New Text File" in the Finder context menu. macOS enables the bundled Finder extension.
+  "finder_new_text_file": false,
   "close_windows_when_empty": true,
   "close_deleted_files": false,
   "set_unsaved_view_name": true,

@@ -13,6 +13,12 @@ That license permits copying, use, modification, sale and distribution of those
 files. Files that carry their own license remain under it; for example,
 third_party/sublime-packages/Rust/LICENSE.txt covers the Rust code excerpts.
 
+Velocity also ships syntax definitions it wrote itself in
+third_party/velocity-packages. They are original clean-room work and are
+licensed under the project's Apache-2.0 license (LICENSE), not under the
+sublimehq/Packages license. They cover languages the upstream corpus does not
+provide, starting with Solidity.
+
 Sublime Text is a trademark of Sublime HQ Pty Ltd. Velocity is an independent
 project, not affiliated with or endorsed by Sublime HQ.
 
