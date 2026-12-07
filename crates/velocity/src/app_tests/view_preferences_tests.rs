@@ -958,6 +958,11 @@ fn minimap_release_over_status_bar_ends_capture_before_wheel_and_text_drag() {
             timestamp: 0.,
         },
     );
+    // A wheel notch eases towards its destination; settle it before comparing.
+    app.view.advance_scroll(
+        app.workspace.editor(),
+        Instant::now() + Duration::from_secs(3),
+    );
     assert!(app.view.scroll_y < before && app.view.scroll_y > 1000. * app.view.line_height);
     let (bounds, viewport) = app.view.minimap_rects(app.workspace.editor());
     assert!(
