@@ -1191,8 +1191,8 @@ impl Page {
             self.hits
                 .push((intersection(popup.bounds, frame), Target::PopupItem(i)));
         }
-        // A native-looking menu: a raised face with a soft shadow, the highlighted row in the
-        // accent color, and a check mark beside the current value.
+        // A native-looking menu: a raised face with a soft shadow, the selected row washed in
+        // the accent, and a check mark beside the current value.
         let mut layer = Layer::default();
         let mut shadow = ink.fg;
         shadow[3] = 0.22;
@@ -1227,6 +1227,9 @@ impl Page {
             };
             let selected = popup.panel.selected == i;
             if selected {
+                // The popup rows speak the same language as the quick panel's: the theme
+                // accent at 30% over the surface behind it, with the caption's colour left
+                // alone. The wash is precomposed because the row is one opaque rect.
                 rounded(
                     &mut layer,
                     rect(
@@ -1236,21 +1239,18 @@ impl Page {
                         frame.height - 2.,
                     ),
                     clip,
-                    ink.fill,
-                    4.,
+                    mix(ink.control, theme.accent(), 0.3),
+                    6.,
                 );
             }
-            let mut style = ink.normal.clone();
-            if selected {
-                style.foreground = [1., 1., 1., 1.];
-            }
+            let style = &ink.normal;
             if current {
                 let icon = 13. * scale;
                 // Icons are surfaces, beneath the highlight; draw the mark as text above it.
                 text(
                     theme,
                     &mut layer,
-                    &style,
+                    style,
                     "✓",
                     rect(frame.x + 9. * scale, frame.y, icon + 2., frame.height),
                     clip,
@@ -1259,7 +1259,7 @@ impl Page {
             text(
                 theme,
                 &mut layer,
-                &style,
+                style,
                 caption,
                 rect(
                     frame.x + check_w + 4. * scale,

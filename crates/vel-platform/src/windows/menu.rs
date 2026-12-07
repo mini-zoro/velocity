@@ -255,8 +255,10 @@ pub(super) struct Skin {
 }
 
 impl Skin {
-    fn new(dark: bool, background: Option<[f32; 4]>, dpi: u32) -> Self {
-        let accent = super::accent_color().map(|color| {
+    fn new(dark: bool, background: Option<[f32; 4]>, accent: Option<[f32; 4]>, dpi: u32) -> Self {
+        // A theme accent keeps menu highlights the same hue as every other selection in
+        // the app; the registry accent applies only while the window has no theme color.
+        let accent = accent.or_else(super::accent_color).map(|color| {
             [color[0], color[1], color[2]].map(|value| (value.clamp(0., 1.) * 255.).round() as u8)
         });
         let palette = menu_skin::menu_palette(dark, background, accent);
@@ -294,6 +296,22 @@ impl Skin {
             owns_font,
             dpi,
             pills: RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Fills `rect` with the menu background. The brush was created with the
+    /// skin, so clearing a row costs no GDI object at all.
+    ///
+    /// # Safety
+    /// `hdc` is a live DC that `rect` lies inside.
+    unsafe fn fill_background(&self, hdc: HDC, rect: &RECT) {
+        if self.brush.is_null() {
+            return;
+        }
+        // SAFETY: The brush belongs to this skin, which outlives every menu
+        // that paints with it.
+        unsafe {
+            FillRect(hdc, rect, self.brush);
         }
     }
 
@@ -899,11 +917,12 @@ impl Host {
 
 impl Host {
     /// Menus take the title bar's colors: the theme's title-bar background, or
-    /// the system's light or dark menu color without one.
+    /// the system's light or dark menu color without one. Highlights take the
+    /// window's theme accent before any system accent.
     fn menu_skin(&self) -> Skin {
-        let (appearance, background) = self.title_theme.get();
+        let (appearance, background, accent) = self.title_theme.get();
         let dark = appearance.unwrap_or(self.appearance.get()) == Appearance::Dark;
-        Skin::new(dark, background, self.dpi.get())
+        Skin::new(dark, background, accent, self.dpi.get())
     }
 
     fn with_look<R>(&self, key: usize, f: impl FnOnce(&Look, &Skin) -> R) -> Option<R> {
@@ -1050,6 +1069,10 @@ fn highlight(item: &RECT, inset_x: i32, inset_y: i32, radius: i32) -> (RECT, i32
     (rect, radius)
 }
 
+/// Fills `rect` with any color, at the cost of a temporary brush per call. The
+/// menu background goes through `Skin::fill_background` instead, so only the
+/// separator line and a failed pill blit pay for a brush.
+///
 /// # Safety
 /// `hdc` is a live DC.
 unsafe fn fill(hdc: HDC, rect: &RECT, color: Rgb) {
@@ -1109,7 +1132,7 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, look: &Look, skin: &Skin) {
     unsafe {
         match look.kind {
             Kind::Separator => {
-                fill(hdc, &rect, palette.background);
+                skin.fill_background(hdc, &rect);
                 let y = (rect.top + rect.bottom) / 2;
                 let inset = menu_skin::separator_inset(dpi);
                 let line = RECT {
@@ -1122,7 +1145,7 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, look: &Look, skin: &Skin) {
             }
             Kind::Bar => {
                 let hot = state & (ODS_HOTLIGHT | ODS_SELECTED) != 0;
-                fill(hdc, &rect, palette.background);
+                skin.fill_background(hdc, &rect);
                 if hot {
                     let (pill, radius) = highlight(
                         &rect,
@@ -1130,7 +1153,7 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, look: &Look, skin: &Skin) {
                         menu_skin::bar_inset_y(dpi),
                         menu_skin::highlight_radius(dpi),
                     );
-                    skin.fill_pill(hdc, &pill, radius, palette.hot);
+                    skin.fill_pill(hdc, &pill, radius, palette.bar_hot);
                 }
                 let color = if state & ODS_INACTIVE != 0 {
                     palette.disabled
@@ -1144,7 +1167,7 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, look: &Look, skin: &Skin) {
                 let selected = state & ODS_SELECTED != 0;
                 // An inactive window dims its highlight instead of coloring it.
                 let emphasized = selected && state & ODS_INACTIVE == 0;
-                fill(hdc, &rect, palette.background);
+                skin.fill_background(hdc, &rect);
                 if selected {
                     let (pill, radius) = highlight(
                         &rect,
@@ -1157,16 +1180,17 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, look: &Look, skin: &Skin) {
                         &pill,
                         radius,
                         if emphasized {
-                            palette.accent
+                            palette.selection
                         } else {
-                            palette.hot
+                            palette.inactive_hot
                         },
                     );
                 }
+                // The highlight is a wash of the accent over the background, not
+                // the accent itself, so the label, check mark and arrow keep the
+                // menu's own text color on every theme.
                 let color = if disabled {
                     palette.disabled
-                } else if emphasized {
-                    palette.on_accent
                 } else {
                     palette.text
                 };
