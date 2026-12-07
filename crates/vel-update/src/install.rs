@@ -442,7 +442,8 @@ fn extract(
     fs::create_dir(unpack)?;
     for index in 0..entries.len() {
         let mut item = entries.by_index(index).map_err(zip)?;
-        zip_path(item.name(), platform)?;
+        let name = item.name().map_err(zip)?.into_owned();
+        zip_path(&name, platform)?;
         if item
             .unix_mode()
             .is_some_and(|mode| !matches!(mode & 0o170000, 0 | 0o100000 | 0o040000))
@@ -454,7 +455,7 @@ fn extract(
             .checked_sub(expanded)
             .ok_or_else(|| Error::new(Reason::Staging, "expanded ZIP is too large"))?;
         if platform == Platform::Windows {
-            let output = unpack.join(item.name());
+            let output = unpack.join(&name);
             if item.is_dir() {
                 fs::create_dir_all(output)?;
             } else {

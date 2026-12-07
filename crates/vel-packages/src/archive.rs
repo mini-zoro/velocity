@@ -137,7 +137,7 @@ pub(crate) fn inspect(path: &Path) -> Result<Inventory> {
     let mut total = 0u64;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(invalid)?;
-        let name = entry.name().to_owned();
+        let name = entry.name().map_err(invalid)?.into_owned();
         if name.contains('\\')
             || name.contains('\0')
             || name.contains(':')
@@ -274,8 +274,9 @@ pub(crate) fn normalized(path: &Path, package: &str) -> Result<Option<vel_fileio
     let mut files = Vec::new();
     for i in 0..source.len() {
         let entry = source.by_index(i).map_err(invalid)?;
-        if !entry.is_dir() && !junk(entry.name()) {
-            files.push((i, entry.name().to_owned()));
+        let name = entry.name().map_err(invalid)?;
+        if !entry.is_dir() && !junk(&name) {
+            files.push((i, name.into_owned()));
         }
     }
     if files.is_empty() {
@@ -297,7 +298,11 @@ pub(crate) fn normalized(path: &Path, package: &str) -> Result<Option<vel_fileio
                     .iter()
                     .all(|(_, name)| name.split_once('/').is_some_and(|(part, _)| part == *head))
         });
-    if wrapper.is_none() && !source.file_names().any(junk) {
+    if wrapper.is_none()
+        && !source
+            .file_names()
+            .any(|name| name.is_ok_and(|name| junk(&name)))
+    {
         return Ok(None);
     }
     let mut stage = Stage::new(parent(path), ".velocity-package-", None)?;
