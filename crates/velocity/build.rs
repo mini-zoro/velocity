@@ -39,8 +39,12 @@ fn main() -> io::Result<()> {
     let index = fs::File::create(out.join("startup-syntaxes.bin"))?;
     // Context bodies in this index are already individually compressed and lazy.
     // The build and the legacy runtime loader use exactly the same corpus/linker.
-    if root.is_dir() {
-        let set = vel_syntax::SyntaxSet::load_roots(&[root], &bundled_syntax::INTERNAL_SYNTAXES)
+    let roots: Vec<&Path> = [root, extra_root]
+        .into_iter()
+        .filter(|root| root.is_dir())
+        .collect();
+    if !roots.is_empty() {
+        let set = vel_syntax::SyntaxSet::load_roots(&roots, &bundled_syntax::INTERNAL_SYNTAXES)
             .map_err(io::Error::other)?;
         let mut index = BufWriter::new(index);
         bincode::serialize_into(&mut index, &set).map_err(io::Error::other)?;
