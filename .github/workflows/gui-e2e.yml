@@ -232,7 +232,7 @@ jobs:
         if: always()
         run: scripts/e2e/run.sh summary
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         # Always: a passing run still needs its AX dumps and screenshots to be checked.
         if: always()
         with:
