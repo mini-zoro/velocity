@@ -1,5 +1,6 @@
 //! Unicode input and Win32 pointer messages.
 use super::{Event, Host, WindowHandle, model};
+use crate::menu_view;
 use crate::{
     CursorShape, FrameReason, KeyEvent, KeyState, MouseEvent, MouseKind, ScrollEvent, TextInput,
 };
@@ -53,10 +54,21 @@ impl Host {
         let flags = model::modifiers(&state);
         let alt_graph = model::alt_graph(&state);
         crate::memory_pressure::note_activity();
-        if alt_graph
-            || self.menu_tracking.get()
-            || model::native_menu_key(vk, flags, || self.menu_access_key(vk))
-        {
+        // A self-drawn popup is WS_EX_NOACTIVATE, so every key still arrives
+        // here. The menu claims what Win32's own menu loop used to: the
+        // navigation keys while a popup is open, and the bar's activation keys
+        // (Alt alone, F10, Alt plus a bar access key). Alt+F4 and Alt+Space stay
+        // native, so the window can still be closed and its system menu opened.
+        let system_chord = model::system_menu_chord(vk, flags);
+        if !alt_graph && !system_chord {
+            if self.menu_open() {
+                return self.menu_key(vk, down, scan, &state);
+            }
+            if self.bar_claims(vk, flags) {
+                return self.bar_key(vk, down);
+            }
+        }
+        if alt_graph || self.menu_tracking.get() {
             // Keep the entire key sequence in Win32, including TranslateMessage
             // and its WM_SYSCHAR. A focused sidebar or widget can otherwise
             // swallow a mnemonic even without a matching editor key binding.
@@ -115,6 +127,54 @@ impl Host {
         process_key || flags.command() && !flags.option()
     }
 
+    /// The keys a self-drawn popup owns: arrows, Home and End move the highlight,
+    /// the page keys scroll a menu that is taller than the space it opened in,
+    /// Enter runs the row, Escape closes the menu, and a printable key picks a
+    /// row by its access key. Everything else is swallowed, because a menu is
+    /// modal.
+    fn menu_key(&self, vk: u16, down: bool, scan: u8, state: &[u8; 256]) -> bool {
+        // Alt or F10, which lights the bar, closes its dropdown again.
+        if down && matches!(vk, VK_MENU | VK_F10) && self.bar_menu_open() {
+            self.close_menu();
+            return true;
+        }
+        // With a bar dropdown open, Alt plus another bar item's access key moves
+        // to that item's dropdown without closing the first, which is how the
+        // system's bar switched between menus while one was up.
+        if down
+            && self.bar_menu_open()
+            && model::modifiers(state).option()
+            && let Some(letter) = key_characters(vk, scan, state).chars().next()
+            && let Some(index) = self.bar_index_for_char(letter)
+        {
+            self.open_bar_menu(index, false);
+            return true;
+        }
+        let key = match vk {
+            VK_UP => menu_view::Key::Up,
+            VK_DOWN => menu_view::Key::Down,
+            VK_HOME => menu_view::Key::Home,
+            VK_END => menu_view::Key::End,
+            VK_PRIOR => menu_view::Key::PageUp,
+            VK_NEXT => menu_view::Key::PageDown,
+            VK_LEFT => menu_view::Key::Left,
+            VK_RIGHT => menu_view::Key::Right,
+            VK_RETURN => menu_view::Key::Enter,
+            VK_ESCAPE => menu_view::Key::Escape,
+            _ => {
+                let modifiers = model::modifiers(state);
+                let bare = !(modifiers.command() || modifiers.option() || modifiers.shift());
+                match key_characters(vk, scan, state).chars().next() {
+                    // A chord is never a mnemonic; only the bare letter is.
+                    Some(ch) if down && bare => menu_view::Key::Character(ch),
+                    _ => return true,
+                }
+            }
+        };
+        self.menu_navigate(key, down);
+        true
+    }
+
     pub(super) fn input_message(
         &self,
         hwnd: HWND,
@@ -130,12 +190,72 @@ impl Host {
         {
             return Some(0);
         }
+        // A self-drawn popup tracks modally. The clicks that land on it go to its
+        // own window, so the ones that reach this one are the clicks outside it:
+        // the first of those dismisses the menu, and none of them reach the text.
+        if self.menu_open()
+            && matches!(
+                message,
+                WM_MOUSEMOVE
+                    | WM_LBUTTONDOWN
+                    | WM_LBUTTONDBLCLK
+                    | WM_LBUTTONUP
+                    | WM_RBUTTONDOWN
+                    | WM_RBUTTONDBLCLK
+                    | WM_RBUTTONUP
+                    | WM_MBUTTONDOWN
+                    | WM_MBUTTONDBLCLK
+                    | WM_MBUTTONUP
+                    | WM_XBUTTONDOWN
+                    | WM_XBUTTONDBLCLK
+                    | WM_XBUTTONUP
+                    | WM_MOUSEWHEEL
+                    | WM_MOUSEHWHEEL
+            )
+        {
+            if matches!(
+                message,
+                WM_LBUTTONDOWN
+                    | WM_LBUTTONDBLCLK
+                    | WM_RBUTTONDOWN
+                    | WM_RBUTTONDBLCLK
+                    | WM_MBUTTONDOWN
+                    | WM_MBUTTONDBLCLK
+                    | WM_XBUTTONDOWN
+                    | WM_XBUTTONDBLCLK
+            ) {
+                self.close_menu();
+            }
+            // The wheel follows the focus, which never leaves the editor, so the
+            // popup under the pointer is scrolled from here.
+            if message == WM_MOUSEWHEEL {
+                self.menu_wheeled(wparam, lparam);
+            }
+            return Some(0);
+        }
         match message {
             WM_CHAR | WM_SYSCHAR | WM_IME_CHAR => {
                 if message != WM_IME_CHAR && self.ime.borrow().active {
                     return Some(0);
                 }
                 if message == WM_SYSCHAR && !model::alt_graph(&keyboard_state()) {
+                    // A system character that reaches here is a menu mnemonic:
+                    // the bar's own keys are taken in `offer_key`, before
+                    // TranslateMessage could make this message. Letting
+                    // DefWindowProc see one of them would start the system's menu
+                    // tracking, so a character a bar item answers to opens that
+                    // item's dropdown, and one that belongs to an open menu is
+                    // spent. Anything else is left alone, which keeps Alt plus the
+                    // numeric keypad producing its character.
+                    if let Some(letter) = u32::try_from(wparam).ok().and_then(char::from_u32)
+                        && let Some(index) = self.bar_index_for_char(letter)
+                    {
+                        self.open_bar_menu(index, false);
+                        return Some(0);
+                    }
+                    if self.menu_tracking.get() || self.bar_hot.get().is_some() {
+                        return Some(0);
+                    }
                     return None;
                 }
                 let text = self.chars.borrow_mut().push(wparam as u16);
@@ -452,7 +572,7 @@ impl Host {
         }
     }
 
-    fn text(&self, input: TextInput) {
+    pub(super) fn text(&self, input: TextInput) {
         crate::memory_pressure::note_activity();
         crate::memory_guard::note_input();
         self.enqueue(Event::Text(input));

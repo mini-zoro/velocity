@@ -3,6 +3,7 @@
 mod drag_image;
 mod input;
 mod menu;
+mod menu_window;
 mod model;
 mod shell;
 mod window;
@@ -28,15 +29,12 @@ use windows_sys::Win32::{
     Foundation::{
         CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WPARAM,
     },
-    Graphics::{
-        Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
-        Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT},
-    },
+    Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT},
     System::{
         LibraryLoader::GetModuleHandleW,
         Threading::{
             CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcessId,
-            GetCurrentThreadId, INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS,
+            INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS,
         },
     },
     UI::{
@@ -426,9 +424,18 @@ struct Host {
     menu_entries: RefCell<Vec<MenuEntry>>,
     menu_dirty: Cell<bool>,
     menu_tracking: Cell<bool>,
+    /// The menu bar item that is lit: the one whose dropdown is open, or the one
+    /// Alt or F10 has walked the keyboard to. `None` when the bar is idle, which
+    /// is when the system would paint nothing.
+    bar_hot: Cell<Option<usize>>,
+    /// The bar item bar mode returns to, so Alt reopens the menu that was used
+    /// last rather than always the first.
+    bar_last: Cell<usize>,
     taskbar_busy: Cell<bool>,
     menu: RefCell<Option<menu::MenuBar>>,
-    context_menu: RefCell<Option<menu::ContextMenu>>,
+    /// The chain of self-drawn popups a menu opens, if one is open: the menu, its
+    /// submenus and theirs. Context menus and the bar's dropdowns share it.
+    menu_session: RefCell<Option<menu_window::Session>>,
     context: RefCell<ContextRequest<POINT>>,
     clicks: RefCell<model::Clicks>,
     pressed: Cell<u8>,
@@ -472,9 +479,11 @@ impl Host {
             menu_entries: RefCell::new(Vec::new()),
             menu_dirty: Cell::new(false),
             menu_tracking: Cell::new(false),
+            bar_hot: Cell::new(None),
+            bar_last: Cell::new(0),
             taskbar_busy: Cell::new(false),
             menu: RefCell::new(None),
-            context_menu: RefCell::new(None),
+            menu_session: RefCell::new(None),
             context: RefCell::new(ContextRequest::default()),
             clicks: RefCell::new(model::Clicks::default()),
             pressed: Cell::new(0),
@@ -593,7 +602,7 @@ impl Host {
             return Ok(());
         }
         self.update_menu_bar();
-        self.track_pending_popup();
+        self.open_pending_menu();
         if !self.is_drawable() {
             if self.idle_at.get() <= now {
                 self.idle_at.set(now + IDLE_PERIOD);
@@ -641,6 +650,7 @@ impl Host {
     fn destroy(&self) {
         self.ready.set(false);
         self.closing.set(true);
+        self.close_menu();
         let hwnd = self.hwnd.replace(null_mut());
         if !hwnd.is_null() {
             self.discard_ime(hwnd);
@@ -1110,7 +1120,10 @@ struct Class(HINSTANCE);
 impl Drop for Class {
     fn drop(&mut self) {
         // SAFETY: Session drops (and destroys its HWNDs) before unregistering.
-        unsafe { UnregisterClassW(CLASS, self.0) };
+        unsafe {
+            UnregisterClassW(CLASS, self.0);
+            UnregisterClassW(menu_window::CLASS, self.0);
+        }
     }
 }
 
@@ -1158,6 +1171,9 @@ pub(super) fn run(options: WindowOptions, app: Box<dyn AppHandler>) -> Result<()
             ..Default::default()
         };
         if RegisterClassExW(&class) == 0 {
+            return Err(win_error("RegisterClassExW"));
+        }
+        if !menu_window::register(instance) {
             return Err(win_error("RegisterClassExW"));
         }
         Class(instance)
@@ -1268,6 +1284,9 @@ unsafe extern "system" fn window_proc(
         if message == WM_NCDESTROY {
             host.hwnd.set(null_mut());
             host.visible.set(false);
+            // Owned windows are destroyed with their owner; taking the session now
+            // keeps a dead HWND from being kept until the host is dropped.
+            host.menu_session.take();
             // Normal teardown has already dropped the app. An unexpected
             // destruction can no longer present; stop before another frame.
             if !host.closing.replace(true)
@@ -1328,11 +1347,15 @@ impl Host {
             }
             WM_SIZE => {
                 self.minimized.set(wparam == SIZE_MINIMIZED as usize);
+                // A popup is anchored to a point on this window; moving or
+                // resizing the window would leave it floating away from it.
+                self.close_menu();
                 if !self.minimized.get() {
                     self.sync_geometry(true);
                 }
             }
             WM_MOVE => {
+                self.close_menu();
                 self.sync_geometry(true);
                 self.enqueue(Event::Moved);
             }
@@ -1341,6 +1364,7 @@ impl Host {
                 self.sync_geometry(true);
             }
             WM_DPICHANGED => {
+                self.close_menu();
                 self.dpi_changed(wparam, lparam);
             }
             WM_GETMINMAXINFO => {
@@ -1348,6 +1372,7 @@ impl Host {
                 return None;
             }
             WM_ENTERSIZEMOVE => {
+                self.close_menu();
                 self.sizing.set(true);
                 // SAFETY: A window-owned timer, removed on WM_EXITSIZEMOVE or HWND destruction.
                 unsafe { SetTimer(hwnd, SIZING_TIMER, 16, None) };
@@ -1368,6 +1393,12 @@ impl Host {
                     runtime.stop.set(true);
                 }
             }
+            // The hover timer a popup sets on this window: the pointer has rested
+            // on a submenu row for the shell's menu delay.
+            WM_TIMER if wparam == menu_window::HOVER_TIMER => {
+                self.menu_hover_timeout();
+                return Some(0);
+            }
             WM_SHOWWINDOW => {
                 self.visible.set(wparam != 0);
                 if wparam != 0 {
@@ -1379,6 +1410,12 @@ impl Host {
                 PROMPT_FOREGROUND_SINCE.set(Some(Instant::now()));
                 memory_guard::became_foreground();
             }
+            WM_ACTIVATEAPP => {
+                // Another application took the foreground: an owned popup would
+                // otherwise float over it, and the editor behind it is inactive.
+                self.close_menu();
+                return None;
+            }
             WM_ACTIVATE | WM_SETFOCUS => {
                 if self.is_drawable()
                     && (message == WM_SETFOCUS || wparam as u16 != WA_INACTIVE as u16)
@@ -1389,12 +1426,16 @@ impl Host {
                 self.request(FrameReason::Resize);
             }
             WM_KILLFOCUS => {
+                self.close_menu();
                 self.discard_ime(hwnd);
                 self.context.borrow_mut().cancel();
                 self.enqueue(Event::FocusLost);
                 self.request(FrameReason::Resize);
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE => {
+                // The skin a popup was painted with is stale after a theme or
+                // system color change, so it is dismissed and rebuilt on next use.
+                self.close_menu();
                 self.appearance_changed();
                 self.enqueue(Event::Preferences);
                 return None;
@@ -1444,29 +1485,70 @@ impl Host {
                 // SAFETY: Default frame painting with the original arguments.
                 let result = unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
                 self.paint_menu_bar_edge(hwnd);
+                // The system's own menu loop used to light the item it was
+                // tracking through ODS_HOTLIGHT. It no longer runs, so the one
+                // lit item is painted here, after the frame it sits on.
+                self.paint_hot_bar_item(hwnd);
                 return Some(result);
             }
-            WM_ENTERMENULOOP => {
-                self.menu_tracking.set(true);
-                // Windows creates a popup window on first use and keeps it, so this
-                // usually rounds a cached window just before it is shown; when none
-                // exists yet, the WM_INITMENUPOPUP call below covers it.
-                round_menu_windows();
+            // The bar's tracking is ours, so the messages that used to start the
+            // system's modal menu loop are taken here and never reach
+            // DefWindowProc: a click on a title (the non-client band hit-tests as
+            // HTMENU), a move along it, and the bar's own keys.
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wparam == HTMENU as usize => {
+                self.bar_clicked();
+                return Some(0);
             }
-            WM_EXITMENULOOP => self.menu_tracking.set(false),
-            WM_INITMENUPOPUP => {
-                if (lparam >> 16) & 0xffff == 0 {
-                    self.refresh_popup(wparam as HMENU);
-                }
-                // Every popup announces itself here after its window is created, which
-                // is the point where its corners can actually be rounded.
-                round_menu_windows();
-                return None;
+            WM_NCLBUTTONUP if wparam == HTMENU as usize => {
+                // The release of the press that opens a dropdown: the popup holds
+                // the capture by then, so reaching here means no menu opened and
+                // the click is simply spent.
+                return Some(0);
             }
-            WM_COMMAND if lparam == 0 && (wparam >> 16) & 0xffff == 0 => {
-                if let Some(action) = self.menu_action(wparam as u16) {
-                    self.enqueue(Event::Named(action));
+            WM_NCMOUSEMOVE if wparam == HTMENU as usize => {
+                self.bar_moved();
+                return Some(0);
+            }
+            WM_NCMOUSELEAVE => {
+                self.bar_left();
+                return Some(0);
+            }
+            // A press anywhere else on the frame — the caption, the buttons — is
+            // the click outside a menu that dismisses it. The system's loop used
+            // to eat that press, so the frame does not start a drag or press a
+            // button on the way; the release that follows has no press behind it
+            // and is inert.
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCRBUTTONDBLCLK
+            | WM_NCMBUTTONDOWN | WM_NCMBUTTONDBLCLK
+                if self.menu_open() =>
+            {
+                self.close_menu();
+                return Some(0);
+            }
+            WM_SYSCOMMAND if (wparam & 0xfff0) == SC_KEYMENU as usize && lparam != ' ' as isize => {
+                self.bar_key_menu(lparam as u16);
+                return Some(0);
+            }
+            // The system's menu loop also used to set this flag. Ours owns it now
+            // and sets it in `open_bar_menu`/`open_pending_menu`, so the only loop
+            // that can still start here is the system menu's own, which Alt+Space
+            // keeps.
+            WM_ENTERMENULOOP => self.menu_tracking.set(true),
+            WM_EXITMENULOOP => {
+                if !self.menu_open() {
+                    self.menu_tracking.set(false);
                 }
+            }
+            // A dropdown's HMENU is refilled where the dropdown opens, so nothing
+            // fills it in `WM_INITMENUPOPUP`, and `WM_COMMAND` lost its last
+            // producer when the tracking loop went: there is no accelerator table,
+            // and no other window sends this one a command. `run_menu_action` is
+            // still the dispatcher for what the popup and the app enqueue.
+            _ if message == menu_window::state_message() && message != 0 => {
+                // The bar's own answer for the desktop harness: the lit item plus
+                // one, or zero when the bar is idle. It cannot see which item is
+                // lit any other way, because a self-drawn bar keeps no MF_HILITE.
+                return Some(self.bar_hot.get().map_or(0, |index| index + 1) as LRESULT);
             }
             _ if self
                 .runtime
@@ -1484,59 +1566,6 @@ impl Host {
 
 fn win_error(call: &str) -> String {
     format!("{call}: {}", io::Error::last_os_error())
-}
-
-/// The class name Windows gives every popup menu window. The app never creates one, so
-/// a menu's handle is only reachable by enumerating this thread while it is open.
-const MENU_WINDOW_CLASS: &str = "#32768";
-
-/// Asks DWM for rounded corners on this thread's popup menu windows.
-///
-/// A popup menu is a system-owned window that exists only while the modal tracking loop
-/// runs, so enumeration is the only way to reach it. DWM rounds the panel outside its
-/// window rectangle, which keeps every click that lands on the menu with the menu; a
-/// `SetWindowRgn` clip would instead let clicks at the corners fall through to the
-/// editor behind it. Neither a missing popup (WM_ENTERMENULOOP arrives before the first
-/// popup exists) nor a rejected DWM call is reported, because a square menu is still a
-/// working menu.
-fn round_menu_windows() {
-    let class = wide(MENU_WINDOW_CLASS);
-    // SAFETY: `class` outlives the enumeration, and the callback only reads it.
-    unsafe {
-        EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(round_menu_window),
-            (&class as *const Vec<u16>) as LPARAM,
-        );
-    }
-}
-
-/// Rounds one enumerated window when it is a popup menu and ignores every other window
-/// of the thread.
-unsafe extern "system" fn round_menu_window(hwnd: HWND, data: LPARAM) -> i32 {
-    // SAFETY: round_menu_windows passes the class name it keeps alive for this call.
-    let wanted = unsafe { &*(data as *const Vec<u16>) };
-    let mut class = [0u16; 16];
-    // SAFETY: `class` is writable for its whole length and `hwnd` stays live for the call.
-    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
-    let len = len.max(0) as usize;
-    // A failed lookup returns zero and a truncated name fails the length test, so an
-    // unknown window is left exactly as it was.
-    if len == 0 || len >= wanted.len() || class[..len] != wanted[..len] {
-        return 1;
-    }
-    let corner = DWMWCP_ROUND;
-    // SAFETY: The corner preference is one 32-bit attribute value; builds without DWM
-    // corner support reject the call and keep square corners.
-    unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            (&corner as *const i32).cast(),
-            std::mem::size_of::<i32>() as u32,
-        );
-    }
-    1
 }
 
 /// The Windows accent color (Settings › Personalization › Colors), stored by DWM as

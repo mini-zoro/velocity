@@ -188,17 +188,19 @@ function Read-MenuLanguage([IntPtr] $Window, [string] $Language, $Result) {
             try {
                 $opened = Open-TopMenu $Window $i $key
                 Save-Evidence $Window "$Language-$($fixture.enMenus[$i].ToLowerInvariant())" @($opened.Popup)
-                $uiaError = ''
-                try {
-                    $uia = @(Get-PopupItems $Window $opened.Popup $i | ForEach-Object {
-                        [ordered]@{ name=$_.Current.Name; access=$_.Current.AccessKey;
-                            accelerator=$_.Current.AcceleratorKey; enabled=$_.Current.IsEnabled }
-                    })
-                } catch { $uia = @(); $uiaError = $_.Exception.Message }
+                # The dropdown is the app's own window now, so the check must see
+                # that window and read a row from it; a list that came back empty
+                # would otherwise pass while being blind.
+                Assert-That ($opened.Popup -ne [IntPtr]::Zero) "$caption opened no popup window"
+                Assert-That (([VelocityDesktop.Native]::Class($opened.Popup)) -ceq 'VelocityMenuWindow') "$caption opened a foreign window"
+                $items = @(Get-PopupItems $Window $opened.Popup $i | ForEach-Object {
+                    [ordered]@{ name=$_.name; access=$_.access; accelerator=$_.accelerator; enabled=$_.enabled }
+                })
+                Assert-That ($items.Count -gt 0) "The $caption popup exposed no items"
                 $bar = [VelocityDesktop.Native]::MenuBar($Window)
                 $top = [VelocityDesktop.Native]::MenuLabel($bar, $i)
                 $native = @(Read-NativeMenuTree ([VelocityDesktop.Native]::GetSubMenu($bar, $i)))
-                $Result.menus[$key] = [ordered]@{ title=$top; opened_by=$opened.Source; uia=$uia; uia_error=$uiaError; native=$native }
+                $Result.menus[$key] = [ordered]@{ title=$top; opened_by=$opened.Source; items=$items; native=$native }
                 Assert-That ((Get-MenuCaption $top) -ceq $caption -and $top -match "&$key") "Native mnemonic or caption differs: $top"
                 $nativeLabels = @($native | ForEach-Object { $_.caption } | Where-Object { $_ })
                 Assert-That ($nativeLabels.Count -gt 0) "No native labels for $caption"

@@ -33,6 +33,8 @@ mod memory_guard;
 pub mod memory_pressure;
 #[cfg(any(windows, test))]
 mod menu_skin;
+#[cfg(any(windows, test))]
+mod menu_view;
 pub mod metrics;
 #[cfg(target_os = "macos")]
 pub use macos::WindowHandle;

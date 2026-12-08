@@ -26,12 +26,6 @@ namespace VelocityDesktop {
             public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
             public Rect CaretRect;
         }
-        [StructLayout(LayoutKind.Sequential)] struct MenuBarInfo {
-            public uint Size;
-            public Rect Bounds;
-            public IntPtr Menu, Popup;
-            public uint Flags;
-        }
         [StructLayout(LayoutKind.Sequential)] struct Mouse {
             public int X, Y;
             public uint Data, Flags, Time;
@@ -90,12 +84,12 @@ namespace VelocityDesktop {
         [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp, uint flags, uint ms, out UIntPtr result);
         [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW", ExactSpelling=true)]
         static extern IntPtr GetTextMessage(IntPtr hwnd, uint msg, IntPtr wp, StringBuilder lp, uint flags, uint ms, out UIntPtr result);
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern uint RegisterWindowMessageW(string name);
         [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint count, Input[] input, int size);
         [DllImport("user32.dll")] static extern uint MapVirtualKeyW(uint vk, uint mode);
         [DllImport("user32.dll", SetLastError=true)] static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
         [DllImport("user32.dll")] static extern IntPtr GetMenu(IntPtr hwnd);
-        [DllImport("user32.dll")] static extern bool GetMenuBarInfo(IntPtr hwnd, int objectId, int itemId, ref MenuBarInfo info);
         [DllImport("user32.dll")] static extern bool GetMenuItemRect(IntPtr hwnd, IntPtr menu, uint index, out Rect rect);
         [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr menu, uint index, uint flags);
         [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
@@ -126,10 +120,13 @@ namespace VelocityDesktop {
             }, IntPtr.Zero);
             return list.ToArray();
         }
+        // The app draws its own menus now, so a popup is one of its own windows on
+        // the editor's thread rather than the system's "#32768".
+        const string MenuWindowClass = "VelocityMenuWindow";
         public static IntPtr[] Menus(IntPtr owner) {
             var list = new List<IntPtr>();
             EnumThreadWindows(ThreadOf(owner), delegate(IntPtr h, IntPtr _) {
-                if (IsWindowVisible(h) && Class(h) == "#32768") list.Add(h);
+                if (IsWindowVisible(h) && Class(h) == MenuWindowClass) list.Add(h);
                 return true;
             }, IntPtr.Zero);
             return list.ToArray();
@@ -147,10 +144,28 @@ namespace VelocityDesktop {
                 if (attached) AttachThreadInput(here, active, false);
             }
         }
+        static uint _menuStateMessage;
+        static uint MenuStateMessage() {
+            if (_menuStateMessage == 0) _menuStateMessage = RegisterWindowMessageW("VelocityMenuState");
+            return _menuStateMessage;
+        }
+        // How the app answers "what is lit": one past the index of the highlighted
+        // row of a popup, or of the highlighted bar item of the editor, so zero
+        // means nothing is lit. Asked of the window rather than read from the
+        // HMENU, because a self-drawn menu keeps no MF_HILITE and publishes no UI
+        // Automation.
+        public static int MenuState(IntPtr hwnd) {
+            uint message = MenuStateMessage();
+            if (message == 0 || hwnd == IntPtr.Zero) return 0;
+            UIntPtr result;
+            return SendMessageTimeoutW(hwnd, message, IntPtr.Zero, IntPtr.Zero, 2, 250, out result) == IntPtr.Zero
+                ? 0 : (int)result.ToUInt64();
+        }
+        // A menu is open while one of the app's popups exists, and the bar is in
+        // menu mode while it reports a lit item — which is what Alt alone leaves
+        // behind before any dropdown opens.
         public static bool InMenu(IntPtr hwnd) {
-            var info = new GuiThread { Size = (uint)Marshal.SizeOf(typeof(GuiThread)) };
-            uint thread = ThreadOf(hwnd);
-            return thread != 0 && GetGUIThreadInfo(thread, ref info) && info.MenuOwner == hwnd && (info.Flags & 4) != 0;
+            return Menus(hwnd).Length != 0 || MenuState(hwnd) != 0;
         }
         public static bool OwnedBy(IntPtr popup, IntPtr owner) { return GetAncestor(popup, 3) == owner; }
         public static IntPtr FilenameFocus(IntPtr dialog) {
@@ -169,17 +184,16 @@ namespace VelocityDesktop {
             return SendMessageTimeoutW(hwnd, 0, IntPtr.Zero, IntPtr.Zero, 2, 250, out ignored) != IntPtr.Zero;
         }
         public static IntPtr MenuBar(IntPtr hwnd) { return GetMenu(hwnd); }
+        // The bar's HMENU stays attached, so its captions still come from Win32;
+        // the popup is the app's own window, and it names itself with the caption
+        // of the bar item it belongs to, which is the only state another process
+        // can read from it.
         public static IntPtr MenuPopup(IntPtr hwnd, int index) {
-            var info = new MenuBarInfo { Size = (uint)Marshal.SizeOf(typeof(MenuBarInfo)) };
-            if (GetMenuBarInfo(hwnd, -3, index + 1, ref info) && info.Popup != IntPtr.Zero && IsWindowVisible(info.Popup))
-                return info.Popup;
-            // Some builds do not expose the popup HWND through GetMenuBarInfo.
-            // Compare the displayed submenu's item geometry with the actual popup.
-            IntPtr branch = GetSubMenu(GetMenu(hwnd), index);
-            Rectangle row = MenuItemArea(IntPtr.Zero, branch, 0);
-            if (!row.IsEmpty)
-                foreach (IntPtr popup in Menus(hwnd))
-                    if (Outer(popup).Contains(row.Location)) return popup;
+            IntPtr bar = GetMenu(hwnd);
+            if (bar == IntPtr.Zero || index < 0 || index >= GetMenuItemCount(bar)) return IntPtr.Zero;
+            string caption = Caption(MenuLabel(bar, (uint)index));
+            foreach (IntPtr popup in Menus(hwnd))
+                if (Title(popup) == caption) return popup;
             return IntPtr.Zero;
         }
         public static Rectangle MenuItemArea(IntPtr hwnd, IntPtr menu, uint index) {
@@ -187,11 +201,12 @@ namespace VelocityDesktop {
             return menu != IntPtr.Zero && GetMenuItemRect(hwnd, menu, index, out rect) ? rect.Area : Rectangle.Empty;
         }
         public static bool MenuItemEnabled(IntPtr menu, uint index) { return (GetMenuState(menu, index, 0x400) & 3) == 0; }
-        public static int HighlightedMenuRow(IntPtr menu) {
-            int count = GetMenuItemCount(menu);
-            for (int i = 0; i < count; ++i) {
-                uint state = GetMenuState(menu, (uint)i, 0x400); // MF_BYPOSITION
-                if (state != uint.MaxValue && (state & 0x80) != 0) return i; // MF_HILITE
+        public static int HighlightedMenuRow(IntPtr owner) {
+            // The deepest popup that reports a lit row is the one the keyboard is
+            // pointing at; a menu opens with nothing lit.
+            foreach (IntPtr popup in Menus(owner)) {
+                int state = MenuState(popup);
+                if (state > 0) return state - 1;
             }
             return -1;
         }
@@ -199,6 +214,20 @@ namespace VelocityDesktop {
             var value = new StringBuilder(1024);
             GetMenuString(menu, index, value, value.Capacity, 0x400);
             return value.ToString();
+        }
+        // The caption an item is shown by: the access-key marker and the shortcut
+        // column taken back off, and the " (&X)" suffix a caption with no markable
+        // letter carries dropped, which is the form the model and the popup's
+        // title use.
+        public static string Caption(string raw) {
+            int tab = raw.IndexOf('\t');
+            if (tab >= 0) raw = raw.Substring(0, tab);
+            raw = raw.Replace("&&", "\u0001").Replace("&", "").Replace("\u0001", "&");
+            if (raw.EndsWith(")")) {
+                int paren = raw.LastIndexOf('(');
+                if (paren > 0 && raw.Length - paren == 3 && char.IsUpper(raw[paren + 1])) raw = raw.Substring(0, paren);
+            }
+            return raw.Trim();
         }
         static string DesktopName(IntPtr desktop) {
             int needed;
@@ -389,17 +418,27 @@ function Get-TopMenus([IntPtr] $Window) {
 }
 
 function Get-PopupItems([IntPtr] $Window, [IntPtr] $Popup, [int] $Index) {
-    try {
-        $root = [AutomationElement]::FromHandle($Popup)
-        $items = @(Get-Elements $root MenuItem -Children)
-        if (-not $items.Count) { $items = @(Get-Elements $root MenuItem) }
-        if ($items.Count) { return $items }
-        # The Win32 accessibility proxy can nest the popup under the expanded menu item.
-        $top = @(Get-TopMenus $Window)
-        if ($Index -lt $top.Count) {
-            Get-Elements $top[$Index] MenuItem -Children | Where-Object { -not $_.Current.IsOffscreen }
+    # The app draws its own popup windows and publishes no UI Automation for
+    # them, so the rows are read from the HMENU projection it keeps in step with
+    # the model when a menu opens. The popup handle is taken so a caller cannot
+    # ask for rows of a menu that is not there.
+    if ($Popup -eq [IntPtr]::Zero) { throw 'No popup window to read menu rows from' }
+    $bar = [VelocityDesktop.Native]::MenuBar($Window)
+    if ($bar -eq [IntPtr]::Zero) { return }
+    $menu = [VelocityDesktop.Native]::GetSubMenu($bar, $Index)
+    if ($menu -eq [IntPtr]::Zero) { return }
+    for ($row = 0; $row -lt [VelocityDesktop.Native]::GetMenuItemCount($menu); $row++) {
+        $raw = [VelocityDesktop.Native]::MenuLabel($menu, $row)
+        $parts = $raw -split "`t", 2
+        # The marker is the ampersand that is not escaped as "&&".
+        $access = if ($parts[0] -match '(?<!&)&([^&])') { $Matches[1] } else { '' }
+        [pscustomobject]@{
+            name = (Get-MenuCaption $raw)
+            access = $access
+            accelerator = $(if ($parts.Count -eq 2) { $parts[1] } else { '' })
+            enabled = [VelocityDesktop.Native]::MenuItemEnabled($menu, $row)
         }
-    } catch [ElementNotAvailableException], [System.Runtime.InteropServices.COMException] { return }
+    }
 }
 
 function Get-MenuCaption([string] $Label) {

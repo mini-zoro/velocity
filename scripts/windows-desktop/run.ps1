@@ -332,19 +332,20 @@ function Click-Rectangle([Drawing.Rectangle] $Area) {
 }
 
 function Select-NativeMenuRow([IntPtr] $Window, [IntPtr] $Menu, [int] $Row) {
-    # Up/Down skip separators. Observe the native highlight after each key so
-    # neither pointer hover nor the starting selection can choose the wrong row.
-    $current = [VelocityDesktop.Native]::HighlightedMenuRow($Menu)
+    # Up/Down skip separators. Observe the highlight the app publishes after
+    # each key so neither pointer hover nor the starting selection can choose
+    # the wrong row.
+    $current = [VelocityDesktop.Native]::HighlightedMenuRow($Window)
     for ($moves = 0; $current -ne $Row -and $moves -lt [VelocityDesktop.Native]::GetMenuItemCount($Menu); $moves++) {
         Assert-That ([VelocityDesktop.Native]::InMenu($Window)) 'Menu closed during keyboard selection'
         Send-Key $Window Down
-        $next = Wait-Until 'next highlighted native menu item' {
-            $selected = [VelocityDesktop.Native]::HighlightedMenuRow($Menu)
+        $next = Wait-Until 'next highlighted menu item' {
+            $selected = [VelocityDesktop.Native]::HighlightedMenuRow($Window)
             if ($selected -ge 0 -and $selected -ne $current) { $selected + 1 }
         } 2
         $current = $next - 1
     }
-    Assert-That ($current -eq $Row) "Native menu navigation did not highlight row $Row"
+    Assert-That ($current -eq $Row) "Menu navigation did not highlight row $Row"
     Send-Key $Window Enter
 }
 
@@ -362,23 +363,12 @@ function Invoke-Menu([IntPtr] $Window, [string] $AccessKey, [string] $CaptionPat
         for ($row = 0; $row -lt [VelocityDesktop.Native]::GetMenuItemCount($sub); $row++) {
             if ((Get-MenuCaption ([VelocityDesktop.Native]::MenuLabel($sub, $row))) -notmatch $CaptionPattern) { continue }
             Assert-That ([VelocityDesktop.Native]::MenuItemEnabled($sub, $row)) "Menu item disabled: $CaptionPattern"
-            $area = $null
-            try {
-                $area = Wait-Until "visible rectangle for native menu item $CaptionPattern" {
-                    $popup = [VelocityDesktop.Native]::MenuPopup($Window, $index)
-                    if ($popup -eq [IntPtr]::Zero) { return }
-                    $visible = [Drawing.Rectangle]::Intersect([VelocityDesktop.Native]::Outer($popup), [VelocityDesktop.Native]::DesktopBounds())
-                    foreach ($owner in @($popup, [IntPtr]::Zero)) {
-                        $rect = [VelocityDesktop.Native]::MenuItemArea($owner, $sub, $row)
-                        if (-not $rect.IsEmpty -and $visible.Contains($rect)) { return $rect }
-                    }
-                } 2
-            } catch {
-                $ctx.Check.metrics["menu_row_$row"] = 'keyboard fallback'
-            }
-            if ($null -ne $area) { Click-Rectangle $area }
-            else { Select-NativeMenuRow $Window $sub $row }
-            $null = Wait-Until 'native popup closes after selection' { -not [VelocityDesktop.Native]::InMenu($Window) }
+            # The dropdown is our own window rather than a system menu, so the
+            # system has no item rectangles to hand back and GetMenuItemRect
+            # on this HMENU answers nothing. Choose the row with the keyboard,
+            # which is also how a keyboard user would.
+            Select-NativeMenuRow $Window $sub $row
+            $null = Wait-Until 'popup closes after selection' { -not [VelocityDesktop.Native]::InMenu($Window) }
             return
         }
         throw "Missing native menu item: $CaptionPattern ($($opened.Source))"
