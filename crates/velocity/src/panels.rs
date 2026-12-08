@@ -608,6 +608,18 @@ pub struct SideRow {
     pub depth: usize,
     pub directory: bool,
 }
+#[derive(Clone, Copy, Debug)]
+struct RowMotion {
+    from: f64,
+    clipped: bool,
+    top: [f64; 2],
+    bot: [[f64; 2]; 2],
+}
+#[derive(Clone, Debug)]
+struct TreeMotion {
+    start: usize,
+    rows: Vec<RowMotion>,
+}
 #[derive(Debug)]
 enum Local {
     Words(u64, Vec<(String, usize)>),
@@ -704,7 +716,7 @@ pub struct Panels {
     side_open: Option<usize>,
     pub side_scroll: Scroll,
     pub side_rows: Vec<SideRow>,
-    tree_motion: Option<(Instant, BTreeMap<PathBuf, f64>)>,
+    tree_motion: Option<(Instant, TreeMotion)>,
     pub primary_click: bool,
     pub alternate_click: bool,
     pub build_results: Vec<(usize, FileLocation)>,
@@ -1536,25 +1548,70 @@ impl Panels {
             });
         }
     }
-    fn tree_row_position(&self, index: usize, now: Instant) -> f64 {
-        let target = index as f64;
-        let Some((started, positions)) = &self.tree_motion else {
-            return target;
-        };
-        let row = &self.side_rows[index];
-        let from = positions
-            .get(&row.path)
-            .copied()
-            .or_else(|| {
-                row.path
-                    .ancestors()
-                    .skip(1)
-                    .find_map(|p| positions.get(p).copied())
-            })
-            .unwrap_or(target);
-        let t = (now.saturating_duration_since(*started).as_secs_f64() / 0.14).clamp(0., 1.);
-        from + (target - from) * (1. - (1. - t).powi(3))
+    const TREE_MOTION_SECS: f64 = 0.14;
+
+    pub(crate) fn animating(&self) -> bool {
+        self.tree_motion.is_some()
     }
+
+    fn tree_animation_allowed(&self, workspace: &Workspace) -> bool {
+        workspace
+            .editor()
+            .settings
+            .bool("tree_animation_enabled", true)
+            && workspace.editor().settings.bool("animation_enabled", true)
+            && !workspace.themes.ui.borrow().reduce_motion()
+    }
+
+    fn tree_motion_ease(&self, now: Instant) -> Option<f64> {
+        let (started, _) = self.tree_motion.as_ref()?;
+        let elapsed = now.saturating_duration_since(*started).as_secs_f64();
+        if elapsed >= Self::TREE_MOTION_SECS {
+            return None;
+        }
+        let t = (elapsed / Self::TREE_MOTION_SECS).clamp(1e-3, 1.);
+        Some(1. - (1. - t).powi(3))
+    }
+
+    fn tree_row_frame(&self, index: usize, ease: Option<f64>) -> (f64, Option<(f64, f64)>) {
+        let target = index as f64;
+        let (Some(ease), Some((_, motion))) = (ease, &self.tree_motion) else {
+            return (target, None);
+        };
+        let Some(row) = index
+            .checked_sub(motion.start)
+            .and_then(|i| motion.rows.get(i))
+        else {
+            return (target, None);
+        };
+        let pos = row.from + (target - row.from) * ease;
+        let clip = row.clipped.then(|| {
+            let top = row.top[0] + (row.top[1] - row.top[0]) * ease;
+            let b0 = row.bot[0][0] + (row.bot[0][1] - row.bot[0][0]) * ease;
+            let b1 = row.bot[1][0] + (row.bot[1][1] - row.bot[1][0]) * ease;
+            (top, b0.min(b1))
+        });
+        (pos, clip)
+    }
+
+    #[cfg(test)]
+    fn tree_row_position(&self, index: usize, now: Instant) -> f64 {
+        self.tree_row_frame(index, self.tree_motion_ease(now)).0
+    }
+
+    fn tree_visible_indices(&self, visible: Range<usize>, base: usize) -> Range<usize> {
+        let len = self.side_rows.len();
+        let vis_start = visible.start.saturating_sub(base).min(len);
+        let vis_end = visible.end.saturating_sub(base).min(len);
+        if let Some((_, motion)) = &self.tree_motion {
+            let m_start = motion.start.min(len);
+            let m_end = (motion.start + motion.rows.len()).min(len);
+            vis_start.min(m_start)..vis_end.max(m_end)
+        } else {
+            vis_start..vis_end
+        }
+    }
+
     fn visible_open_files(&self, workspace: &Workspace) -> usize {
         if self.open_files_visible {
             open_file_count(workspace)
@@ -1579,18 +1636,32 @@ impl Panels {
             .iter()
             .position(|r| r.path == path)
             .expect("visible sidebar row");
+        let (pos, clip) = self.tree_row_frame(index, self.tree_motion_ease(Instant::now()));
+        let mid = match clip {
+            Some((ct, cb)) => {
+                let y0 = pos.max(ct);
+                let y1 = (pos + 1.).min(cb);
+                if y1 > y0 { (y0 + y1) * 0.5 } else { pos + 0.5 }
+            }
+            None => pos + 0.5,
+        };
         Point {
             x: self.side_bounds.x + 8.,
             y: self.side_bounds.y
-                + (self.folder_row_base(workspace) as f64
-                    + self.tree_row_position(index, Instant::now())
-                    + 0.5)
-                    * 24.
-                    * self.ui_scale
+                + (self.folder_row_base(workspace) as f64 + mid) * 24. * self.ui_scale
                 - self.side_scroll.offset,
         }
     }
     fn rebuild_side(&mut self, workspace: &Workspace) {
+        #[derive(Clone, Copy)]
+        struct OldRow {
+            old_index: usize,
+            pos: f64,
+            next_pos: f64,
+            had_children: bool,
+            clip_bot: Option<[f64; 2]>,
+            new_index: Option<usize>,
+        }
         fn visit(
             rows: &mut Vec<SideRow>,
             children: &HashMap<PathBuf, Vec<Entry>>,
@@ -1624,28 +1695,59 @@ impl Panels {
             }
         }
         let now = Instant::now();
+        let row_h = 24. * self.ui_scale;
+        self.side_scroll.row_height = row_h;
         let old_len = self.side_rows.len();
-        let animate = workspace
-            .editor()
-            .settings
-            .bool("tree_animation_enabled", true)
-            && workspace.editor().settings.bool("animation_enabled", true)
-            && !workspace.themes.ui.borrow().reduce_motion();
-        let in_view = self.side_scroll.visible();
+        let animate = self.tree_animation_allowed(workspace);
         let first_folder = self.folder_row_base(workspace);
-        let first = in_view.start.saturating_sub(first_folder).min(old_len);
-        let last = in_view.end.saturating_sub(first_folder).min(old_len);
-        let old_rows = if animate {
-            (first..last)
-                .map(|i| {
-                    (
-                        self.side_rows[i].path.clone(),
-                        self.tree_row_position(i, now),
-                    )
-                })
-                .collect::<BTreeMap<_, _>>()
+        let old_offset = self.side_scroll.offset;
+        let old_in_view = self.side_scroll.visible();
+        let span = (old_in_view.end - old_in_view.start).max(32);
+        let old_first = old_in_view.start.saturating_sub(first_folder).min(old_len);
+        let old_last = old_in_view.end.saturating_sub(first_folder).min(old_len);
+        let old_ease = self.tree_motion_ease(now);
+        let mut old_map = if animate && old_len > 0 {
+            let snap_start = old_first.saturating_sub(span * 2);
+            let snap_end = (old_last + span * 2).min(old_len);
+            let mut map = HashMap::with_capacity(snap_end.saturating_sub(snap_start));
+            for i in snap_start..snap_end {
+                let (pos, clip) = self.tree_row_frame(i, old_ease);
+                let next_pos = if i + 1 < old_len {
+                    self.tree_row_frame(i + 1, old_ease).0
+                } else {
+                    pos + 1.
+                };
+                let had_children = self
+                    .side_rows
+                    .get(i + 1)
+                    .is_some_and(|next| next.depth > self.side_rows[i].depth);
+                let clip_bot = clip.and_then(|(_, cb)| {
+                    if cb < pos + 1. - 1e-6 {
+                        let prev_to = self
+                            .tree_motion
+                            .as_ref()
+                            .and_then(|(_, m)| i.checked_sub(m.start).and_then(|k| m.rows.get(k)))
+                            .map_or(cb, |r| r.bot[0][1].min(r.bot[1][1]));
+                        Some([cb, prev_to])
+                    } else {
+                        None
+                    }
+                });
+                map.insert(
+                    self.side_rows[i].path.clone(),
+                    OldRow {
+                        old_index: i,
+                        pos,
+                        next_pos,
+                        had_children,
+                        clip_bot,
+                        new_index: None,
+                    },
+                );
+            }
+            map
         } else {
-            BTreeMap::new()
+            HashMap::new()
         };
         self.side_rows.clear();
         for (i, folder) in workspace.folders.iter().enumerate() {
@@ -1659,31 +1761,14 @@ impl Panels {
                 true,
             );
         }
-        // A new event starts from the current drawn positions, so repeated expand/collapse
-        // gestures converge without jumping or accumulating offsets.
-        // https://sublime-text-unofficial-documentation.readthedocs.io/en/latest/reference/settings.html#visual-settings
-        let changed_rows = old_len != self.side_rows.len()
-            || self
-                .side_rows
-                .iter()
-                .enumerate()
-                .skip(first)
-                .take(last.saturating_sub(first))
-                .any(|(i, row)| old_rows.get(&row.path) != Some(&(i as f64)));
-        if animate && !old_rows.is_empty() && changed_rows {
-            self.tree_motion = Some((now, old_rows));
-        } else if !changed_rows { /* retain an active transition */
-        } else {
-            self.tree_motion = None;
-        }
         self.expire_message(now);
-        self.side_scroll.rows = self.folder_row_base(workspace) + self.side_rows.len();
-        self.side_scroll.row_height = 24. * self.ui_scale;
+        let new_len = self.side_rows.len();
+        self.side_scroll.rows = first_folder + new_len;
         self.side_selected = self.side_selection.as_ref().map_or(0, |path| {
             self.side_rows
                 .iter()
                 .position(|row| &row.path == path)
-                .unwrap_or(self.side_rows.len())
+                .unwrap_or(new_len)
         });
         if let Some(index) = self
             .sidebar_reveal
@@ -1692,10 +1777,224 @@ impl Panels {
         {
             self.select_side(index);
             self.side_open = None;
-            self.side_scroll
-                .reveal(self.folder_row_base(workspace) + index);
+            self.side_scroll.reveal(first_folder + index);
             self.sidebar_reveal = None;
+        } else if !self.startup_index_pending
+            && self.loading.is_empty()
+            && self.directory_pending.is_empty()
+            && self.side_scroll.viewport >= row_h
+        {
+            self.side_scroll.scroll(0.);
         }
+        // A new event starts from the current drawn positions, while newly expanded subtrees
+        // wipe open in place inside a dynamic clip curtain so rows never overlap.
+        // https://sublime-text-unofficial-documentation.readthedocs.io/en/latest/reference/settings.html#visual-settings
+        if !animate || old_map.is_empty() || new_len == 0 {
+            self.tree_motion = None;
+            return;
+        }
+        let scroll_shift = (old_offset - self.side_scroll.offset) / row_h.max(1.);
+        let new_in_view = self.side_scroll.visible();
+        let new_first = new_in_view.start.saturating_sub(first_folder).min(new_len);
+        let new_last = new_in_view.end.saturating_sub(first_folder).min(new_len);
+        let win_start = new_first.saturating_sub(span * 2);
+        let win_end = (new_last + span * 2).min(new_len);
+        let same_rows = old_len == new_len
+            && scroll_shift.abs() <= 1e-6
+            && (win_start..win_end).all(|i| {
+                old_map
+                    .get(&self.side_rows[i].path)
+                    .is_some_and(|old| old.old_index == i)
+            });
+        if same_rows {
+            if old_ease.is_none() {
+                self.tree_motion = None;
+            }
+            return;
+        }
+        let count = win_end.saturating_sub(win_start);
+        if count == 0 {
+            self.tree_motion = None;
+            return;
+        }
+        for i in win_start..win_end {
+            if let Some(old) = old_map.get_mut(&self.side_rows[i].path) {
+                old.new_index = Some(i);
+            }
+        }
+        let mut raw_from = vec![None; count];
+        let mut open_expands: Vec<(usize, f64)> = Vec::new();
+        for (k, i) in (win_start..win_end).enumerate() {
+            let depth = self.side_rows[i].depth;
+            while open_expands.last().is_some_and(|&(d, _)| d >= depth) {
+                open_expands.pop();
+            }
+            if let Some(&old) = old_map.get(&self.side_rows[i].path) {
+                raw_from[k] = Some(old.pos - scroll_shift);
+                if !old.had_children
+                    && self
+                        .side_rows
+                        .get(i + 1)
+                        .is_some_and(|next| next.depth > depth)
+                {
+                    open_expands.push((depth, old.next_pos - scroll_shift));
+                }
+                continue;
+            }
+            let anc_path = self.side_rows[i]
+                .path
+                .ancestors()
+                .skip(1)
+                .find(|anc| old_map.get(*anc).is_some_and(|o| !o.had_children))
+                .map(Path::to_owned);
+            if let Some(anc_path) = anc_path {
+                let p_idx = old_map[&anc_path].new_index.unwrap_or_else(|| {
+                    let found = (0..win_start)
+                        .rev()
+                        .find(|&p| self.side_rows[p].path == anc_path)
+                        .unwrap_or(0);
+                    if let Some(entry) = old_map.get_mut(&anc_path) {
+                        entry.new_index = Some(found);
+                    }
+                    found
+                });
+                let anc_old = old_map[&anc_path];
+                let anc_depth = self.side_rows[p_idx].depth;
+                if !open_expands.iter().any(|&(d, _)| d == anc_depth) {
+                    open_expands.push((anc_depth, anc_old.next_pos - scroll_shift));
+                }
+                raw_from[k] = Some((anc_old.pos - scroll_shift) + (i - p_idx) as f64);
+            }
+        }
+        let mut from = vec![0.; count];
+        let mut k = 0;
+        while k < count {
+            if let Some(v) = raw_from[k] {
+                from[k] = v;
+                k += 1;
+                continue;
+            }
+            let l = k;
+            while k < count && raw_from[k].is_none() {
+                k += 1;
+            }
+            let r = k;
+            if r < count {
+                let right = raw_from[r].unwrap();
+                if l > 0 {
+                    let left = from[l - 1];
+                    for (offset, slot) in from[l..r].iter_mut().enumerate() {
+                        *slot = left + (offset + 1) as f64;
+                    }
+                } else {
+                    for (offset, slot) in from[0..r].iter_mut().enumerate() {
+                        *slot = right - (r - offset) as f64;
+                    }
+                }
+            } else if l > 0 {
+                let base_pos = if old_len > new_len {
+                    from[l - 1].max((old_last as f64) - scroll_shift)
+                } else {
+                    from[l - 1]
+                };
+                for (offset, slot) in from[l..count].iter_mut().enumerate() {
+                    *slot = base_pos + (offset + 1) as f64;
+                }
+            } else {
+                for (offset, slot) in from.iter_mut().enumerate() {
+                    *slot = (win_start + offset) as f64;
+                }
+            }
+        }
+        let mut top_bounds = vec![[-f64::INFINITY, -f64::INFINITY]; count];
+        let mut anc_bounds: Vec<(usize, f64, f64)> = Vec::new();
+        for (k, i) in (win_start..win_end).enumerate() {
+            let depth = self.side_rows[i].depth;
+            while anc_bounds.last().is_some_and(|&(d, _, _)| d >= depth) {
+                anc_bounds.pop();
+            }
+            if let Some(&(_, tf, tt)) = anc_bounds.last() {
+                top_bounds[k] = [tf, tt];
+            }
+            let next_tf = top_bounds[k][0].max(from[k] + 1.);
+            let next_tt = top_bounds[k][1].max(i as f64 + 1.);
+            anc_bounds.push((depth, next_tf, next_tt));
+        }
+        let mut min_below: Vec<(f64, f64)> = Vec::new();
+        for (d, next_pos) in open_expands {
+            if min_below.len() <= d {
+                min_below.resize(d + 1, (f64::INFINITY, f64::INFINITY));
+            }
+            min_below[d].0 = min_below[d].0.min(next_pos);
+            min_below[d].1 = min_below[d].1.min(win_end as f64);
+        }
+        let mut rows = vec![
+            RowMotion {
+                from: 0.,
+                clipped: false,
+                top: [-f64::INFINITY, -f64::INFINITY],
+                bot: [[f64::INFINITY, f64::INFINITY]; 2],
+            };
+            count
+        ];
+        let mut any_motion = false;
+        for (k, i) in (win_start..win_end).enumerate().rev() {
+            let depth = self.side_rows[i].depth;
+            let to = i as f64;
+            let fk = from[k];
+            let mut b0 = [f64::INFINITY, f64::INFINITY];
+            let mut b1 = [f64::INFINITY, f64::INFINITY];
+            let mut consider = |bf: f64, bt: f64| {
+                if bf < fk + 1. - 1e-6 || bt < to + 1. - 1e-6 {
+                    if bf < b0[0] - 1e-6 || ((bf - b0[0]).abs() <= 1e-6 && bt < b0[1]) {
+                        if b0[1] < bt - 1e-6 && b0[0] + b0[1] < b1[0] + b1[1] {
+                            b1 = b0;
+                        }
+                        b0 = [bf, bt];
+                    } else if bt < b0[1] - 1e-6 && bf + bt < b1[0] + b1[1] {
+                        b1 = [bf, bt];
+                    }
+                }
+            };
+            for &(bf, bt) in &min_below[..min_below.len().min(depth + 1)] {
+                consider(bf, bt);
+            }
+            if let Some(cb) = old_map
+                .get(&self.side_rows[i].path)
+                .and_then(|old| old.clip_bot)
+            {
+                consider(cb[0] - scroll_shift, cb[1].max(to + 1.));
+            }
+            let top = top_bounds[k];
+            let top_active = top[0] > fk + 1e-6 || top[1] > to + 1e-6;
+            let bot_active = b0[0].is_finite();
+            let clipped = top_active || bot_active;
+            rows[k] = RowMotion {
+                from: fk,
+                clipped,
+                top: if top_active {
+                    top
+                } else {
+                    [-f64::INFINITY, -f64::INFINITY]
+                },
+                bot: [b0, b1],
+            };
+            any_motion |= (fk - to).abs() > 1e-6 || clipped;
+            if min_below.len() <= depth {
+                min_below.resize(depth + 1, (f64::INFINITY, f64::INFINITY));
+            } else {
+                min_below.truncate(depth + 1);
+            }
+            min_below[depth].0 = min_below[depth].0.min(fk);
+            min_below[depth].1 = min_below[depth].1.min(to);
+        }
+        self.tree_motion = any_motion.then_some((
+            now,
+            TreeMotion {
+                start: win_start,
+                rows,
+            },
+        ));
     }
     /// Refreshes directory snapshots and indexes after an explicit filesystem operation.
     pub fn refresh_sidebar(&mut self, workspace: &mut Workspace) {
@@ -6883,7 +7182,13 @@ impl Panels {
         node.attributes.extend(attributes.iter().copied());
         node.children.clear();
     }
+    #[cfg(test)]
     fn sync_widgets(&mut self, workspace: &Workspace) {
+        let ease = self.tree_motion_ease(Instant::now());
+        self.sync_widgets_at(workspace, ease);
+    }
+
+    fn sync_widgets_at(&mut self, workspace: &Workspace, ease: Option<f64>) {
         if self.overlay.is_some() {
             self.widget(10, "text_input", self.quick_input.bounds, &["focused"]);
             let list = Rect {
@@ -7100,19 +7405,48 @@ impl Panels {
                 );
                 self.tree.nodes.get_mut(&3).expect("side").children.push(id);
             }
-            for i in first.start.saturating_sub(base)
-                ..first.end.saturating_sub(base).min(self.side_rows.len())
-            {
+            let row_h = 24. * self.ui_scale;
+            let folder_top = (self.side_bounds.y + base as f64 * row_h - self.side_scroll.offset)
+                .max(self.side_bounds.y);
+            for i in self.tree_visible_indices(first, base) {
+                let (pos, row_clip) = self.tree_row_frame(i, ease);
+                let raw_y =
+                    self.side_bounds.y + (base as f64 + pos) * row_h - self.side_scroll.offset;
+                let rect = if ease.is_some() {
+                    let (mut clip_y0, mut clip_y1) = if self.side_bounds.height > 0. {
+                        (folder_top, self.side_bounds.y + self.side_bounds.height)
+                    } else {
+                        (-f64::INFINITY, f64::INFINITY)
+                    };
+                    if let Some((ct, cb)) = row_clip {
+                        clip_y0 = clip_y0.max(
+                            self.side_bounds.y + (base as f64 + ct) * row_h
+                                - self.side_scroll.offset,
+                        );
+                        clip_y1 = clip_y1.min(
+                            self.side_bounds.y + (base as f64 + cb) * row_h
+                                - self.side_scroll.offset,
+                        );
+                    }
+                    let vis_y0 = raw_y.max(clip_y0);
+                    let vis_y1 = (raw_y + row_h).min(clip_y1);
+                    if vis_y1 <= vis_y0 {
+                        continue;
+                    }
+                    Rect {
+                        y: vis_y0,
+                        height: vis_y1 - vis_y0,
+                        ..self.side_bounds
+                    }
+                } else {
+                    Rect {
+                        y: raw_y,
+                        height: row_h,
+                        ..self.side_bounds
+                    }
+                };
                 let row = &self.side_rows[i];
                 let expanded = self.expanded.contains(&row.path);
-                let rect = Rect {
-                    y: self.side_bounds.y
-                        + (base as f64 + self.tree_row_position(i, Instant::now()))
-                            * (24. * self.ui_scale)
-                        - self.side_scroll.offset,
-                    height: (24. * self.ui_scale),
-                    ..self.side_bounds
-                };
                 let mut attrs = Vec::new();
                 let selected = if self.side_focused {
                     self.side_open.is_none() && self.side_selected == i
@@ -7216,26 +7550,23 @@ impl Panels {
     pub fn paint(&mut self, workspace: &Workspace, scene: &mut Scene) {
         self.refresh_locale(workspace);
         self.side_scroll.rows = self.folder_row_base(workspace) + self.side_rows.len();
-        if !workspace
-            .editor()
-            .settings
-            .bool("tree_animation_enabled", true)
-            || workspace.themes.ui.borrow().reduce_motion()
-            || self
-                .tree_motion
-                .as_ref()
-                .is_some_and(|(at, _)| at.elapsed().as_secs_f64() >= 0.14)
+        let now = Instant::now();
+        if !self.tree_animation_allowed(workspace)
+            || self.tree_motion.as_ref().is_some_and(|(at, _)| {
+                now.saturating_duration_since(*at).as_secs_f64() >= Self::TREE_MOTION_SECS
+            })
         {
             self.tree_motion = None;
         }
-        if self.tree_motion.is_some() {
+        let tree_ease = self.tree_motion_ease(now);
+        if tree_ease.is_some() {
             workspace.themes.ui.borrow_mut().request_animation();
         }
-        self.sync_widgets(workspace);
+        self.sync_widgets_at(workspace, tree_ease);
         if self.fit_input_caption(workspace)
             || (self.find_panel_visible() && self.measure_find_controls(workspace))
         {
-            self.sync_widgets(workspace);
+            self.sync_widgets_at(workspace, tree_ease);
         }
         let mut theme = workspace.themes.ui.borrow_mut();
 
@@ -7380,16 +7711,43 @@ impl Panels {
                 ]),
                 settings,
             );
-            for i in visible.start.saturating_sub(base)
-                ..visible.end.saturating_sub(base).min(self.side_rows.len())
-            {
+            let row_h = 24. * self.ui_scale;
+            let folder_top = (clip.y + base as f64 * row_h - self.side_scroll.offset).max(clip.y);
+            for i in self.tree_visible_indices(visible, base) {
                 let row = &self.side_rows[i];
                 let id = (3 << 40) + i as u64;
                 let Some(node) = self.tree.nodes.get(&id) else {
                     continue;
                 };
+                let (row_rect, row_clip) = if tree_ease.is_some() {
+                    let (pos, item_clip) = self.tree_row_frame(i, tree_ease);
+                    let raw_y = clip.y + (base as f64 + pos) * row_h - self.side_scroll.offset;
+                    let mut y0 = folder_top;
+                    let mut y1 = clip.y + clip.height;
+                    if let Some((ct, cb)) = item_clip {
+                        y0 = y0.max(clip.y + (base as f64 + ct) * row_h - self.side_scroll.offset);
+                        y1 = y1.min(clip.y + (base as f64 + cb) * row_h - self.side_scroll.offset);
+                    }
+                    if y1 <= y0 || raw_y + row_h <= y0 || raw_y >= y1 {
+                        continue;
+                    }
+                    (
+                        Rect {
+                            y: raw_y,
+                            height: row_h,
+                            ..self.side_bounds
+                        },
+                        Rect {
+                            y: y0,
+                            height: y1 - y0,
+                            ..clip
+                        },
+                    )
+                } else {
+                    (node.rect, clip)
+                };
                 let row_style = style(id, None, &mut theme);
-                theme.surface(&mut layer, &row_style, node.rect, clip);
+                theme.surface(&mut layer, &row_style, row_rect, row_clip);
                 for level in 0..row.depth {
                     let x = (10. + 8. + level as f64 * 16.) * self.ui_scale;
                     theme.surface(
@@ -7398,9 +7756,9 @@ impl Panels {
                         Rect {
                             x: x.round(),
                             width: 1.,
-                            ..node.rect
+                            ..row_rect
                         },
-                        clip,
+                        row_clip,
                     );
                 }
                 let mut text = style(id, Some("sidebar_label"), &mut theme);
@@ -7421,29 +7779,29 @@ impl Panels {
                 let x = (10. * self.ui_scale) + row.depth as f64 * (16. * self.ui_scale);
                 let icon_rect = Rect {
                     x: x + (16. * self.ui_scale),
-                    y: node.rect.y + (4. * self.ui_scale),
+                    y: row_rect.y + (4. * self.ui_scale),
                     width: (16. * self.ui_scale),
                     height: (16. * self.ui_scale),
                 };
                 let badge = workspace.git.badge(&row.path, row.directory);
                 let label_end =
-                    self.paint_badge(&mut theme, &mut layer, settings, badge, node.rect, clip);
+                    self.paint_badge(&mut theme, &mut layer, settings, badge, row_rect, row_clip);
                 // Narrow side bars: the badge stays, the label shortens to nothing, and the
                 // icon (then the disclosure triangle) is left out before it would run into it.
                 let disclosure_rect = Rect { x, ..icon_rect };
                 if row.directory {
                     if self.side_column_fits(disclosure_rect, label_end) {
                         let disclosure = style(id, Some("disclosure_button_control"), &mut theme);
-                        theme.icon_surface(&mut layer, &disclosure, disclosure_rect, clip);
+                        theme.icon_surface(&mut layer, &disclosure, disclosure_rect, row_clip);
                     }
                     if self.side_column_fits(icon_rect, label_end) {
                         let folder = style(id, Some("icon_folder"), &mut theme);
-                        theme.icon_surface(&mut layer, &folder, icon_rect, clip);
+                        theme.icon_surface(&mut layer, &folder, icon_rect, row_clip);
                     }
                 } else if self.side_column_fits(icon_rect, label_end)
                     && let Some(icon) = workspace.themes.file_icon(&row.path)
                 {
-                    theme.icon(&mut layer, icon, icon_rect, clip, text.foreground);
+                    theme.icon(&mut layer, icon, icon_rect, row_clip, text.foreground);
                 }
                 let label_x = x + (36. * self.ui_scale);
                 theme.text_fit(
@@ -7451,9 +7809,9 @@ impl Panels {
                     &text,
                     &name,
                     label_x,
-                    node.rect.y + (17. * self.ui_scale),
+                    row_rect.y + (17. * self.ui_scale),
                     label_end - label_x,
-                    clip,
+                    row_clip,
                 );
             }
         }
@@ -8618,17 +8976,27 @@ impl Panels {
                     let at = (point.y - self.side_bounds.y + self.side_scroll.offset)
                         / (24. * self.ui_scale)
                         - self.folder_row_base(workspace) as f64;
-                    let now = Instant::now();
-                    let index = (0..self.side_rows.len())
-                        .rev()
-                        .find(|&i| {
-                            let y = self.tree_row_position(i, now);
-                            at >= y && at < y + 1.
-                        })
-                        .unwrap_or_else(|| {
-                            (row - self.folder_row_base(workspace))
-                                .min(self.side_rows.len().saturating_sub(1))
-                        });
+                    let ease = self.tree_motion_ease(Instant::now());
+                    let fallback = || {
+                        (row - self.folder_row_base(workspace))
+                            .min(self.side_rows.len().saturating_sub(1))
+                    };
+                    let index = if let (Some(ease), Some((_, motion))) = (ease, &self.tree_motion) {
+                        let end = (motion.start + motion.rows.len()).min(self.side_rows.len());
+                        (motion.start.min(end)..end)
+                            .rev()
+                            .find(|&i| {
+                                let (y, row_clip) = self.tree_row_frame(i, Some(ease));
+                                let (y0, y1) = match row_clip {
+                                    Some((ct, cb)) => (y.max(ct), (y + 1.).min(cb)),
+                                    None => (y, y + 1.),
+                                };
+                                y1 > y0 && at >= y0 && at < y1
+                            })
+                            .unwrap_or_else(fallback)
+                    } else {
+                        fallback()
+                    };
                     self.select_side(index);
                     if extend
                         && let Some(anchor) = self

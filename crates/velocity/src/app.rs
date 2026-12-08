@@ -6811,6 +6811,7 @@ impl AppHandler for App {
         if focused && self.options.mode == Mode::Interactive && !self.settings_window {
             self.sessions.borrow_mut().active_window = Some(self.session_id);
         }
+        let mut scheduled_fast_poll = false;
         if self.startup_done
             && matches!(
                 self.options.mode,
@@ -6932,8 +6933,10 @@ impl AppHandler for App {
             changed |= self.update_caret_policy(caret_active, interval, now);
             let caret_deadline = self.view.next_caret_frame(self.workspace.editor(), now);
             let animating = self.view.scrolling()
+                || self.panels.animating()
                 || self.workspace.themes.ui.borrow().animating()
                 || self.tab_slides.is_some();
+            scheduled_fast_poll = busy || animating;
             let poll_at = now + poll_interval(busy, animating, w.maximum_frames_per_second());
             w.request_frame_at(caret_deadline.map_or(poll_at, |due| due.min(poll_at)));
             let caret_due = match (self.caret_deadline, caret_deadline) {
@@ -7251,10 +7254,16 @@ impl AppHandler for App {
         self.publish_tab_strips(Some(w));
         if self.tab_slides_active(Instant::now()) {
             w.request_frame();
-        }
-        // Layout can enqueue its first image request after the worker poll above.
-        if self.workspace.themes.ui.borrow().metrics.images_pending() {
+        } else if self.workspace.themes.ui.borrow().metrics.images_pending() {
+            // Layout can enqueue its first image request after the worker poll above.
             w.request_frame_at(Instant::now() + Duration::from_millis(8));
+        } else if !scheduled_fast_poll
+            && self.options.mode == Mode::Interactive
+            && (self.panels.animating() || self.workspace.themes.ui.borrow().animating())
+        {
+            let now = Instant::now();
+            let poll_at = now + poll_interval(false, true, w.maximum_frames_per_second());
+            w.request_frame_at(self.caret_deadline.map_or(poll_at, |due| due.min(poll_at)));
         }
         self.apply_title_theme(w);
         #[cfg(target_os = "macos")]
