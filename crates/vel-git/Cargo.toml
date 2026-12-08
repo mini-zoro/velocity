@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-gix = { version = "0.90", default-features = false, features = ["sha1", "sha256", "status", "parallel", "revision", "blob-diff"] }
+gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "status", "parallel", "revision", "blob-diff"] }
 notify = "8"
 thiserror = "2"
 
