@@ -30,7 +30,7 @@ jobs:
     if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -69,6 +69,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       # Configuration lives in deny.toml; the action runs every check by default.
       - uses: EmbarkStudios/cargo-deny-action@v2
