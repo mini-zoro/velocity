@@ -33,6 +33,12 @@ mod memory_guard;
 pub mod memory_pressure;
 #[cfg(any(windows, test))]
 mod menu_skin;
+// The window that draws from these rows arrives with the popup itself; until
+// then nothing outside the module's tests calls it, so its items are allowed to
+// look unused. Remove the allow with that window.
+#[allow(dead_code)]
+#[cfg(any(windows, test))]
+mod menu_view;
 pub mod metrics;
 #[cfg(target_os = "macos")]
 pub use macos::WindowHandle;

@@ -85,11 +85,6 @@ pub(crate) fn mix(over: Rgb, base: Rgb, amount: f32) -> Rgb {
     out
 }
 
-/// The caption and the shortcut that the native menu label separates with a tab.
-pub(crate) fn split_label(label: &str) -> (&str, &str) {
-    label.split_once('\t').unwrap_or((label, ""))
-}
-
 /// Logical pixels at 96 DPI to physical pixels.
 pub(crate) fn px(value: i32, dpi: u32) -> i32 {
     let dpi = i32::try_from(dpi.max(1)).unwrap_or(i32::MAX / 4);
@@ -210,6 +205,73 @@ pub(crate) fn popup_item_size(text: (i32, i32), shortcut_width: i32, dpi: u32) -
 
 pub(crate) fn separator_height(dpi: u32) -> i32 {
     px(9, dpi)
+}
+
+/// The Velocity theme's `popup_control` block, which is what a self-drawn popup
+/// is shaped after: a 10-point radius, a half-pixel border, and an 18-point
+/// shadow six points below the panel. The platform cannot read the theme file,
+/// so these are the theme's own numbers written down here.
+const POPUP_RADIUS_LOGICAL: i32 = 10;
+const POPUP_BORDER_LOGICAL: f32 = 0.5;
+const POPUP_SHADOW_BLUR_LOGICAL: i32 = 18;
+const POPUP_SHADOW_OFFSET_LOGICAL: (i32, i32) = (0, 6);
+const POPUP_SHADOW_ALPHA: f32 = 0.35;
+
+/// How a popup's own surface is shaped and colored, resolved into physical
+/// pixels. A popup window is larger than its panel by [`PopupStyle::outset`] on
+/// every side, because the shadow that makes the panel float is painted there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PopupStyle {
+    /// Corner radius of the panel.
+    pub(crate) radius: i32,
+    /// Width of the one line drawn just inside the panel's edge.
+    pub(crate) border: f32,
+    pub(crate) border_color: Rgb,
+    pub(crate) fill: Rgb,
+    pub(crate) shadow: Rgb,
+    pub(crate) shadow_alpha: f32,
+    pub(crate) shadow_blur: i32,
+    pub(crate) shadow_offset: (i32, i32),
+    /// Physical pixels the window adds around the panel.
+    pub(crate) outset: i32,
+}
+
+impl PopupStyle {
+    /// The theme's popup defaults in the colors of `palette`, scaled to `dpi`.
+    /// The border is a dimmed text color, which is what `var(border)` resolves
+    /// to on both the light and the dark Velocity theme.
+    pub(crate) fn new(palette: MenuPalette, dpi: u32) -> Self {
+        Self {
+            radius: px(POPUP_RADIUS_LOGICAL, dpi),
+            border: POPUP_BORDER_LOGICAL * dpi.max(1) as f32 / 96.,
+            border_color: mix(palette.text, palette.background, 0.20),
+            fill: palette.background,
+            shadow: [0, 0, 0],
+            shadow_alpha: POPUP_SHADOW_ALPHA,
+            shadow_blur: px(POPUP_SHADOW_BLUR_LOGICAL, dpi),
+            shadow_offset: (
+                px(POPUP_SHADOW_OFFSET_LOGICAL.0, dpi),
+                px(POPUP_SHADOW_OFFSET_LOGICAL.1, dpi),
+            ),
+            outset: popup_outset(dpi),
+        }
+    }
+
+    /// Pixels the shadow needs around the panel on every side.
+    pub(crate) fn outset(self) -> i32 {
+        self.outset
+    }
+}
+
+/// The ring of shadow a popup carries: its blur plus how far it is offset, which
+/// is how much larger the popup window is than the panel it shows. The panel is
+/// placed so this ring, not just the panel, clears the work area's edges.
+pub(crate) fn popup_outset(dpi: u32) -> i32 {
+    let offset = POPUP_SHADOW_OFFSET_LOGICAL
+        .0
+        .abs()
+        .max(POPUP_SHADOW_OFFSET_LOGICAL.1.abs());
+    px(POPUP_SHADOW_BLUR_LOGICAL, dpi) + px(offset, dpi)
 }
 
 #[cfg(test)]
@@ -364,8 +426,6 @@ mod tests {
 
     #[test]
     fn labels_and_sizes_scale_with_the_display() {
-        assert_eq!(split_label("Save\tCtrl+S"), ("Save", "Ctrl+S"));
-        assert_eq!(split_label("文件 (&F)"), ("文件 (&F)", ""));
         assert_eq!(px(8, 96), 8);
         assert_eq!(px(8, 144), 12);
         assert_eq!(bar_item_size((40, 15), 20, 96), (56, 19));
@@ -377,5 +437,28 @@ mod tests {
         let large = popup_item_size((120, 22), 75, 144);
         assert_eq!(large, (36 + 120 + 48 + 75 + 36, 24 + 16));
         assert_eq!(separator_height(144), 14);
+    }
+
+    #[test]
+    fn popups_take_the_themes_popup_control_numbers() {
+        // The theme's own popup_control block: radius 10, border 0.5, shadow
+        // blur 18 offset (0, 6), which needs 24 pixels of room at 100%.
+        let palette = menu_palette(true, None, None);
+        let style = PopupStyle::new(palette, 96);
+        assert_eq!(style.radius, 10);
+        assert_eq!(style.border, 0.5);
+        assert_eq!((style.shadow_blur, style.shadow_offset), (18, (0, 6)));
+        assert_eq!(style.outset(), 24);
+        assert_eq!(style.fill, palette.background);
+        // The border is a dim line between the fill and the text, on either theme.
+        assert_ne!(style.border_color, style.fill);
+        assert!(style.shadow_alpha > 0.);
+        // Every number scales with the display, like the rest of the menu skin.
+        let large = PopupStyle::new(palette, 144);
+        assert_eq!(large.radius, 15);
+        assert_eq!(large.border, 0.75);
+        assert_eq!(large.shadow_offset, (0, 9));
+        assert_eq!(large.outset(), popup_outset(144));
+        assert_eq!(popup_outset(96), 24);
     }
 }

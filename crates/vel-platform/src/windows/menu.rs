@@ -4,10 +4,11 @@
 //! Every item is owner-drawn in the colors of the window's title bar, because
 //! Win32 has no dark menu bar. Items keep their text so that mnemonics,
 //! keyboard navigation and UI Automation names still come from the system.
-use super::{Event, Host, WindowHandle, wide};
+use super::{Host, WindowHandle, menu_window, wide};
 use crate::{
-    AppHandler, Appearance, MenuEntry,
+    AppHandler, Appearance, MenuEntry, Modifiers,
     menu_skin::{self, MenuPalette, Rgb},
+    menu_view::{self, Row},
     requests::MenuCommand,
 };
 use std::{
@@ -25,14 +26,19 @@ use windows_sys::Win32::{
         DIB_RGB_COLORS, DT_CALCRECT, DT_CENTER, DT_HIDEPREFIX, DT_LEFT, DT_NOPREFIX, DT_RIGHT,
         DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, ExcludeClipRect, FillRect,
         GetDC, GetStockObject, GetWindowDC, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, PS_SOLID,
-        Polyline, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        Polyline, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SRCCOPY, SelectObject,
+        SetBkMode, SetTextColor, TRANSPARENT,
     },
     UI::{
         Controls::{
-            DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_CHECKED, ODS_DISABLED, ODS_GRAYED, ODS_HOTLIGHT,
-            ODS_INACTIVE, ODS_NOACCEL, ODS_SELECTED,
+            DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODA_DRAWENTIRE, ODS_CHECKED, ODS_DISABLED,
+            ODS_GRAYED, ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL, ODS_SELECTED, ODT_MENU,
         },
         HiDpi::{GetSystemMetricsForDpi, SystemParametersInfoForDpi},
+        Input::KeyboardAndMouse::{
+            TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_F10,
+            VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_UP,
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -46,13 +52,40 @@ pub(super) enum Action {
     Quit,
 }
 
+/// One resolved menu item: the row a popup shows, plus the command behind it.
+/// The two are split because the view must not see the payload, and because the
+/// caption is split into text, mnemonic and shortcut once, here, instead of
+/// being re-parsed from a fused label by whoever draws it.
 #[derive(Debug, PartialEq, Eq)]
 struct Item {
-    label: String,
-    action: Option<Action>,
+    text: String,
+    shortcut: String,
+    mnemonic: Option<char>,
+    kind: menu_view::Kind,
     enabled: bool,
     checked: bool,
+    action: Option<Action>,
     children: Vec<Item>,
+}
+
+impl Item {
+    fn row(&self) -> Row {
+        Row {
+            text: self.text.clone(),
+            shortcut: self.shortcut.clone(),
+            mnemonic: self.mnemonic,
+            kind: self.kind,
+            enabled: self.enabled,
+            checked: self.checked,
+            children: self.children.iter().map(Item::row).collect(),
+        }
+    }
+}
+
+/// The rows a self-drawn popup navigates and draws from.
+#[cfg_attr(not(test), allow(dead_code))] // The popup that reads them arrives with its window.
+fn rows(items: &[Item]) -> Vec<Row> {
+    items.iter().map(Item::row).collect()
 }
 
 fn accelerator(chord: &str) -> String {
@@ -118,16 +151,36 @@ fn label(caption: &str, mnemonic: Option<char>) -> String {
     }
 }
 
+/// The label Win32 stores for an item: the caption with its access key marked,
+/// then a tab and the shortcut. The tab is what the owner-drawn bar and menus
+/// split on when they paint, and what UI Automation reads as the accelerator, so
+/// the HMENU stays a faithful projection of the model even though the model
+/// itself keeps the three parts apart.
+fn native_label(text: &str, mnemonic: Option<char>, shortcut: &str) -> String {
+    let mut label = label(text, mnemonic);
+    if !shortcut.is_empty() {
+        label.push('\t');
+        label.push_str(shortcut);
+    }
+    label
+}
+
 fn model(app: &dyn AppHandler, entries: &[MenuEntry]) -> Vec<Item> {
     let mut result = Vec::<Item>::new();
     for entry in entries {
         if entry.caption == "-" {
-            if result.last().is_some_and(|item| item.label != "-") {
+            if result
+                .last()
+                .is_some_and(|item| item.kind != menu_view::Kind::Separator)
+            {
                 result.push(Item {
-                    label: "-".into(),
-                    action: None,
+                    text: "-".into(),
+                    shortcut: String::new(),
+                    mnemonic: None,
+                    kind: menu_view::Kind::Separator,
                     enabled: false,
                     checked: false,
+                    action: None,
                     children: Vec::new(),
                 });
             }
@@ -162,23 +215,35 @@ fn model(app: &dyn AppHandler, entries: &[MenuEntry]) -> Vec<Item> {
             ),
             _ => (true, false),
         };
-        let mut label = label(caption, entry.mnemonic);
-        if let Some(shortcut) = &entry.shortcut {
-            label.push('\t');
-            label.push_str(&accelerator(shortcut));
-        } else if let Some(hint) = &entry.shortcut_hint {
-            label.push('\t');
-            label.push_str(&key_hint(hint));
-        }
         result.push(Item {
-            label,
-            action,
+            // The caption keeps its literal ampersands. Only the native
+            // projection doubles them into DrawTextW's prefix syntax, and only
+            // there does the mnemonic become a marker inside the string.
+            text: caption.replace(['\t', '\n', '\r'], " "),
+            shortcut: entry
+                .shortcut
+                .as_deref()
+                .map(accelerator)
+                .or_else(|| entry.shortcut_hint.as_deref().map(key_hint))
+                .unwrap_or_default(),
+            // An access key the native label cannot mark is not a mnemonic
+            // anyone can type: `label` ignores those too.
+            mnemonic: entry.mnemonic.filter(char::is_ascii_alphanumeric),
+            kind: if children.is_empty() {
+                menu_view::Kind::Item
+            } else {
+                menu_view::Kind::Submenu
+            },
             enabled,
             checked,
+            action,
             children,
         });
     }
-    if result.last().is_some_and(|item| item.label == "-") {
+    if result
+        .last()
+        .is_some_and(|item| item.kind == menu_view::Kind::Separator)
+    {
         result.pop();
     }
     result
@@ -304,7 +369,7 @@ impl Skin {
     ///
     /// # Safety
     /// `hdc` is a live DC that `rect` lies inside.
-    unsafe fn fill_background(&self, hdc: HDC, rect: &RECT) {
+    pub(super) unsafe fn fill_background(&self, hdc: HDC, rect: &RECT) {
         if self.brush.is_null() {
             return;
         }
@@ -313,6 +378,16 @@ impl Skin {
         unsafe {
             FillRect(hdc, rect, self.brush);
         }
+    }
+
+    /// The colors every row of this skin is drawn in.
+    pub(super) fn palette(&self) -> MenuPalette {
+        self.palette
+    }
+
+    /// The display scale this skin, its font and its metrics were built for.
+    pub(super) fn dpi(&self) -> u32 {
+        self.dpi
     }
 
     /// Fills `rect` with a rounded, antialiased highlight. The bitmap is built
@@ -475,7 +550,10 @@ fn paint_pill(
     }
 }
 
-fn in_rounded(x: f32, y: f32, width: f32, height: f32, radius: f32) -> bool {
+/// Whether a point in a rounded rectangle's own coordinates lies inside it. The
+/// self-drawn popup samples its corners with the same test `paint_pill` uses, so
+/// a panel's edge and a row highlight bend the same way.
+pub(super) fn in_rounded(x: f32, y: f32, width: f32, height: f32, radius: f32) -> bool {
     // `radius` is already clamped to half the shorter side, so both bounds hold.
     let cx = x.clamp(radius, width - radius);
     let cy = y.clamp(radius, height - radius);
@@ -503,8 +581,7 @@ struct Look {
 }
 
 impl Look {
-    fn new(label: &str, kind: Kind) -> Self {
-        let (text, shortcut) = menu_skin::split_label(label);
+    fn new(text: &str, shortcut: &str, kind: Kind) -> Self {
         Self {
             text: wide(text),
             shortcut: wide(shortcut),
@@ -581,49 +658,54 @@ fn populate(
     keys: &mut Vec<usize>,
 ) {
     for item in items {
-        if item.label == "-" {
-            let key = build.looks.add(Look::new("", Kind::Separator));
-            if insert(menu, "", Kind::Separator, 0, MFS_ENABLED, null_mut(), key) {
-                keys.push(key);
-            } else {
-                build.looks.table.remove(&key);
+        match item.kind {
+            menu_view::Kind::Separator => {
+                let key = build.looks.add(Look::new("", "", Kind::Separator));
+                if insert(menu, "", Kind::Separator, 0, MFS_ENABLED, null_mut(), key) {
+                    keys.push(key);
+                } else {
+                    build.looks.table.remove(&key);
+                }
             }
-        } else if !item.children.is_empty() {
-            let Some(popup) = OwnedMenu::new(true, build.brush) else {
-                continue;
-            };
-            let kind = Kind::Item { submenu: true };
-            let key = build.looks.add(Look::new(&item.label, kind));
-            if insert(menu, &item.label, kind, 0, MFS_ENABLED, popup.0, key) {
-                keys.push(key);
-                let child = popup.0;
-                std::mem::forget(popup);
-                populate(child, item.children, build, ids, keys);
-            } else {
-                build.looks.table.remove(&key);
+            menu_view::Kind::Submenu => {
+                let Some(popup) = OwnedMenu::new(true, build.brush) else {
+                    continue;
+                };
+                // The caption as Win32 wants to see it: the model keeps it plain,
+                // so a self-drawn popup can underline the mnemonic itself.
+                let text = label(&item.text, item.mnemonic);
+                let native = native_label(&item.text, item.mnemonic, &item.shortcut);
+                let kind = Kind::Item { submenu: true };
+                let key = build.looks.add(Look::new(&text, &item.shortcut, kind));
+                if insert(menu, &native, kind, 0, MFS_ENABLED, popup.0, key) {
+                    keys.push(key);
+                    let child = popup.0;
+                    std::mem::forget(popup);
+                    populate(child, item.children, build, ids, keys);
+                } else {
+                    build.looks.table.remove(&key);
+                }
             }
-        } else if let Some(id) = item.action.and_then(|action| build.actions.record(action)) {
-            let kind = Kind::Item { submenu: false };
-            let key = build.looks.add(Look::new(&item.label, kind));
-            let state = if item.enabled {
-                MFS_ENABLED
-            } else {
-                MFS_GRAYED
-            } | if item.checked { MFS_CHECKED } else { 0 };
-            if insert(
-                menu,
-                &item.label,
-                kind,
-                u32::from(id),
-                state,
-                null_mut(),
-                key,
-            ) {
-                ids.push(id);
-                keys.push(key);
-            } else {
-                build.actions.table.remove(&id);
-                build.looks.table.remove(&key);
+            menu_view::Kind::Item => {
+                let Some(id) = item.action.and_then(|action| build.actions.record(action)) else {
+                    continue;
+                };
+                let text = label(&item.text, item.mnemonic);
+                let native = native_label(&item.text, item.mnemonic, &item.shortcut);
+                let kind = Kind::Item { submenu: false };
+                let key = build.looks.add(Look::new(&text, &item.shortcut, kind));
+                let state = if item.enabled {
+                    MFS_ENABLED
+                } else {
+                    MFS_GRAYED
+                } | if item.checked { MFS_CHECKED } else { 0 };
+                if insert(menu, &native, kind, u32::from(id), state, null_mut(), key) {
+                    ids.push(id);
+                    keys.push(key);
+                } else {
+                    build.actions.table.remove(&id);
+                    build.looks.table.remove(&key);
+                }
             }
         }
     }
@@ -636,19 +718,38 @@ struct Popup {
     keys: Vec<usize>,
 }
 
+/// One item of the menu bar as this window keeps it: the `Look` it paints with,
+/// the access key that picks it from the keyboard, and its caption. The caption
+/// is never drawn — the bar paints its own label — but it names the item's
+/// dropdown window, which is how the desktop harness finds that window from
+/// another process.
+struct BarItem {
+    look: usize,
+    key: Option<char>,
+    title: String,
+}
+
+impl BarItem {
+    /// Whether `letter` is this item's access key. Key presses arrive as
+    /// virtual-key codes, which are upper case for letters, while an auto-picked
+    /// mnemonic keeps whatever case the caption had, so the comparison ignores
+    /// case.
+    fn matches_key(&self, letter: char) -> bool {
+        self.key
+            .is_some_and(|key| key.eq_ignore_ascii_case(&letter))
+    }
+}
+
 pub(super) struct MenuBar {
     root: OwnedMenu,
     skin: Skin,
-    access_keys: Vec<u16>,
+    /// The bar's items, by their position in the bar's HMENU. They are also
+    /// `popups`' items, in the same order: the popup of bar item `i` is
+    /// `popups[i]`.
+    bar: Vec<BarItem>,
     popups: Vec<Popup>,
     actions: Actions,
     looks: Looks,
-}
-
-/// A context menu's looks and skin while it is being tracked.
-pub(super) struct ContextMenu {
-    looks: Looks,
-    skin: Skin,
 }
 
 impl MenuBar {
@@ -656,11 +757,27 @@ impl MenuBar {
         self.root.0
     }
 
+    /// How many items the bar shows.
+    fn len(&self) -> usize {
+        self.bar.len()
+    }
+
+    /// The bar item whose access key is `letter`.
+    fn index_for(&self, letter: char) -> Option<usize> {
+        self.bar.iter().position(|item| item.matches_key(letter))
+    }
+
+    /// The entries bar item `index` was built from, which its dropdown is
+    /// modelled from when it opens.
+    fn branch(&self, index: usize) -> Option<&[MenuEntry]> {
+        self.popups.get(index).map(|popup| popup.entries.as_slice())
+    }
+
     fn new(entries: &[MenuEntry], app: &dyn AppHandler, skin: Skin) -> Option<Self> {
         let mut menu = Self {
             root: OwnedMenu::new(false, skin.brush)?,
             skin,
-            access_keys: Vec::new(),
+            bar: Vec::new(),
             popups: Vec::new(),
             actions: Actions::default(),
             looks: Looks::default(),
@@ -685,16 +802,20 @@ impl MenuBar {
             let Some(popup) = OwnedMenu::new(true, brush) else {
                 continue;
             };
-            let key = menu.looks.add(Look::new(&title, Kind::Bar));
+            let key = menu.looks.add(Look::new(&title, "", Kind::Bar));
             let native = popup.0;
             if !insert(menu.root.0, &title, Kind::Bar, 0, MFS_ENABLED, native, key) {
                 menu.looks.table.remove(&key);
                 continue;
             }
             std::mem::forget(popup);
-            if let Some(key) = mnemonic.filter(char::is_ascii_alphanumeric) {
-                menu.access_keys.push(key.to_ascii_uppercase() as u16);
-            }
+            menu.bar.push(BarItem {
+                look: key,
+                // An access key the native label cannot mark is not a mnemonic
+                // anyone can type: `label` ignores those too.
+                key: mnemonic.filter(char::is_ascii_alphanumeric),
+                title: entry.caption.clone(),
+            });
             let (mut ids, mut keys) = (Vec::new(), Vec::new());
             populate(
                 native,
@@ -717,18 +838,21 @@ impl MenuBar {
         Some(menu)
     }
 
-    fn refresh(&mut self, popup: HMENU, app: &dyn AppHandler) {
-        let Some(branch) = self.popups.iter_mut().find(|branch| branch.native == popup) else {
+    /// Refills bar item `index`'s HMENU from the model. The dropdown is drawn by
+    /// the popup, so this keeps the projection that the desktop harness reads
+    /// (`GetSubMenu`/`GetMenuString`) in step with what the popup shows, and it is
+    /// where the model is sampled now that `WM_INITMENUPOPUP` no longer arrives.
+    fn refresh(&mut self, index: usize, app: &dyn AppHandler) {
+        let Some(branch) = self.popups.get_mut(index) else {
             return;
         };
         let items = model(app, &branch.entries);
-        // SAFETY: This is the top-level popup being initialized, not the menu bar.
-        // DeleteMenu also destroys each removed child popup. Refilling the same
-        // HMENU preserves the one that the native menu tracker is about to open.
+        // SAFETY: This is a top-level popup that is not being tracked, so nothing
+        // else holds its handle. DeleteMenu also destroys each removed child popup.
         unsafe {
-            let count = GetMenuItemCount(popup);
+            let count = GetMenuItemCount(branch.native);
             for _ in 0..count {
-                if DeleteMenu(popup, 0, MF_BYPOSITION) == 0 {
+                if DeleteMenu(branch.native, 0, MF_BYPOSITION) == 0 {
                     return;
                 }
             }
@@ -740,7 +864,7 @@ impl MenuBar {
             self.looks.table.remove(&key);
         }
         populate(
-            popup,
+            branch.native,
             items,
             &mut Build {
                 actions: &mut self.actions,
@@ -755,11 +879,43 @@ impl MenuBar {
 
 impl Host {
     pub(super) fn menu_access_key(&self, vk: u16) -> bool {
-        self.fullscreen.get().is_none()
-            && self.menu.try_borrow().ok().is_some_and(|menu| {
-                menu.as_ref()
-                    .is_some_and(|menu| menu.access_keys.contains(&vk))
-            })
+        self.fullscreen.get().is_none() && self.bar_index_for_key(vk).is_some()
+    }
+
+    /// How many items the menu bar has.
+    pub(super) fn bar_count(&self) -> usize {
+        self.menu
+            .try_borrow()
+            .ok()
+            .and_then(|menu| menu.as_ref().map(MenuBar::len))
+            .unwrap_or(0)
+    }
+
+    /// The bar item whose access key is the virtual key `vk`.
+    pub(super) fn bar_index_for_key(&self, vk: u16) -> Option<usize> {
+        char::from_u32(u32::from(vk)).and_then(|letter| self.bar_index_for_char(letter))
+    }
+
+    /// The bar item whose access key is `letter`, which is what `WM_SYSCHAR` and
+    /// `SC_KEYMENU` name with a character rather than a virtual key.
+    pub(super) fn bar_index_for_char(&self, letter: char) -> Option<usize> {
+        self.menu.try_borrow().ok()?.as_ref()?.index_for(letter)
+    }
+
+    /// The bar item under the screen point, which is what a click on the bar
+    /// band names. The band is the window's non-client area, so the system still
+    /// hit-tests it; only the tracking that used to start from there is ours.
+    pub(super) fn bar_item_at(&self, point: POINT) -> Option<usize> {
+        let hwnd = self.hwnd.get();
+        if hwnd.is_null() {
+            return None;
+        }
+        let at = menu_view::Point {
+            x: point.x,
+            y: point.y,
+        };
+        (0..self.bar_count())
+            .find(|&index| bar_item_rect(hwnd, index).is_some_and(|rect| rect.contains(at)))
     }
 
     pub(super) fn update_menu_bar(&self) {
@@ -779,6 +935,9 @@ impl Host {
         drop(entries);
         drop(slot);
         self.menu_dirty.set(false);
+        // The bar the highlight indexes into is being replaced, so the highlight
+        // goes with it. A menu is never open here: tracking blocks this.
+        self.bar_hot.set(None);
         let hwnd = self.hwnd.get();
         let menu = next.as_ref().map_or(null_mut(), MenuBar::handle);
         // Attaching the bar measures its owner-drawn items, so it is current first.
@@ -795,27 +954,6 @@ impl Host {
         // SAFETY: Redraw the menu of our live window; this may cause a client resize.
         unsafe { DrawMenuBar(hwnd) };
         self.sync_geometry(true);
-    }
-
-    pub(super) fn refresh_popup(&self, popup: HMENU) {
-        if let Ok(slot) = self.app.try_borrow()
-            && let Some(app) = slot.as_deref()
-            && let Ok(mut menu) = self.menu.try_borrow_mut()
-            && let Some(menu) = menu.as_mut()
-        {
-            menu.refresh(popup, app);
-        }
-    }
-
-    pub(super) fn menu_action(&self, id: u16) -> Option<Action> {
-        self.menu
-            .try_borrow()
-            .ok()?
-            .as_ref()?
-            .actions
-            .table
-            .get(&id)
-            .cloned()
     }
 
     pub(super) fn run_menu_action(
@@ -860,7 +998,9 @@ impl Host {
         window.request_frame();
     }
 
-    pub(super) fn track_pending_popup(&self) {
+    pub(super) fn open_pending_menu(&self) {
+        // A menu is modal: nothing opens a second popup, and a request made by a
+        // click waits until the button that asked for it is released.
         let busy =
             self.menu_tracking.get() || self.pressed.get() != 0 || self.app.try_borrow().is_err();
         let request = self.context.borrow_mut().take_if_idle(busy);
@@ -874,44 +1014,364 @@ impl Host {
         if items.is_empty() {
             return;
         }
-        let skin = self.menu_skin();
-        let Some(popup) = OwnedMenu::new(true, skin.brush) else {
+        // The popup is opened here rather than tracked: `TrackPopupMenuEx` used to
+        // block this whole frame loop for the menu's lifetime, and its system
+        // window cannot be rounded or shadowed.
+        let tree = project(&items);
+        if let Some(session) = menu_window::Session::open(self, at, tree) {
+            // The IME is no longer blocked by the modal loop, so the composition
+            // that was being typed is dropped, as a lost focus drops it.
+            if let Some(event) = self.discard_ime(self.hwnd.get()) {
+                self.text(event);
+            }
+            self.menu_session.replace(Some(session));
+            self.menu_tracking.set(true);
+        }
+    }
+
+    /// Opens the dropdown of bar item `index`, replacing whatever menu was open.
+    /// `armed` marks a dropdown whose opening click is still held down, which is
+    /// the one its popup captures the mouse for.
+    pub(super) fn open_bar_menu(&self, index: usize, armed: bool) {
+        self.close_menu();
+        let Some((tree, anchor, title)) = self.bar_branch(index) else {
             return;
         };
-        let (mut actions, mut looks) = (Actions::default(), Looks::default());
-        populate(
-            popup.0,
-            items,
-            &mut Build {
-                actions: &mut actions,
-                looks: &mut looks,
-                brush: skin.brush,
-            },
-            &mut Vec::new(),
-            &mut Vec::new(),
-        );
-        self.context_menu.replace(Some(ContextMenu { looks, skin }));
-        let hwnd = self.hwnd.get();
-        // SAFETY: Both handles remain live during the modal call. No app or menu
-        // state is borrowed across tracking; the popup owns its action snapshot.
-        let id = unsafe {
-            TrackPopupMenuEx(
-                popup.0,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                at.x,
-                at.y,
-                hwnd,
-                null(),
-            )
-        };
-        drop(popup);
-        self.context_menu.replace(None);
-        if let Some(action) = u16::try_from(id)
-            .ok()
-            .and_then(|id| actions.table.remove(&id))
-        {
-            self.enqueue(Event::Named(action));
+        if let Some(session) = menu_window::Session::open_bar(self, anchor, title, armed, tree) {
+            // The IME is no longer blocked by a modal loop, so the composition
+            // that was being typed is dropped, as a lost focus drops it.
+            if let Some(event) = self.discard_ime(self.hwnd.get()) {
+                self.text(event);
+            }
+            self.menu_session.replace(Some(session));
+            self.menu_tracking.set(true);
+            self.bar_last.set(index);
+            self.bar_hot.set(Some(index));
         }
+        self.redraw_bar();
+    }
+
+    /// Samples bar item `index` and its caption, and brings the HMENU projection
+    /// the harness reads back in step with the model. This is where a dropdown's
+    /// rows are sampled now: the system's tracking loop, and with it
+    /// `WM_INITMENUPOPUP`, is gone.
+    fn bar_branch(&self, index: usize) -> Option<(menu_window::Tree, menu_view::Rect, String)> {
+        let hwnd = self.hwnd.get();
+        if hwnd.is_null() {
+            return None;
+        }
+        let anchor = bar_item_rect(hwnd, index)?;
+        let slot = self.app.try_borrow().ok()?;
+        let app = slot.as_deref()?;
+        let mut slot = self.menu.try_borrow_mut().ok()?;
+        let menu = slot.as_mut()?;
+        menu.refresh(index, app);
+        let title = menu.bar.get(index)?.title.clone();
+        let items = model(app, menu.branch(index)?);
+        (!items.is_empty()).then(|| (project(&items), anchor, title))
+    }
+
+    /// A click landed on the bar band. The item under the pointer opens its
+    /// dropdown, or closes it when it is the one already open — the same toggle a
+    /// click on a title gives in a native menu bar.
+    pub(super) fn bar_clicked(&self) {
+        let Some(index) = self.bar_item_under_cursor() else {
+            return;
+        };
+        if self.bar_hot.get() == Some(index) && self.menu_open() {
+            self.close_menu();
+            return;
+        }
+        self.open_bar_menu(index, true);
+    }
+
+    /// The pointer moved onto the bar band. The item under it lights when the bar
+    /// is active, and an open dropdown follows the pointer to its neighbour,
+    /// which is what the system's own tracking used to do.
+    pub(super) fn bar_moved(&self) {
+        // The system only sends WM_NCMOUSELEAVE to a window that asked for it,
+        // and the highlight must not outlive the pointer.
+        let hwnd = self.hwnd.get();
+        if !hwnd.is_null() {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE | TME_NONCLIENT,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: The struct describes this live window; the call only
+            // registers interest in its non-client mouse leave.
+            unsafe {
+                TrackMouseEvent(&mut track);
+            }
+        }
+        let Some(index) = self.bar_item_under_cursor() else {
+            // Between two captions, where a native bar lights nothing.
+            return;
+        };
+        if self.bar_menu_open() {
+            if self.bar_hot.get() != Some(index) {
+                self.open_bar_menu(index, false);
+            }
+        } else if self.bar_hot.get().is_some() && self.bar_hot.get() != Some(index) {
+            self.bar_last.set(index);
+            self.bar_hot.set(Some(index));
+            self.redraw_bar();
+        }
+    }
+
+    /// The pointer left the bar band. The highlight goes with it, unless the
+    /// pointer is on its way into a dropdown, which stays open.
+    pub(super) fn bar_left(&self) {
+        if self.bar_menu_open() {
+            return;
+        }
+        self.leave_bar();
+    }
+
+    /// The item under the cursor, in screen pixels. The bar's hit test is done
+    /// against the item rectangles rather than the message's own point, so the
+    /// same code answers a click and a move.
+    fn bar_item_under_cursor(&self) -> Option<usize> {
+        let mut point = POINT::default();
+        // SAFETY: A read-only query of the desktop's cursor position.
+        if unsafe { GetCursorPos(&mut point) } == 0 {
+            return None;
+        }
+        self.bar_item_at(point)
+    }
+
+    /// Whether the bar claims `vk` before the app sees it: the keys that used to
+    /// hand the whole bar to Win32's menu loop (Alt alone, F10, Alt plus a bar
+    /// access key), and, once the bar is lit, every key until it decides to give
+    /// one back.
+    pub(super) fn bar_claims(&self, vk: u16, flags: Modifiers) -> bool {
+        if flags.command() || flags.control() || flags.shift() {
+            return false;
+        }
+        // Fullscreen takes the bar off the window, so its activation keys go
+        // back to the app exactly as they did before the bar took over.
+        if self.fullscreen.get().is_some() {
+            return false;
+        }
+        if vk == VK_MENU || vk == VK_F10 {
+            return true;
+        }
+        if flags.option() && self.menu_access_key(vk) {
+            return true;
+        }
+        self.bar_hot.get().is_some()
+    }
+
+    /// Applies one key to the bar while no dropdown is open. Returns whether the
+    /// bar kept the key: an unclaimed one ends bar mode and goes on to the app,
+    /// which is what pressing an unclaimed letter does in a native bar.
+    pub(super) fn bar_key(&self, vk: u16, down: bool) -> bool {
+        // A release never changes the bar, and it is still the bar's once the
+        // press was: the app must not see half of a chord.
+        if !down {
+            return true;
+        }
+        match vk {
+            VK_MENU | VK_F10 => self.toggle_bar(),
+            VK_ESCAPE => self.leave_bar(),
+            VK_LEFT => self.step_bar(-1),
+            VK_RIGHT => self.step_bar(1),
+            VK_DOWN | VK_RETURN => {
+                if let Some(index) = self.bar_hot.get() {
+                    self.open_bar_menu(index, false);
+                }
+            }
+            // There is nothing above the bar.
+            VK_UP => {}
+            _ => {
+                if let Some(index) = self.bar_index_for_key(vk) {
+                    self.open_bar_menu(index, false);
+                    return true;
+                }
+                self.leave_bar();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `WM_SYSCOMMAND`'s `SC_KEYMENU`: Alt alone, or Alt plus a mnemonic, arrived
+    /// as a command because the key itself was passed on by something that did
+    /// not go through `offer_key`.
+    pub(super) fn bar_key_menu(&self, key: u16) {
+        let Some(letter) = char::from_u32(u32::from(key)) else {
+            // A zero here is the bare Alt, whose key is what enters bar mode.
+            self.toggle_bar();
+            return;
+        };
+        if let Some(index) = self.bar_index_for_char(letter) {
+            self.open_bar_menu(index, false);
+        }
+    }
+
+    /// Enters bar mode (Alt or F10), or leaves it when it is already on.
+    fn toggle_bar(&self) {
+        if self.bar_hot.get().is_some() {
+            self.leave_bar();
+            return;
+        }
+        let count = self.bar_count();
+        if count == 0 || self.fullscreen.get().is_some() {
+            return;
+        }
+        let index = self.bar_last.get().min(count - 1);
+        self.bar_hot.set(Some(index));
+        self.redraw_bar();
+    }
+
+    /// Moves the lit item along the bar by `delta`, stopping at either end.
+    fn step_bar(&self, delta: i32) {
+        let count = self.bar_count() as i32;
+        if count == 0 {
+            return;
+        }
+        let current = self.bar_hot.get().unwrap_or(self.bar_last.get()) as i32;
+        let next = (current + delta).clamp(0, count - 1) as usize;
+        if self.bar_hot.get() == Some(next) {
+            return;
+        }
+        self.bar_last.set(next);
+        self.bar_hot.set(Some(next));
+        self.redraw_bar();
+    }
+
+    /// Moves the open dropdown to the neighbouring bar item, which is what Right
+    /// and Left mean at the ends of a bar menu.
+    pub(super) fn walk_bar(&self, delta: i32) {
+        let count = self.bar_count() as i32;
+        if count == 0 {
+            return;
+        }
+        let current = self.bar_hot.get().unwrap_or(0) as i32;
+        let next = (current + delta).clamp(0, count - 1);
+        if next != current {
+            self.open_bar_menu(next as usize, false);
+        }
+    }
+
+    /// Ends bar mode and repaints the band without a lit item.
+    fn leave_bar(&self) {
+        if self.bar_hot.replace(None).is_none() {
+            return;
+        }
+        self.redraw_bar();
+    }
+
+    /// Repaints the bar band, which is where the one lit item is drawn. The paint
+    /// itself arrives as `WM_NCPAINT`, after the system has painted the frame.
+    fn redraw_bar(&self) {
+        let hwnd = self.hwnd.get();
+        if hwnd.is_null() || self.closing.get() || self.fullscreen.get().is_some() {
+            return;
+        }
+        // SAFETY: A frame invalidation for this thread's live window; it only
+        // schedules the paint, so it may run while a popup's session is borrowed.
+        unsafe {
+            RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
+        }
+    }
+
+    /// Paints the one lit bar item over the frame `DefWindowProc` just drew. With
+    /// the system's menu loop gone there is no `ODS_HOTLIGHT` to ask for it, so
+    /// the highlight is drawn here from the same `Kind::Bar` code every bar item
+    /// has always been drawn with.
+    pub(super) fn paint_hot_bar_item(&self, hwnd: HWND) {
+        let Some(index) = self.bar_hot.get() else {
+            return;
+        };
+        let Ok(menu) = self.menu.try_borrow() else {
+            return;
+        };
+        let Some(menu) = menu.as_ref() else {
+            return;
+        };
+        let Some(look) = menu
+            .bar
+            .get(index)
+            .and_then(|item| menu.looks.table.get(&item.look))
+        else {
+            return;
+        };
+        let Some(rect) = bar_item_rect(hwnd, index) else {
+            return;
+        };
+        // SAFETY: The window and its menu are live. The window DC is released
+        // before returning, and the item rectangle is inside the window.
+        unsafe {
+            let mut frame: RECT = zeroed();
+            if GetWindowRect(hwnd, &mut frame) == 0 {
+                return;
+            }
+            let item_rect = RECT {
+                left: rect.left - frame.left,
+                top: rect.top - frame.top,
+                right: rect.right - frame.left,
+                bottom: rect.bottom - frame.top,
+            };
+            let hdc = GetWindowDC(hwnd);
+            if hdc.is_null() {
+                return;
+            }
+            // The bar dims its captions when the window is not the foreground one,
+            // exactly as the system used to tell the owner-drawn item.
+            let active = GetForegroundWindow() == hwnd;
+            let item = DRAWITEMSTRUCT {
+                CtlType: ODT_MENU,
+                CtlID: 0,
+                itemID: index as u32,
+                itemAction: ODA_DRAWENTIRE,
+                itemState: ODS_SELECTED | if active { 0 } else { ODS_INACTIVE },
+                hwndItem: hwnd,
+                hDC: hdc,
+                rcItem: item_rect,
+                itemData: menu.bar[index].look,
+            };
+            paint(&item, look, &menu.skin);
+            ReleaseDC(hwnd, hdc);
+        }
+    }
+
+    /// Closes whatever popups are open and hands the window back to the editor.
+    /// `menu_tracking` keeps meaning "a menu is open": the app runs behind the
+    /// menu now, and the prompt, menu-bar refresh and wake paths read the flag.
+    pub(super) fn close_menu(&self) {
+        // Taking the session first, then dropping it, destroys the popups' windows
+        // while the editor still owns them; children go with their parents.
+        let session = self.menu_session.take();
+        self.menu_tracking.set(false);
+        drop(session);
+        if self.bar_hot.replace(None).is_some() {
+            self.redraw_bar();
+        }
+    }
+}
+
+/// The rectangle of bar item `index` in screen pixels, or `None` when the bar
+/// does not have that item. The bar is part of the window's non-client band, so
+/// the system measures its items without the menu being tracked.
+fn bar_item_rect(hwnd: HWND, index: usize) -> Option<menu_view::Rect> {
+    // SAFETY: Both calls only query this window's live menu.
+    unsafe {
+        let bar = GetMenu(hwnd);
+        if bar.is_null() {
+            return None;
+        }
+        let mut rect: RECT = zeroed();
+        if GetMenuItemRect(hwnd, bar, u32::try_from(index).ok()?, &mut rect) == 0 {
+            return None;
+        }
+        Some(menu_view::Rect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
     }
 }
 
@@ -919,19 +1379,13 @@ impl Host {
     /// Menus take the title bar's colors: the theme's title-bar background, or
     /// the system's light or dark menu color without one. Highlights take the
     /// window's theme accent before any system accent.
-    fn menu_skin(&self) -> Skin {
+    pub(super) fn menu_skin(&self) -> Skin {
         let (appearance, background, accent) = self.title_theme.get();
         let dark = appearance.unwrap_or(self.appearance.get()) == Appearance::Dark;
         Skin::new(dark, background, accent, self.dpi.get())
     }
 
     fn with_look<R>(&self, key: usize, f: impl FnOnce(&Look, &Skin) -> R) -> Option<R> {
-        if let Ok(context) = self.context_menu.try_borrow()
-            && let Some(context) = context.as_ref()
-            && let Some(look) = context.looks.table.get(&key)
-        {
-            return Some(f(look, &context.skin));
-        }
         let menu = self.menu.try_borrow().ok()?;
         let menu = menu.as_ref()?;
         let look = menu.looks.table.get(&key)?;
@@ -1120,7 +1574,32 @@ unsafe fn stroke(hdc: HDC, points: &[POINT], color: Rgb, width: i32) {
 /// # Safety
 /// `item` comes from WM_DRAWITEM and its DC is valid for the call.
 unsafe fn paint(item: &DRAWITEMSTRUCT, look: &Look, skin: &Skin) {
-    let (hdc, rect, state, dpi) = (item.hDC, item.rcItem, item.itemState, skin.dpi);
+    // SAFETY: The DC and rectangle come from WM_DRAWITEM for this item.
+    unsafe { paint_at(item.hDC, item.rcItem, item.itemState, look, skin) };
+    if matches!(look.kind, Kind::Item { .. }) {
+        // Keep the system's own submenu arrow from drawing over the item. Only
+        // the HMENU path has one; a self-drawn popup has no system decoration.
+        // SAFETY: The item's DC is live for the call.
+        unsafe {
+            ExcludeClipRect(
+                item.hDC,
+                item.rcItem.left,
+                item.rcItem.top,
+                item.rcItem.right,
+                item.rcItem.bottom,
+            );
+        }
+    }
+}
+
+/// The body of [`paint`]: draws one row into any DC. The HMENU path and the
+/// self-drawn popup share it, so the palette, the geometry, the check mark, the
+/// arrow and the separator can never drift apart between the two.
+///
+/// # Safety
+/// `hdc` is a live DC that `rect` lies inside.
+unsafe fn paint_at(hdc: HDC, rect: RECT, state: u32, look: &Look, skin: &Skin) {
+    let dpi = skin.dpi;
     let palette = &skin.palette;
     let px = |value| menu_skin::px(value, dpi);
     let prefix = if state & ODS_NOACCEL != 0 {
@@ -1259,10 +1738,125 @@ unsafe fn paint(item: &DRAWITEMSTRUCT, look: &Look, skin: &Skin) {
                         px(1),
                     );
                 }
-                // Keep the system's own submenu arrow from drawing over the item.
-                ExcludeClipRect(hdc, rect.left, rect.top, rect.right, rect.bottom);
             }
         }
+    }
+}
+
+/// The frame a popup's rows are painted in: where the panel sits inside its
+/// window, how its rows are measured, and which one is lit. The popup window
+/// keeps one so a hover can repaint the two rows it touched and nothing else.
+pub(super) struct Rows<'a> {
+    pub(super) rows: &'a [Row],
+    pub(super) metrics: menu_view::Metrics,
+    pub(super) panel: menu_view::Panel,
+    pub(super) origin: menu_view::Point,
+    pub(super) hot: Option<usize>,
+}
+
+impl Rows<'_> {
+    /// Paints every row the panel is showing.
+    ///
+    /// # Safety
+    /// `hdc` is a live DC whose origin is the popup window's top-left corner.
+    pub(super) unsafe fn paint(&self, hdc: HDC, skin: &Skin) {
+        let end = self
+            .panel
+            .offset
+            .saturating_add(self.panel.visible_rows)
+            .min(self.rows.len());
+        for index in self.panel.offset..end {
+            // SAFETY: The caller guarantees the DC is live and covers the panel.
+            unsafe { self.paint_row(hdc, skin, index) };
+        }
+    }
+
+    /// Paints one row and returns the rectangle it covered, which is exactly what
+    /// has to be uploaded again.
+    ///
+    /// # Safety
+    /// `hdc` is a live DC whose origin is the popup window's top-left corner.
+    pub(super) unsafe fn paint_row(
+        &self,
+        hdc: HDC,
+        skin: &Skin,
+        index: usize,
+    ) -> Option<menu_view::Rect> {
+        let area = menu_view::row_rect(self.rows, self.metrics, self.panel, self.origin, index)?;
+        let row = self.rows.get(index)?;
+        let kind = match row.kind {
+            menu_view::Kind::Separator => Kind::Separator,
+            menu_view::Kind::Item => Kind::Item { submenu: false },
+            menu_view::Kind::Submenu => Kind::Item { submenu: true },
+        };
+        // The same three pieces `populate` hands the HMENU: the caption with its
+        // access key marked, the chord beside it, and the shape to draw. The
+        // model keeps them apart so a self-drawn popup can decide for itself.
+        let look = Look::new(&label(&row.text, row.mnemonic), &row.shortcut, kind);
+        let mut state = 0;
+        if self.hot == Some(index) {
+            state |= ODS_SELECTED;
+        }
+        if !row.enabled {
+            state |= ODS_GRAYED;
+        }
+        if row.checked {
+            state |= ODS_CHECKED;
+        }
+        let rect = RECT {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        };
+        // SAFETY: The caller guarantees the DC is live and covers `area`.
+        unsafe { paint_at(hdc, rect, state, &look, skin) };
+        Some(area)
+    }
+}
+
+/// Measures a popup's rows with the menu font: the widest row and the tallest
+/// text, which is everything `menu_view::Metrics` needs to lay them out.
+///
+/// # Safety
+/// `hdc` is a live DC that can measure text.
+pub(super) unsafe fn measure_rows(hdc: HDC, skin: &Skin, rows: &[Row]) -> (i32, i32) {
+    let mut width = 0;
+    let mut text_height = 0;
+    // SAFETY: The skin's font is selected for the measurements and the previous
+    // font is restored before returning.
+    unsafe {
+        let previous = SelectObject(hdc, skin.font);
+        for row in rows
+            .iter()
+            .filter(|row| row.kind != menu_view::Kind::Separator)
+        {
+            let text = extent(hdc, &wide(&label(&row.text, row.mnemonic)), 0);
+            let shortcut = if row.shortcut.is_empty() {
+                0
+            } else {
+                extent(hdc, &wide(&row.shortcut), DT_NOPREFIX).0
+            };
+            width = width.max(menu_skin::popup_item_size(text, shortcut, skin.dpi).0);
+            text_height = text_height.max(text.1);
+        }
+        SelectObject(hdc, previous);
+    }
+    (width.max(1), text_height)
+}
+
+/// The rows a popup draws, the payload each row runs, and the rows of each row's
+/// own submenu, aligned by index so the view can name a row and the session can
+/// act on the same one. The whole tree is projected once, when the menu opens,
+/// because a submenu opens without asking the app anything.
+fn project(items: &[Item]) -> menu_window::Tree {
+    menu_window::Tree {
+        rows: items.iter().map(Item::row).collect(),
+        actions: items.iter().map(|item| item.action.clone()).collect(),
+        submenus: items
+            .iter()
+            .map(|item| (!item.children.is_empty()).then(|| Box::new(project(&item.children))))
+            .collect(),
     }
 }
 
@@ -1299,9 +1893,19 @@ mod tests {
                 sep.clone(),
                 MenuEntry {
                     caption: "Copy & Keep".into(),
+                    mnemonic: Some('K'),
                     command: Some("copy".into()),
                     args: r#"{"x":3}"#.into(),
                     shortcut: Some("super+shift+c".into()),
+                    ..Default::default()
+                },
+                MenuEntry {
+                    caption: "Recent".into(),
+                    children: vec![MenuEntry {
+                        caption: "a.txt".into(),
+                        command: Some("open_file".into()),
+                        ..Default::default()
+                    }],
                     ..Default::default()
                 },
                 MenuEntry {
@@ -1317,8 +1921,13 @@ mod tests {
                 sep,
             ],
         );
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].label, "Copy && Keep\tCtrl+Shift+C");
+        assert_eq!(items.len(), 3);
+        // The caption, its mnemonic and its shortcut are three pieces of data
+        // from here on; no '&' marker is left inside the text.
+        assert_eq!(items[0].text, "Copy & Keep");
+        assert_eq!(items[0].mnemonic, Some('K'));
+        assert_eq!(items[0].shortcut, "Ctrl+Shift+C");
+        assert_eq!(items[0].kind, menu_view::Kind::Item);
         assert!(!items[0].enabled && items[0].checked);
         assert_eq!(
             items[0].action,
@@ -1327,10 +1936,85 @@ mod tests {
                 args: r#"{"x":3}"#.into()
             }))
         );
-        assert_eq!(items[1].action, Some(Action::Zoom));
+        // The HMENU still gets the label it always got: the marker and the tab
+        // are put back together only for the native projection.
+        assert_eq!(
+            native_label(&items[0].text, items[0].mnemonic, &items[0].shortcut),
+            "Copy && &Keep\tCtrl+Shift+C"
+        );
+        // A row with children is a submenu even though it carries no command.
+        assert_eq!(items[1].kind, menu_view::Kind::Submenu);
+        assert_eq!(items[1].shortcut, "");
+        let projected = rows(&items);
+        assert_eq!(
+            projected[0],
+            Row {
+                text: "Copy & Keep".into(),
+                shortcut: "Ctrl+Shift+C".into(),
+                mnemonic: Some('K'),
+                kind: menu_view::Kind::Item,
+                enabled: false,
+                checked: true,
+                children: Vec::new(),
+            }
+        );
+        assert_eq!(projected[1].children.len(), 1);
+        assert_eq!(projected[1].children[0].text, "a.txt");
+        assert_eq!(items[2].action, Some(Action::Zoom));
         assert_eq!(accelerator("control+super+pageup"), "Ctrl+PgUp");
         assert_eq!(label("Find", Some('I')), "F&ind");
         assert_eq!(label("查找", Some('I')), "查找 (&I)");
         assert_eq!(label("Copy & Keep", Some('K')), "Copy && &Keep");
+    }
+
+    #[test]
+    fn the_projected_tree_keeps_the_payload_of_every_submenu_row() {
+        let items = model(
+            &TestApp,
+            &[MenuEntry {
+                caption: "Recent".into(),
+                children: vec![
+                    MenuEntry {
+                        caption: "a.txt".into(),
+                        command: Some("open_file".into()),
+                        args: r#"{"path":"a"}"#.into(),
+                        ..Default::default()
+                    },
+                    MenuEntry {
+                        caption: "More".into(),
+                        children: vec![MenuEntry {
+                            caption: "b.txt".into(),
+                            command: Some("open_file".into()),
+                            args: r#"{"path":"b"}"#.into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+        );
+        let tree = project(&items);
+        // Only the row with children is a submenu, and only it has a subtree.
+        assert_eq!(tree.rows.len(), 1);
+        assert_eq!(tree.actions, vec![None]);
+        assert_eq!(tree.submenus.len(), 1);
+        let branch = tree.submenus[0].as_deref().expect("a submenu");
+        // A submenu's own rows keep their payloads, which the popup runs when one
+        // of them is clicked; the HMENU projection never sees them again.
+        assert_eq!(
+            branch.actions[0],
+            Some(Action::Named(MenuCommand {
+                name: "open_file".into(),
+                args: r#"{"path":"a"}"#.into()
+            }))
+        );
+        // Nesting is carried to any depth: the third level is a tree of its own.
+        let deeper = branch.submenus[1].as_deref().expect("a nested submenu");
+        assert_eq!(deeper.rows[0].text, "b.txt");
+        assert_eq!(deeper.submenus, vec![None]);
+        // A row without children has no subtree, so the popup knows not to open
+        // one just because the row was lit.
+        assert_eq!(branch.submenus[0], None);
     }
 }

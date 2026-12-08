@@ -439,6 +439,9 @@ impl WindowHandle {
     /// Both variants use the same native borderless implementation on Windows.
     pub fn toggle_full_screen_with_mode(&self, _simple: bool) {
         let Some(hwnd) = self.hwnd() else { return };
+        // The bar comes off the window below, and a popup anchored to it would
+        // have nothing left to point at.
+        self.0.close_menu();
         let hwnd = hwnd.as_ptr();
         if let Some(old) = self.0.fullscreen.get() {
             // SAFETY: Restore the saved style and placement for this same HWND.
@@ -503,7 +506,7 @@ impl WindowHandle {
     }
 }
 
-fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
+pub(super) fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
     if monitor.is_null() {
         return None;
     }
