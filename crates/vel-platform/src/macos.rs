@@ -578,10 +578,12 @@ impl WindowHandle {
     }
     /// Applies a theme appearance to the title-bar view while the document still observes OS changes.
     /// None restores the system title bar. Background colors use straight-alpha sRGB channels.
+    /// `accent` colors the menus; AppKit draws its own menu highlights, so it is ignored here.
     pub fn set_title_bar_theme(
         &self,
         appearance: Option<Appearance>,
         background: Option<[f32; 4]>,
+        _accent: Option<[f32; 4]>,
     ) {
         let Some(window) = self.0.window() else {
             return;

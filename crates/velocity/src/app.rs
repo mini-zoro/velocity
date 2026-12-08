@@ -129,6 +129,15 @@ impl CommandStates {
         }
     }
 }
+/// What the native title bar follows: the theme's appearance and caption background,
+/// plus the accent the menus drawn in that bar highlight with. Every field is None when
+/// the title bar is left to the system.
+#[derive(Debug)]
+struct TitleBarTheme {
+    appearance: Option<Appearance>,
+    background: Option<[f32; 4]>,
+    accent: Option<[f32; 4]>,
+}
 #[derive(Clone, Debug, Serialize)]
 struct Sample {
     index: usize,
@@ -5510,8 +5519,8 @@ impl App {
             return;
         }
         self.title_theme = Some(key);
-        let (appearance, background) = self.title_bar_style();
-        w.set_title_bar_theme(appearance, background);
+        let theme = self.title_bar_style();
+        w.set_title_bar_theme(theme.appearance, theme.background, theme.accent);
     }
     /// The colour behind the window's drawables: the focused editor's background,
     /// which covers most of the first frame. (An interactive scene's own
@@ -5521,10 +5530,14 @@ impl App {
         self.view.editor_background(self.workspace.editor())
     }
 
-    fn title_bar_style(&self) -> (Option<Appearance>, Option<[f32; 4]>) {
+    fn title_bar_style(&self) -> TitleBarTheme {
         let settings = &self.workspace.editor().settings;
         if !settings.bool("themed_title_bar", true) {
-            return (None, None);
+            return TitleBarTheme {
+                appearance: None,
+                background: None,
+                accent: None,
+            };
         }
         let style = self.workspace.themes.ui.borrow_mut().style(
             crate::panels::StyleId::TitleBar.at(0),
@@ -5539,7 +5552,15 @@ impl App {
             Some(vel_theme::Keyword::Light) => Some(Appearance::Light),
             _ => None,
         };
-        (appearance, style.background)
+        // The native menu highlights with the theme's accent, so a menu selection is the
+        // same hue as every other selection in the app; the platform accent is only a
+        // fallback for when no theme colors the title bar.
+        let accent = Some(self.workspace.themes.ui.borrow().accent());
+        TitleBarTheme {
+            appearance,
+            background: style.background,
+            accent,
+        }
     }
     fn log_input(&self, kind: &str, event: impl std::fmt::Debug) {
         if self.options.log_input {

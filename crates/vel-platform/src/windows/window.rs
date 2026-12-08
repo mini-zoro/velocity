@@ -213,7 +213,8 @@ impl Host {
     pub(super) fn appearance_changed(&self) {
         let appearance = system_appearance();
         if self.appearance.replace(appearance) != appearance {
-            let (theme, bg) = self.title_theme.get();
+            // Caption colors do not depend on the accent; menus read it back from the same cell.
+            let (theme, bg, ..) = self.title_theme.get();
             self.apply_title_theme(theme, bg);
             // Menus without a theme color follow the system appearance.
             self.menu_dirty.set(true);
@@ -293,15 +294,17 @@ impl WindowHandle {
     }
 
     /// Sets the title bar mode; supported Windows builds also apply the caption color.
+    /// `accent` colors the menus drawn in the bar, ahead of the system accent.
     pub fn set_title_bar_theme(
         &self,
         appearance: Option<Appearance>,
         background: Option<[f32; 4]>,
+        accent: Option<[f32; 4]>,
     ) {
-        let theme = (appearance, background);
+        let theme = (appearance, background, accent);
         if self.0.title_theme.replace(theme) != theme {
             self.0.apply_title_theme(appearance, background);
-            // Menus are drawn in the title bar's colors.
+            // Menus are drawn in the title bar's colors and accent.
             self.0.menu_dirty.set(true);
         }
     }

@@ -28,12 +28,15 @@ use windows_sys::Win32::{
     Foundation::{
         CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WPARAM,
     },
-    Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT},
+    Graphics::{
+        Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute},
+        Gdi::{BeginPaint, ClientToScreen, EndPaint, PAINTSTRUCT},
+    },
     System::{
         LibraryLoader::GetModuleHandleW,
         Threading::{
             CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcessId,
-            INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS,
+            GetCurrentThreadId, INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS,
         },
     },
     UI::{
@@ -59,7 +62,9 @@ thread_local! {
 }
 
 type Factory = Box<dyn FnMut() -> Result<(WindowOptions, Box<dyn AppHandler>), String>>;
-type TitleTheme = (Option<Appearance>, Option<[f32; 4]>);
+/// Title bar appearance, caption background and menu accent; None in every slot leaves
+/// the bar and the menus to the system.
+type TitleTheme = (Option<Appearance>, Option<[f32; 4]>, Option<[f32; 4]>);
 
 #[derive(Clone)]
 pub struct WindowHandle(Rc<Host>);
@@ -463,7 +468,7 @@ impl Host {
             minimum_size: Cell::new(Size::default()),
             fullscreen: Cell::new(None),
             appearance: Cell::new(window::system_appearance()),
-            title_theme: Cell::new((None, None)),
+            title_theme: Cell::new((None, None, None)),
             menu_entries: RefCell::new(Vec::new()),
             menu_dirty: Cell::new(false),
             menu_tracking: Cell::new(false),
@@ -1441,12 +1446,21 @@ impl Host {
                 self.paint_menu_bar_edge(hwnd);
                 return Some(result);
             }
-            WM_ENTERMENULOOP => self.menu_tracking.set(true),
+            WM_ENTERMENULOOP => {
+                self.menu_tracking.set(true);
+                // Windows creates a popup window on first use and keeps it, so this
+                // usually rounds a cached window just before it is shown; when none
+                // exists yet, the WM_INITMENUPOPUP call below covers it.
+                round_menu_windows();
+            }
             WM_EXITMENULOOP => self.menu_tracking.set(false),
             WM_INITMENUPOPUP => {
                 if (lparam >> 16) & 0xffff == 0 {
                     self.refresh_popup(wparam as HMENU);
                 }
+                // Every popup announces itself here after its window is created, which
+                // is the point where its corners can actually be rounded.
+                round_menu_windows();
                 return None;
             }
             WM_COMMAND if lparam == 0 && (wparam >> 16) & 0xffff == 0 => {
@@ -1470,6 +1484,59 @@ impl Host {
 
 fn win_error(call: &str) -> String {
     format!("{call}: {}", io::Error::last_os_error())
+}
+
+/// The class name Windows gives every popup menu window. The app never creates one, so
+/// a menu's handle is only reachable by enumerating this thread while it is open.
+const MENU_WINDOW_CLASS: &str = "#32768";
+
+/// Asks DWM for rounded corners on this thread's popup menu windows.
+///
+/// A popup menu is a system-owned window that exists only while the modal tracking loop
+/// runs, so enumeration is the only way to reach it. DWM rounds the panel outside its
+/// window rectangle, which keeps every click that lands on the menu with the menu; a
+/// `SetWindowRgn` clip would instead let clicks at the corners fall through to the
+/// editor behind it. Neither a missing popup (WM_ENTERMENULOOP arrives before the first
+/// popup exists) nor a rejected DWM call is reported, because a square menu is still a
+/// working menu.
+fn round_menu_windows() {
+    let class = wide(MENU_WINDOW_CLASS);
+    // SAFETY: `class` outlives the enumeration, and the callback only reads it.
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(round_menu_window),
+            (&class as *const Vec<u16>) as LPARAM,
+        );
+    }
+}
+
+/// Rounds one enumerated window when it is a popup menu and ignores every other window
+/// of the thread.
+unsafe extern "system" fn round_menu_window(hwnd: HWND, data: LPARAM) -> i32 {
+    // SAFETY: round_menu_windows passes the class name it keeps alive for this call.
+    let wanted = unsafe { &*(data as *const Vec<u16>) };
+    let mut class = [0u16; 16];
+    // SAFETY: `class` is writable for its whole length and `hwnd` stays live for the call.
+    let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) };
+    let len = len.max(0) as usize;
+    // A failed lookup returns zero and a truncated name fails the length test, so an
+    // unknown window is left exactly as it was.
+    if len == 0 || len >= wanted.len() || class[..len] != wanted[..len] {
+        return 1;
+    }
+    let corner = DWMWCP_ROUND;
+    // SAFETY: The corner preference is one 32-bit attribute value; builds without DWM
+    // corner support reject the call and keep square corners.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&corner as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+    1
 }
 
 /// The Windows accent color (Settings › Personalization › Colors), stored by DWM as

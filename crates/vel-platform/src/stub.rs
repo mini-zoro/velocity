@@ -182,11 +182,13 @@ impl WindowHandle {
     pub fn request_frame_at(&self, _deadline: Instant) {}
     /// Enables continuous display-linked animation.
     pub fn set_animating(&self, _active: bool) {}
-    /// Portable no-op counterpart of native title-bar theming.
+    /// Portable no-op counterpart of native title-bar theming. The accent only
+    /// affects native menus, which this platform does not draw.
     pub fn set_title_bar_theme(
         &self,
         _appearance: Option<crate::Appearance>,
         _background: Option<[f32; 4]>,
+        _accent: Option<[f32; 4]>,
     ) {
     }
     /// Changes the native window title (a no-op on unsupported platforms).
