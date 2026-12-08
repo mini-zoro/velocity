@@ -51,12 +51,6 @@ pub(crate) struct Size {
     pub(crate) height: i32,
 }
 
-/// The physical pixels the popup's shadow needs on each side of its panel. The
-/// style owns the number, because it is also what the shadow is painted from.
-pub(crate) fn shadow_outset(dpi: u32) -> i32 {
-    menu_skin::popup_outset(dpi)
-}
-
 /// What a row does when it is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -338,6 +332,9 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// A popup that has not been touched yet, which is how a context menu opens
+    /// and how the tests describe a level on its own.
+    #[cfg(test)]
     pub(crate) fn new(level: Level) -> Self {
         Self {
             hot: None,
@@ -941,7 +938,7 @@ mod tests {
         // The same rule at every display scale: the panel always clears the bar
         // when there is room, and always flips rather than running off-screen.
         for dpi in [96, 120, 144] {
-            let shadow = shadow_outset(dpi);
+            let shadow = menu_skin::popup_outset(dpi);
             let tall = Rect {
                 left: 100,
                 top: 0,
@@ -989,7 +986,7 @@ mod tests {
         // A work area narrower than the panel keeps its leading edge on screen
         // and lets the panel run past the far edge, where nothing can fix it.
         for dpi in [96, 120, 144] {
-            let shadow = shadow_outset(dpi);
+            let shadow = menu_skin::popup_outset(dpi);
             let panel = layout(&[item("A"), item("B")], Metrics::new(15, 420, dpi), 2000);
             let narrow = Rect {
                 left: 0,
@@ -1070,7 +1067,7 @@ mod tests {
         // The row's own position is clamped into the work area, so a submenu
         // opened from a row at the bottom edge slides up rather than off-screen.
         for dpi in [96, 120, 144] {
-            let shadow = shadow_outset(dpi);
+            let shadow = menu_skin::popup_outset(dpi);
             let low_row = Rect {
                 left: 0,
                 top: work.bottom - menu_skin::px(26, dpi),
@@ -1156,8 +1153,6 @@ mod tests {
             assert_eq!(panel.visible_rows, 3);
             assert_eq!(panel.height, 2 * row_height + rule_height + 2 * padding);
             assert_eq!(panel.width, 200);
-            // The shadow ring the panel must clear scales with the display too.
-            assert_eq!(shadow_outset(dpi), menu_skin::popup_outset(dpi));
         }
     }
 }
