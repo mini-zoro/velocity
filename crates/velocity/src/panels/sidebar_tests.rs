@@ -164,6 +164,159 @@ fn tree_motion_expand_collapse_repetition_disabled_and_reduce_motion() {
     }
 }
 #[test]
+fn tree_motion_never_overlaps_rows_on_expand_collapse_or_offscreen_pull_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let scripts = root.join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    for n in 0..16 {
+        std::fs::write(scripts.join(format!("item_{n:02}.sh")), "echo ok\n").unwrap();
+    }
+    for n in 0..10 {
+        std::fs::write(root.join(format!("tail_{n:02}.txt")), "tail\n").unwrap();
+    }
+    let (mut w, mut p) = fixture(dir.path());
+    // Short viewport (10 rows = 240px) so expanding `scripts` pushes `tail_*` off-screen.
+    p.layout(Size {
+        width: 900.,
+        height: 270.,
+    });
+    w.editor_mut()
+        .settings
+        .set(SettingLayer::View, "tree_animation_enabled", json!(true));
+
+    let assert_disjoint_across_transition = |p: &Panels| {
+        let (started, _) = p.tree_motion.as_ref().expect("active tree motion");
+        for step in 0..=20 {
+            let at = *started + Duration::from_millis(step * 7);
+            let ease = p.tree_motion_ease(at);
+            let mut intervals: Vec<(usize, f64, f64)> = Vec::new();
+            for i in 0..p.side_rows.len() {
+                let (pos, clip) = p.tree_row_frame(i, ease);
+                let (y0, y1) = match clip {
+                    Some((ct, cb)) => (pos.max(ct), (pos + 1.).min(cb)),
+                    None => (pos, pos + 1.),
+                };
+                if y1 > y0 + 1e-6 {
+                    intervals.push((i, y0, y1));
+                }
+            }
+            for pair in intervals.windows(2) {
+                let (i0, a0, a1) = pair[0];
+                let (i1, b0, b1) = pair[1];
+                assert!(
+                    a1 <= b0 + 1e-6,
+                    "step {step}: row {i0} [{a0:.4}, {a1:.4}] overlapped row {i1} [{b0:.4}, {b1:.4}]"
+                );
+            }
+        }
+    };
+
+    // 1. Expand `scripts`: children reveal inside curtain without overlapping `scripts` or `tail_*`.
+    p.side_selected = p.side_rows.iter().position(|r| r.path == scripts).unwrap();
+    p.activate_side(&mut w, false).unwrap();
+    let deadline = Instant::now() + crate::test_timing::HANG_GUARD;
+    while p.loading.contains(&scripts) {
+        p.poll(&mut w, 0..1);
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_disjoint_across_transition(&p);
+
+    // Let expansion settle, then collapse `scripts`: `tail_*` were below the 270px viewport
+    // and must slide upward from below rather than flying down from root row 0.
+    p.tree_motion = None;
+    p.side_selected = p.side_rows.iter().position(|r| r.path == scripts).unwrap();
+    p.activate_side(&mut w, false).unwrap();
+    assert_disjoint_across_transition(&p);
+    let (started, _) = p.tree_motion.as_ref().unwrap();
+    let tail_idx = p
+        .side_rows
+        .iter()
+        .position(|r| r.path == root.join("tail_05.txt"))
+        .unwrap();
+    let start_pos = p.tree_row_position(tail_idx, *started + Duration::from_millis(5));
+    assert!(
+        start_pos > tail_idx as f64 + 1.,
+        "off-screen sibling should slide up from below, got {start_pos} for target {tail_idx}"
+    );
+
+    // 3. Interrupt mid-collapse by re-expanding immediately: still strictly disjoint.
+    p.side_selected = p.side_rows.iter().position(|r| r.path == scripts).unwrap();
+    p.activate_side(&mut w, false).unwrap();
+    assert_disjoint_across_transition(&p);
+}
+#[test]
+fn tree_motion_stays_viewport_bounded_and_skips_offscreen_churn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.txt"), "a").unwrap();
+    std::fs::write(root.join("b.txt"), "b").unwrap();
+    let (mut w, mut p) = fixture(dir.path());
+    p.layout(Size {
+        width: 900.,
+        height: 600.,
+    });
+    w.editor_mut()
+        .settings
+        .set(SettingLayer::View, "tree_animation_enabled", json!(true));
+
+    let near = root.join("near_dir");
+    let far = root.join("zz_far_dir");
+    let mut root_entries: Vec<Entry> = (0..5_000)
+        .map(|n| Entry {
+            path: if n == 0 {
+                near.clone()
+            } else if n == 4_999 {
+                far.clone()
+            } else {
+                root.join(format!("mid_{n:04}.rs"))
+            },
+            directory: n == 0 || n == 4_999,
+        })
+        .collect();
+    sort_sidebar_entries(&mut root_entries);
+    p.children.insert(root.clone(), root_entries);
+    p.children.insert(
+        near.clone(),
+        (0..5_000)
+            .map(|n| Entry {
+                path: near.join(format!("child_{n:04}.rs")),
+                directory: false,
+            })
+            .collect(),
+    );
+    p.children.insert(
+        far.clone(),
+        vec![Entry {
+            path: far.join("leaf.rs"),
+            directory: false,
+        }],
+    );
+    p.rebuild_side(&w);
+    p.tree_motion = None;
+
+    // Expanding a 5,000-child folder near the top keeps TreeMotion bounded to O(visible) rows.
+    p.expanded.insert(near.clone());
+    p.rebuild_side(&w);
+    let (_, motion) = p.tree_motion.as_ref().expect("near folder animates");
+    assert!(
+        motion.rows.len() <= 256,
+        "expected O(visible) motion window, got {} rows",
+        motion.rows.len()
+    );
+    p.paint(&w, &mut Scene::default());
+
+    // Toggling an off-screen folder 10,000 rows below the viewport triggers zero tree motion.
+    p.tree_motion = None;
+    p.expanded.insert(far);
+    p.rebuild_side(&w);
+    assert!(
+        p.tree_motion.is_none(),
+        "off-screen tree changes must not schedule viewport animation frames"
+    );
+}
+#[test]
 fn index_files_toggle_leaves_searchable_file_lists_including_gitignored_target() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().canonicalize().unwrap().join("target")).unwrap();
