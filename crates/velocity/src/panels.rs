@@ -1698,15 +1698,18 @@ impl Panels {
         let row_h = 24. * self.ui_scale;
         self.side_scroll.row_height = row_h;
         let old_len = self.side_rows.len();
-        let animate = self.tree_animation_allowed(workspace);
         let first_folder = self.folder_row_base(workspace);
         let old_offset = self.side_scroll.offset;
         let old_in_view = self.side_scroll.visible();
-        let span = (old_in_view.end - old_in_view.start).max(32);
         let old_first = old_in_view.start.saturating_sub(first_folder).min(old_len);
         let old_last = old_in_view.end.saturating_sub(first_folder).min(old_len);
+        let animate = self.tree_animation_allowed(workspace)
+            && self.side_visible
+            && self.sidebar_reveal.is_none()
+            && old_last > old_first;
+        let span = (old_in_view.end - old_in_view.start).max(32);
         let old_ease = self.tree_motion_ease(now);
-        let mut old_map = if animate && old_len > 0 {
+        let mut old_map = if animate {
             let snap_start = old_first.saturating_sub(span * 2);
             let snap_end = (old_last + span * 2).min(old_len);
             let mut map = HashMap::with_capacity(snap_end.saturating_sub(snap_start));
