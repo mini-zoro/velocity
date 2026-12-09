@@ -6146,6 +6146,16 @@ impl AppHandler for App {
                 )?
             }
         };
+        #[cfg(windows)]
+        if let Some(reason) = renderer.software_fallback() {
+            // Rare and slower: keep a trace a user can send back with a report.
+            crate::report::append_diagnostics(
+                crate::startup_failure::LOG_NAME,
+                &[format!(
+                    "hardware graphics failed, drawing with WARP: {reason}"
+                )],
+            );
+        }
         self.renderer = Some(renderer);
         for record in std::mem::take(&mut self.workspace.telemetry) {
             self.reporter.emit(record)?;

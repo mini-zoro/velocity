@@ -54,6 +54,45 @@ function Assert-Executable([string] $Path, [int] $Subsystem, [string] $Version) 
     if ($info.ProductName -ne 'Velocity' -or $info.ProductVersion -ne $Version) {
         throw "Missing or incorrect version resource: $Path"
     }
+    # A clean Windows 10 has no Visual C++ Redistributable: the hybrid CRT links
+    # vcruntime statically and keeps only the Universal CRT, which Windows ships.
+    $imports = Get-ImportedDlls $Path
+    $runtime = $imports | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|vccorlib)' }
+    if ($runtime) { throw "$Path imports the Visual C++ runtime ($($runtime -join ', ')); build with crt-static" }
+    if (-not ($imports -contains 'api-ms-win-crt-runtime-l1-1-0.dll')) {
+        throw "$Path links the Universal CRT statically; the hybrid CRT link arguments are missing"
+    }
+}
+
+# The DLL names in a PE32+ image's import directory, lowercase.
+function Get-ImportedDlls([string] $Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+    $sections = [BitConverter]::ToUInt16($bytes, $pe + 6)
+    $optional = $pe + 24
+    $table = $optional + [BitConverter]::ToUInt16($bytes, $pe + 20)
+    $offset = {
+        param([uint32] $rva)
+        for ($i = 0; $i -lt $sections; $i++) {
+            $section = $table + 40 * $i
+            $start = [BitConverter]::ToUInt32($bytes, $section + 12)
+            $size = [Math]::Max([BitConverter]::ToUInt32($bytes, $section + 8), [BitConverter]::ToUInt32($bytes, $section + 16))
+            if ($rva -ge $start -and $rva -lt $start + $size) {
+                return [BitConverter]::ToUInt32($bytes, $section + 20) + $rva - $start
+            }
+        }
+        throw "Import RVA outside every section: $Path"
+    }
+    $directory = & $offset ([BitConverter]::ToUInt32($bytes, $optional + 120))
+    $names = @()
+    for ($entry = $directory; ; $entry += 20) {
+        $name = [BitConverter]::ToUInt32($bytes, $entry + 12)
+        if ($name -eq 0) { break }
+        $start = & $offset $name
+        $end = [Array]::IndexOf($bytes, [byte] 0, [int] $start)
+        $names += [Text.Encoding]::ASCII.GetString($bytes, $start, $end - $start).ToLowerInvariant()
+    }
+    $names
 }
 
 Push-Location $repo

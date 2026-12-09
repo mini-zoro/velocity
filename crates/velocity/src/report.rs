@@ -320,15 +320,20 @@ pub fn memory_guard_log_path() -> Option<PathBuf> {
 /// instead of a bare crash. Best effort: a missing directory or an unwritable
 /// file never affects startup.
 pub fn append_diagnostics(name: &str, lines: &[String]) {
+    if let Some(directory) = diagnostics_directory() {
+        append_diagnostics_in(&directory, name, lines);
+    }
+}
+
+/// Where [`append_diagnostics`] writes, so a message can point the user at it.
+pub fn diagnostics_directory() -> Option<PathBuf> {
     let dir = std::env::var_os("VELOCITY_LOG_DIR");
     let home = std::env::var_os(if cfg!(windows) {
         "LOCALAPPDATA"
     } else {
         "HOME"
     });
-    if let Ok(directory) = log_directory(dir.as_deref(), home.as_deref()) {
-        append_diagnostics_in(&directory, name, lines);
-    }
+    log_directory(dir.as_deref(), home.as_deref()).ok()
 }
 
 /// Rotated once past this size, so a diagnostic log never grows without bound.

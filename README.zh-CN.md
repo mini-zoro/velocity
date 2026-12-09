@@ -75,11 +75,15 @@ Velocity 逐项跟踪与 Sublime Text 4 的功能对照：**已完成 380 项，
 </details>
 
 <details>
-<summary><b>Windows</b> 10 或 11，x64</summary>
+<summary><b>Windows</b> 10（1703 或更新版本）或 11，x64</summary>
 
 - `Velocity-<版本>-windows-x64-setup.exe`：为当前用户安装，带开始菜单项、资源管理器“打开方式”
   和可选的 PATH 设置。
 - `Velocity-<版本>-windows-x64.zip`：免安装版，运行 `velocity.exe`；`vel.exe` 是命令行客户端。
+
+不需要安装 Visual C++ 运行库。Velocity 用 DirectX 12 绘制；显卡驱动不支持时，会改用 Windows
+自带的软件渲染。如果无法启动，Velocity 会弹窗说明原因，并写入
+`%LOCALAPPDATA%\Velocity\Logs\startup.log`。
 
 安装包没有代码签名，首次运行时 SmartScreen 可能会提示。
 

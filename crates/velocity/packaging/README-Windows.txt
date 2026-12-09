@@ -1,10 +1,15 @@
 Velocity for Windows x64
 ========================
 
-Windows 10/11 x64 and a DirectX 12-capable graphics driver are required.
+Windows 10 (version 1703 or later) or Windows 11, x64, is required. No Visual
+C++ Redistributable is needed. Velocity draws with DirectX 12 and falls back to
+the software renderer built into Windows when the graphics driver cannot.
 Extract the entire ZIP and open velocity.exe, or run the optional per-user
 installer. No administrator permission is needed. Both distributions use
 %APPDATA%\Velocity for your profile, not the application directory.
+
+If Velocity cannot start, it shows the reason in a dialog and appends it to
+%LOCALAPPDATA%\Velocity\Logs\startup.log. Include that file in a report.
 
 These builds are unsigned. Verify the ZIP or installer against SHA256SUMS on
 the release page before opening it. For example, in PowerShell:

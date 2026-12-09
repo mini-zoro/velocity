@@ -6,6 +6,22 @@ test HWND through DX12. The native backend assumes Windows 10/11-era desktop
 APIs; the build target is x86_64-pc-windows-msvc. W1 defines the profile, pipe
 and DX12 surface.
 
+## Startup on a clean Windows 10
+
+- The minimum is Windows 10 1703: the executable imports
+  `SetProcessDpiAwarenessContext`, which older builds lack, so they refuse to
+  load it with a system error instead of failing silently.
+- Release builds use the hybrid CRT (`.cargo/config.toml` plus the velocity
+  build script): vcruntime is linked statically and the Universal CRT, part of
+  Windows 10, stays a shared DLL. No Visual C++ Redistributable is required, and
+  `scripts/package-windows.ps1` rejects a binary that imports one.
+- A hardware DX12 adapter that cannot create a device or a usable swap chain is
+  replaced by WARP, the software adapter in Windows; the reason goes to
+  `%LOCALAPPDATA%\Velocity\Logs\startup.log`. A working adapter never pays for it.
+- `velocity.exe` has no console. An interactive launch that fails (an error or a
+  panic that reaches `main`) appends the reason to `startup.log` and shows it in
+  a message box, with a hint for a stuck earlier process or a graphics driver.
+
 ## Native lifecycle
 
 - Each top-level HWND owns one handler. WM_CLOSE runs the app's window-close
