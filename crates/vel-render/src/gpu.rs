@@ -203,7 +203,7 @@ impl Renderer {
         timestamps: bool,
         cache_dir: &Path,
         mut phase: impl FnMut(&'static str),
-        adapter_selected: impl FnOnce(&wgpu::AdapterInfo) -> Result<(), String>,
+        adapter_selected: impl FnMut(&wgpu::AdapterInfo) -> Result<(), String>,
     ) -> Result<Self, String> {
         let window = NativeWindow::new(hwnd as isize).ok_or("null window handle")?;
         let (gpu, surface, config, times) = GpuContext::for_surface(
@@ -259,6 +259,11 @@ impl Renderer {
         };
         Ok(Self::assemble(gpu, None, config, false, times, |_| {}))
     }
+    /// Why the hardware adapter failed and rendering fell back to WARP, the
+    /// software adapter that ships with Windows; `None` on a hardware adapter.
+    pub fn software_fallback(&self) -> Option<&str> {
+        self.gpu.software_fallback()
+    }
     fn assemble(
         gpu: Rc<GpuContext>,
         target: Option<(wgpu::Surface<'static>, NativeWindow)>,
@@ -309,7 +314,8 @@ impl Renderer {
             "device_creation_ms":times.device_ms,
             "shader_module_ms":times.shader_ms,
             "pipeline_creation_ms":times.pipeline_ms,
-            "surface_format":format!("{:?}",config.format)
+            "surface_format":format!("{:?}",config.format),
+            "software_fallback":gpu.software_fallback()
         });
         let (surface, window) = target.unzip();
         Self {

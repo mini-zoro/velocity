@@ -138,6 +138,12 @@ fn preferred_languages() -> Vec<String> {
     Vec::new()
 }
 
+/// The user's preferred UI languages from the operating system, most preferred
+/// first, for text shown before any catalog or setting has loaded.
+pub fn system_languages() -> Vec<String> {
+    preferred_languages()
+}
+
 /// One language's validated English-to-localized string map.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Catalog {

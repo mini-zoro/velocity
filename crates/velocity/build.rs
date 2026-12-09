@@ -30,6 +30,7 @@ fn main() -> io::Result<()> {
     // The runtime binary-searches these slash-separated resource IDs.
     files.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    hybrid_crt();
     #[cfg(windows)]
     if env::var("TARGET").is_ok_and(|target| target == "x86_64-pc-windows-msvc") {
         windows_resources(&out)?;
@@ -157,6 +158,22 @@ fn windows_resources(out: &Path) -> io::Result<()> {
         println!("cargo:rustc-link-arg-bin={bin}={}", res.display());
     }
     Ok(())
+}
+
+/// With crt-static (see .cargo/config.toml) the Visual C++ runtime is linked into
+/// the executables, so they no longer need VCRUNTIME140.dll. The Universal CRT is
+/// part of Windows 10, so swap its static library back for the system DLL: the
+/// binaries stay small and share ucrtbase.dll with every other process.
+/// https://learn.microsoft.com/en-us/cpp/c-runtime-library/crt-library-features
+fn hybrid_crt() {
+    let msvc = env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc");
+    let crt_static = env::var("CARGO_CFG_TARGET_FEATURE")
+        .is_ok_and(|features| features.split(',').any(|feature| feature == "crt-static"));
+    if msvc && crt_static {
+        for arg in ["/NODEFAULTLIB:libucrt.lib", "/DEFAULTLIB:ucrt.lib"] {
+            println!("cargo:rustc-link-arg={arg}");
+        }
+    }
 }
 
 fn inventory(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> io::Result<()> {

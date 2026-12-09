@@ -39,6 +39,8 @@ pub(super) struct GpuContext {
     pub(super) cache_loaded_bytes: usize,
     pub(super) has_queries: bool,
     lost: Arc<AtomicBool>,
+    /// Why the hardware adapter was abandoned for WARP, if it was.
+    software_fallback: Option<String>,
 }
 
 #[derive(Default)]
@@ -50,15 +52,15 @@ pub(super) struct CreationTimes {
 
 impl GpuContext {
     pub(super) fn for_surface(
-        create_surface: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Surface<'static>, String>,
-        configure: impl FnOnce(
+        create_surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>, String>,
+        configure: impl Fn(
             &wgpu::Surface<'static>,
             &wgpu::Adapter,
             &wgpu::Device,
         ) -> Result<wgpu::SurfaceConfiguration, String>,
         timestamps: bool,
         cache_dir: &Path,
-        adapter_selected: impl FnOnce(&wgpu::AdapterInfo) -> Result<(), String>,
+        mut adapter_selected: impl FnMut(&wgpu::AdapterInfo) -> Result<(), String>,
         phase: &mut impl FnMut(&'static str),
     ) -> Result<
         (
@@ -89,24 +91,69 @@ impl GpuContext {
             phase("surface_configured");
             return Ok((gpu, surface, config, CreationTimes::default()));
         }
-        let adapter = Self::request_adapter(&instance, Some(&surface))?;
+        let adapter = Self::request_adapter(&instance, Some(&surface), false)?;
         adapter_selected(&adapter.get_info())?;
         phase("adapter");
         let mut times = CreationTimes::default();
-        let parts = DeviceParts::request(&adapter, timestamps, &mut times)?;
-        phase("device_queue");
-        let config = configure(&surface, &adapter, &parts.device)?;
-        phase("surface_configured");
+        let (adapter, surface, parts, config, software_fallback) = match Self::open(
+            &adapter, &surface, timestamps, &mut times, &configure, phase,
+        ) {
+            Ok((parts, config)) => (adapter, surface, parts, config, None),
+            // Some drivers report a DX12 adapter that then cannot create a device
+            // or a swap chain. WARP, the software adapter that ships with Windows,
+            // draws on the CPU: slower, but the editor opens instead of failing.
+            // Only this failure path pays for the second attempt.
+            Err(hardware)
+                if cfg!(windows) && adapter.get_info().device_type != wgpu::DeviceType::Cpu =>
+            {
+                let failed = format!("{}: {hardware}", adapter.get_info().name);
+                let both = |software: String| format!("{failed}; software rendering: {software}");
+                // A window has one swap chain: release the hardware attempt first.
+                drop(surface);
+                drop(adapter);
+                let surface = create_surface(&instance)?;
+                let software =
+                    Self::request_adapter(&instance, Some(&surface), true).map_err(both)?;
+                adapter_selected(&software.get_info())?;
+                let (parts, config) = Self::open(
+                    &software, &surface, timestamps, &mut times, &configure, phase,
+                )
+                .map_err(both)?;
+                (software, surface, parts, config, Some(failed))
+            }
+            Err(error) => return Err(error),
+        };
         let gpu = Rc::new(Self::new(
             instance,
             adapter,
             parts,
             Some(cache_dir),
+            software_fallback,
             &mut times,
         ));
         phase("shader_module");
         NATIVE.with_borrow_mut(|slot| *slot = Rc::downgrade(&gpu));
         Ok((gpu, surface, config, times))
+    }
+
+    /// Device, queue and a configured surface on one adapter.
+    fn open(
+        adapter: &wgpu::Adapter,
+        surface: &wgpu::Surface<'static>,
+        timestamps: bool,
+        times: &mut CreationTimes,
+        configure: &impl Fn(
+            &wgpu::Surface<'static>,
+            &wgpu::Adapter,
+            &wgpu::Device,
+        ) -> Result<wgpu::SurfaceConfiguration, String>,
+        phase: &mut impl FnMut(&'static str),
+    ) -> Result<(DeviceParts, wgpu::SurfaceConfiguration), String> {
+        let parts = DeviceParts::request(adapter, timestamps, times)?;
+        phase("device_queue");
+        let config = configure(surface, adapter, &parts.device)?;
+        phase("surface_configured");
+        Ok((parts, config))
     }
 
     pub(super) fn offscreen() -> Result<(Rc<Self>, CreationTimes), String> {
@@ -120,10 +167,10 @@ impl GpuContext {
             return Ok((gpu, CreationTimes::default()));
         }
         let instance = Self::make_instance();
-        let adapter = Self::request_adapter(&instance, None)?;
+        let adapter = Self::request_adapter(&instance, None, false)?;
         let mut times = CreationTimes::default();
         let parts = DeviceParts::request(&adapter, false, &mut times)?;
-        let gpu = Rc::new(Self::new(instance, adapter, parts, None, &mut times));
+        let gpu = Rc::new(Self::new(instance, adapter, parts, None, None, &mut times));
         HEADLESS.with_borrow_mut(|slot| *slot = Rc::downgrade(&gpu));
         Ok((gpu, times))
     }
@@ -143,11 +190,14 @@ impl GpuContext {
     fn request_adapter(
         instance: &wgpu::Instance,
         surface: Option<&wgpu::Surface<'static>>,
+        software: bool,
     ) -> Result<wgpu::Adapter, String> {
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: surface,
             // DX12 ranks CPU adapters behind hardware, but leaves WARP eligible.
+            // `software` asks for WARP itself after a hardware adapter failed.
+            force_fallback_adapter: software,
             ..Default::default()
         }))
         .map_err(|e| {
@@ -164,6 +214,7 @@ impl GpuContext {
         adapter: wgpu::Adapter,
         parts: DeviceParts,
         cache_dir: Option<&Path>,
+        software_fallback: Option<String>,
         times: &mut CreationTimes,
     ) -> Self {
         let DeviceParts {
@@ -279,6 +330,7 @@ impl GpuContext {
             cache_loaded_bytes: cache_bytes.as_ref().map_or(0, Vec::len),
             has_queries,
             lost,
+            software_fallback,
         }
     }
 
@@ -334,6 +386,10 @@ impl GpuContext {
 
     pub(super) fn has_cache(&self) -> bool {
         self.cache.is_some()
+    }
+
+    pub(super) fn software_fallback(&self) -> Option<&str> {
+        self.software_fallback.as_deref()
     }
 
     pub(super) fn trim_layouts(&self) {

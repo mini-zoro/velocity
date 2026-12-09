@@ -1,0 +1,8 @@
+# Windows release builds must start on a clean Windows 10 without the Visual C++
+# Redistributable. crt-static removes the VCRUNTIME140.dll import; the velocity
+# build script then links the Universal CRT dynamically again (the "hybrid CRT"),
+# because ucrtbase.dll ships with every Windows 10 and stays shared between
+# processes. scripts/package-windows.ps1 rejects a package that still imports the
+# Visual C++ runtime, so an environment RUSTFLAGS that overrides this is caught.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

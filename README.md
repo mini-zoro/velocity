@@ -81,12 +81,16 @@ Download the latest build from [GitHub Releases](https://github.com/mini-zoro/ve
 </details>
 
 <details>
-<summary><b>Windows</b> 10 or 11, x64</summary>
+<summary><b>Windows</b> 10 (version 1703 or later) or 11, x64</summary>
 
 - `Velocity-<version>-windows-x64-setup.exe` installs for the current user, with a Start menu
   entry, Explorer "Open with" and an optional PATH entry.
 - `Velocity-<version>-windows-x64.zip` is portable: run `velocity.exe`; `vel.exe` is the
   command-line client.
+
+No Visual C++ Redistributable is needed. Velocity draws with DirectX 12; if the graphics
+driver cannot, it falls back to Windows' built-in software renderer. If Velocity cannot
+start, it says why in a dialog and in `%LOCALAPPDATA%\Velocity\Logs\startup.log`.
 
 The builds are not code-signed, so SmartScreen may warn on the first launch.
 

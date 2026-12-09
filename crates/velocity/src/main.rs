@@ -79,6 +79,8 @@ mod settings_sync;
 mod settings_ui;
 mod shared_document;
 mod shipped;
+#[cfg(any(windows, test))]
+mod startup_failure;
 mod stats;
 mod status_position;
 #[cfg(test)]
@@ -155,8 +157,24 @@ fn main() {
     }
     let entered = Instant::now();
     let wall = SystemTime::now();
-    if let Err(e) = run(entered, wall, gui_launch::Startup::take()) {
+    // A Windows GUI launch has no console: catch a panic here too, so either kind
+    // of failure reaches startup_failure instead of vanishing with stderr.
+    #[cfg(windows)]
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run(entered, wall, gui_launch::Startup::take())
+    }))
+    .unwrap_or_else(|payload| {
+        Err(format!(
+            "internal error: {}",
+            startup_failure::panic_message(payload.as_ref())
+        ))
+    });
+    #[cfg(not(windows))]
+    let result = run(entered, wall, gui_launch::Startup::take());
+    if let Err(e) = result {
         eprintln!("velocity: {e}");
+        #[cfg(windows)]
+        startup_failure::report(&e);
         std::process::exit(1);
     }
 }
@@ -290,6 +308,8 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
         print!("{}", cli::HELP);
         return Ok(());
     };
+    #[cfg(windows)]
+    startup_failure::arm(options.mode == Mode::Interactive);
     if options.version {
         println!("Velocity {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
