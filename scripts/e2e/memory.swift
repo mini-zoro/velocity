@@ -10,7 +10,7 @@
 // Environment:
 //   E2E_ROOT              repository checkout that supplies the project files
 //   E2E_MEMORY_LAUNCHERS  "before=/a/velocity,after=/b/velocity": run each build, interleaved
-//   E2E_MEMORY_ROUNDS     sessions per build (default 2)
+//   E2E_MEMORY_ROUNDS     sessions per build (default 3)
 //   E2E_MEMORY_LIMITS     "single=MiB,window=MiB" overrides the gate below
 //   E2E_MEMORY_DIAG       1: drawable states, footprint/vmmap/heap dumps and a
 //                         MallocStackLogging session for allocation attribution
@@ -437,8 +437,12 @@ func scenarioMemory(_ options: ArraySlice<String>) -> Never {
         if parts[0] == "window" { windowLimit = value }
     }
     let builds = memoryBuilds(env, root: root)
-    // An A/B comparison takes the median of three sessions per build.
-    let rounds = max(1, explicitRounds ?? (builds.count > 1 ? 3 : 2))
+    // An A/B comparison already takes the median of three sessions per build.
+    // With two samples there is no observed middle sample. This implementation
+    // averages the pair, so one shared-runner outlier moves the verdict halfway
+    // toward failure. Three rounds tolerate one outlier while keeping the gate
+    // limits unchanged.
+    let rounds = max(1, explicitRounds ?? 3)
     report.info("screens", detail: NSScreen.screens.map { "\($0.frame.width)x\($0.frame.height)@\($0.backingScaleFactor)x" }.joined(separator: ", "))
     report.info("builds", detail: "\(builds.count): " + builds.map { "\($0.label)=\($0.launcher.path)" }.joined(separator: " ")
         + " (E2E_MEMORY_LAUNCHERS=\(env["E2E_MEMORY_LAUNCHERS"] ?? "unset") E2E_VELOCITY=\(env["E2E_VELOCITY"] ?? "unset") rounds=\(rounds))")
