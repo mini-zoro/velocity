@@ -25,6 +25,12 @@
 // 2-to-3 step during animations, about one window surface) appears at most once,
 // so the check is that one block stays within 2 MiB.
 //
+// A sampled display gap longer than one measured display period plus one sampler
+// period means that at least one displayed update could not have been observed.
+// Its jump and the immediately following jump are kept in the raw metric and
+// reported, but are left out of the judged metric because the sampler cannot
+// distinguish a missed observation or its rejoin from a jump.
+//
 // Every step prints a line first (stdout is line-buffered, and a fatal signal
 // prints a backtrace), so a crash shows its last checkpoint.
 //
@@ -111,10 +117,12 @@ private struct DragMetrics {
     var frameMs = Double.nan
     var lateFrameShare = 0.0
     var frameLatencyMs = Double.nan
-    /// Every frame, including the first two after a freeze.
+    /// Every frame, including the first two after a freeze and sampled gaps.
     var maxJumpAll = Double.nan
     /// Frame intervals over 2.5 times the usual one: the whole session stalled.
     var freezes = 0
+    /// Frame intervals for which the sampler could have missed a displayed update.
+    var sampleGapExclusions: [Double] = []
     var lagMs = Double.nan
     var sampleP95Ms = Double.nan
     var postP95Ms = Double.nan
@@ -123,10 +131,12 @@ private struct DragMetrics {
     var realtime = false
 
     var line: String {
-        String(format: "moving=%d floating=%.1f%% err_med=%.2f err_p95=%.2f max_jump_frame=%.2f max_jump_120hz=%.2f max_jump_raw=%.2f entry_jump=%.2f entry_shift=%.2f stall_120hz=%.1f%% frame_ms=%.1f late_frames=%.1f%% freezes=%d max_jump_frame_all=%.2f frame_latency_ms=%.1f lag_ms=%.1f sample_dt_p95_ms=%.1f post_p95_ms=%.2f post_late_p95_ms=%.1f post_late_max_ms=%.1f realtime=%@",
+        let gaps = sampleGapExclusions.map { String(format: "%.1f", $0) }.joined(separator: ",")
+        let gapLimit = frameMs.isFinite ? frameMs + sampleTick * 1000 : .nan
+        return String(format: "moving=%d floating=%.1f%% err_med=%.2f err_p95=%.2f max_jump_frame=%.2f max_jump_120hz=%.2f max_jump_raw=%.2f entry_jump=%.2f entry_shift=%.2f stall_120hz=%.1f%% frame_ms=%.1f sample_gap_limit_ms=%.1f late_frames=%.1f%% freezes=%d sample_gap_exclusions=%d sample_gap_ms=[%@] max_jump_frame_all=%.2f frame_latency_ms=%.1f lag_ms=%.1f sample_dt_p95_ms=%.1f post_p95_ms=%.2f post_late_p95_ms=%.1f post_late_max_ms=%.1f realtime=%@",
                moving, floatingShare * 100, errorMedian, errorP95, maxJump, maxJump120, maxJumpRaw, entryJump,
-               entryShift, stallShare * 100, frameMs, lateFrameShare * 100, freezes, maxJumpAll, frameLatencyMs, lagMs,
-               sampleP95Ms, postP95Ms,
+               entryShift, stallShare * 100, frameMs, gapLimit, lateFrameShare * 100, freezes,
+               sampleGapExclusions.count, gaps, maxJumpAll, frameLatencyMs, lagMs, sampleP95Ms, postP95Ms,
                postLateP95Ms, postLateMaxMs, realtime ? "yes" : "no")
     }
 }
@@ -441,10 +451,21 @@ private func measure(_ samples: [DragSample], log: [Posted], press: CGPoint, leg
     // after it, where the tab rejoins the pointer, are not judged as jumps.
     let frozen = intervals.map { $0 > metrics.frameMs * 2.5 }
     metrics.freezes = frozen.filter { $0 }.count
+    // At 240 Hz, observation phase can add one sampler period to a normal display
+    // interval. A longer interval means a displayed update was unobserved, so its
+    // residual jump cannot be separated from a sampler drop. Keep it in maxJumpAll
+    // and report the interval while excluding that jump and the immediate rejoin
+    // jump from the verdict.
+    let sampleGapLimit = metrics.frameMs.isFinite ? metrics.frameMs + sampleTick * 1000 : .infinity
+    let sampledGaps = intervals.map { $0 > sampleGapLimit }
+    metrics.sampleGapExclusions = intervals.enumerated().compactMap { index, interval in
+        sampledGaps[index] ? interval : nil
+    }
     let frameJumps = zip(residuals, residuals.dropFirst()).map { gap($1, $0) }
     metrics.maxJumpAll = frameJumps.max() ?? .nan
     metrics.maxJump = frameJumps.indices.filter { k in
-        !frozen[k] && !(k > 0 && frozen[k - 1])
+        !frozen[k] && !(k > 0 && frozen[k - 1]) && !sampledGaps[k]
+            && !(k > 0 && sampledGaps[k - 1])
     }.map { frameJumps[$0] }.max() ?? .nan
     metrics.frameLatencyMs = percentile(latencies, 0.5)
     if let entry = frames.indices.first(where: { $0 > 0 && frames[$0].source == .floating }) {
@@ -608,11 +629,14 @@ private func runVariant(_ name: String, launcher: URL, work: URL, round: Int, ju
         verdict(labels(window) == expected, "rep \(rep): the dropped tab lands in slot 0",
                 detail: "\(labels(window)) expected \(expected)")
         if judged {
+            let sampleGaps = metrics.sampleGapExclusions.map { String(format: "%.1f", $0) }.joined(separator: ", ")
+            let sampleGapLimit = metrics.frameMs + sampleTick * 1000
             report.check(metrics.maxJump <= maxJumpLimit,
                          "[\(name)] rep \(rep): largest jump between displayed frames <= \(maxJumpLimit) points",
-                         detail: String(format: "%.2f per frame (%.1f ms frames, %.0f ms from event to frame, %d freeze(s), %.2f with the frames after them); per 120 Hz sample %.2f",
+                         detail: String(format: "%.2f per frame (%.1f ms frames, %.0f ms from event to frame, %d freeze(s), %.2f with the frames after them, %d sampled gap(s) > %.1f ms excluded [%@]); per 120 Hz sample %.2f",
                                         metrics.maxJump, metrics.frameMs, metrics.frameLatencyMs, metrics.freezes,
-                                        metrics.maxJumpAll, metrics.maxJump120))
+                                        metrics.maxJumpAll, metrics.sampleGapExclusions.count, sampleGapLimit, sampleGaps,
+                                        metrics.maxJump120))
         }
         sleep(seconds: 0.3)
         if rep == 3 {
