@@ -2756,14 +2756,6 @@ impl Delegate {
             build_menu(mtm);
             h.phase("menu_built");
         }
-        // SAFETY: macOS 14 availability was checked before run; tick: accepts CADisplayLink.
-        let link = unsafe { view.displayLinkWithTarget_selector(&view, sel!(tick:)) };
-        link.setPaused(true);
-        // SAFETY: register only on the main run loop, also during live-resize tracking.
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-        h.native.borrow_mut().link = Some(link);
-        h.resize();
-        h.phase("display_link_ready");
         h.dispatching.set(true);
         let started = {
             let mut slot = h.app.borrow_mut();
@@ -2848,9 +2840,32 @@ impl Delegate {
         }
         h.first_tick.set(true);
         h.starting.set(false);
+        h.attach_display_link();
         h.handle().request_frame();
         lifecycle::launched();
         Ok(())
+    }
+}
+
+impl Host {
+    /// Creates the frame clock once the launch frame is on its way. Neither on_start
+    /// nor the prepared launch frame needs it, and creating it costs about 8 ms.
+    fn attach_display_link(self: &Rc<Self>) {
+        if self.link().is_some() {
+            return;
+        }
+        let Some(view) = self.view() else {
+            return;
+        };
+        // SAFETY: macOS 14 availability was checked before run; tick: accepts CADisplayLink.
+        let link = unsafe { view.displayLinkWithTarget_selector(&view, sel!(tick:)) };
+        link.setPaused(true);
+        // SAFETY: register only on the main run loop, also during live-resize tracking.
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        let max = self.handle().maximum_frames_per_second();
+        link.setPreferredFrameRateRange(CAFrameRateRange::new(30f32.min(max), max, max));
+        self.native.borrow_mut().link = Some(link);
+        self.phase("display_link_ready");
     }
 }
 
@@ -3045,6 +3060,14 @@ pub(crate) fn accent_color() -> Option<[f32; 4]> {
         color.blueComponent() as f32,
         color.alphaComponent() as f32,
     ])
+}
+
+/// The system's current dark appearance, read from the global preferences without
+/// creating a window or initializing AppKit.
+pub(crate) fn system_dark_appearance() -> Option<bool> {
+    let defaults = objc2_foundation::NSUserDefaults::standardUserDefaults();
+    let style = defaults.stringForKey(&NSString::from_str("AppleInterfaceStyle"));
+    Some(style.is_some_and(|style| style.to_string() == "Dark"))
 }
 fn windowless_command(name: &str) -> bool {
     matches!(

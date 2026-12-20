@@ -238,9 +238,11 @@ fn write_marker(marker_path: &Path, marker: Marker) -> io::Result<()> {
     #[cfg(unix)]
     options.mode(0o600);
     let mut file = options.open(&tmp)?;
+    // The marker only protects against a crash loop of this process tree, so it must
+    // be visible to the next launch, not survive a power loss; skipping the fsync
+    // keeps restore protection off the start-up critical path.
     let result = (|| {
         file.write_all(&serde_json::to_vec(&marker).map_err(io::Error::other)?)?;
-        file.sync_data()?;
         fs::rename(&tmp, marker_path)
     })();
     if result.is_err() {

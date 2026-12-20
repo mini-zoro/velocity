@@ -347,22 +347,45 @@ fn prune(directory: &Path, retain: usize) -> io::Result<()> {
 fn os_description() -> String {
     let description = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     #[cfg(target_os = "macos")]
-    let mut description = description;
-    #[cfg(target_os = "macos")]
-    if let Ok(output) = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
-        .output()
-        && output.status.success()
     {
-        let version = String::from_utf8_lossy(&output.stdout);
-        description.push(' ');
-        description.extend(
-            version
-                .trim()
-                .chars()
-                .filter(|c| c.is_ascii_digit() || *c == '.')
-                .take(32),
-        );
+        let mut description = description;
+        // Reads the version the kernel already reports instead of spawning sw_vers,
+        // which cost about 10 ms on every launch.
+        if let Some(version) = macos_product_version() {
+            description.push(' ');
+            description.extend(
+                version
+                    .chars()
+                    .filter(|c| c.is_ascii_digit() || *c == '.')
+                    .take(32),
+            );
+        }
+        description
     }
+    #[cfg(not(target_os = "macos"))]
     description
+}
+/// The macOS product version (for example `15.1`) from the kernel, without a subprocess.
+#[cfg(target_os = "macos")]
+fn macos_product_version() -> Option<String> {
+    let mut buffer = [0u8; 64];
+    let mut size = buffer.len();
+    // SAFETY: the name is NUL-terminated and the writable buffer is described by size.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 || size == 0 || size > buffer.len() {
+        return None;
+    }
+    let bytes = &buffer[..size];
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end])
+        .ok()
+        .map(|version| version.trim().to_owned())
 }
