@@ -51,6 +51,7 @@ pub(super) struct CreationTimes {
 }
 
 /// A shared context together with the surface it was configured for.
+#[cfg(windows)]
 type SurfaceContext = (
     Rc<GpuContext>,
     wgpu::Surface<'static>,
