@@ -65,9 +65,11 @@
     "*.class", "*.psd", "*.db", "*.sublime-workspace", ".velocity-save-*"
   ],
   "show_side_bar": "auto",
+  // Themes unify interface chrome and editor colors. Leave these on "auto" to follow the
+  // active theme, or set a specific .sublime-color-scheme / .tmTheme in JSON to override it.
   "color_scheme": "auto",
-  "dark_color_scheme": "Velocity Dark.sublime-color-scheme",
-  "light_color_scheme": "Velocity Light.sublime-color-scheme",
+  "dark_color_scheme": "auto",
+  "light_color_scheme": "auto",
   // Detects indentation on file open; an already open view keeps its detected or chosen indentation.
   "detect_indentation": true,
   "word_wrap": "auto",

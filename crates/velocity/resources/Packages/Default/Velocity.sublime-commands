@@ -832,10 +832,6 @@
     }
   },
   {
-    "caption": "UI: Select Color Scheme",
-    "command": "select_color_scheme"
-  },
-  {
     "caption": "UI: Select Theme",
     "command": "select_theme"
   },
@@ -911,20 +907,19 @@
     }
   },
   {
-    "caption": "Preferences: Color Scheme…",
-    "command": "select_color_scheme"
-  },
-  {
     "caption": "Preferences: Theme…",
     "command": "select_theme"
   },
   {
-    "caption": "Preferences: Customize Color Scheme…",
-    "command": "customize_color_scheme"
-  },
-  {
     "caption": "Preferences: Customize Theme…",
     "command": "customize_theme"
+  },
+  {
+    "caption": "Preferences: Open Themes Folder",
+    "command": "open_dir",
+    "args": {
+      "dir": "$themes"
+    }
   },
   {
     "caption": "Preferences: Font: Choose…",

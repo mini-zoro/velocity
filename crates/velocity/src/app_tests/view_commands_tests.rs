@@ -336,12 +336,12 @@ fn menu_palette_rows_resolve_against_the_command_contract() {
         ("Goto/Jump Forward", "jump_forward", json!({})),
         ("Goto/Switch File/Next File", "next_view", json!({})),
         ("Goto/Switch File/Previous File", "prev_view", json!({})),
-        (
-            "Preferences/Color Scheme…",
-            "select_color_scheme",
-            json!({}),
-        ),
         ("Preferences/Theme…", "select_theme", json!({})),
+        (
+            "Preferences/Open Themes Folder",
+            "open_dir",
+            json!({"dir":"$themes"}),
+        ),
         (
             "Tools/Build System/New Build System",
             "new_build_system",
@@ -360,8 +360,8 @@ fn menu_palette_rows_resolve_against_the_command_contract() {
         );
     }
     for (caption, command) in [
-        ("UI: Select Color Scheme", "select_color_scheme"),
         ("UI: Select Theme", "select_theme"),
+        ("Preferences: Open Themes Folder", "open_dir"),
     ] {
         assert!(
             a.workspace

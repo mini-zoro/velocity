@@ -304,16 +304,22 @@ impl App {
             let directory = args["dir"].as_str().unwrap_or("$packages");
             // Window/build variables share the documented expansion semantics.
             // https://www.sublimetext.com/docs/build_systems.html#variables
-            // open_dir opens a directory; it never creates one:
-            // https://docs.sublimetext.io/reference/commands.html#open-dir
-            let packages = data.join("Packages");
-            let variables = vel_build::Variables::new(
-                self.workspace.tabs[self.workspace.active].path.as_deref(),
-                self.workspace.folders.first().map(|f| f.path.as_path()),
-                self.workspace.project_path(),
-                Some(&packages),
-            );
-            let directory = PathBuf::from(variables.expand(directory)?);
+            // open_dir opens a directory; it never creates one, except for the
+            // built-in $themes folder so "Open Themes Folder" always succeeds.
+            let directory = if directory == "$themes" {
+                let themes = data.join("Themes");
+                let _ = std::fs::create_dir_all(&themes);
+                themes
+            } else {
+                let packages = data.join("Packages");
+                let variables = vel_build::Variables::new(
+                    self.workspace.tabs[self.workspace.active].path.as_deref(),
+                    self.workspace.folders.first().map(|f| f.path.as_path()),
+                    self.workspace.project_path(),
+                    Some(&packages),
+                );
+                PathBuf::from(variables.expand(directory)?)
+            };
             if !directory.is_absolute() || !directory.is_dir() {
                 return Err(format!("{}: directory does not exist", directory.display()));
             }
@@ -352,22 +358,22 @@ impl App {
             let settings = &self.workspace.editor().settings;
             let auto = settings.string(key, "auto") == "auto";
             let active = if auto {
-                match (scheme, self.workspace.dark) {
-                    (true, true) => {
-                        settings.string("dark_color_scheme", "Velocity Dark.sublime-color-scheme")
-                    }
-                    (true, false) => {
-                        settings.string("light_color_scheme", "Velocity Light.sublime-color-scheme")
-                    }
-                    (false, true) => settings.string("dark_theme", "Velocity Dark.sublime-theme"),
-                    (false, false) => {
-                        settings.string("light_theme", "Velocity Light.sublime-theme")
-                    }
+                if scheme {
+                    self.workspace
+                        .themes
+                        .resolved_scheme(settings, self.workspace.dark)
+                } else if self.workspace.dark {
+                    settings
+                        .string("dark_theme", "Velocity.sublime-theme")
+                        .to_owned()
+                } else {
+                    settings
+                        .string("light_theme", "Velocity Light.sublime-theme")
+                        .to_owned()
                 }
             } else {
-                settings.string(key, "")
-            }
-            .to_owned();
+                settings.string(key, "").to_owned()
+            };
             let catalog = if scheme {
                 &self.workspace.appearance.schemes
             } else {
@@ -392,12 +398,25 @@ impl App {
             // https://www.sublimetext.com/docs/themes.html#customization
             // Build 4107 adds the active-scheme/theme customization commands:
             // https://www.sublimetext.com/download
+            let unified = !scheme && base.ends_with(".velocity-theme");
             let template = if scheme {
                 "{\n    \"variables\": {},\n    \"globals\": {},\n    \"rules\": []\n}\n"
+            } else if unified {
+                "{\n    \"variables\": {},\n    \"ui\": {\n        \"variables\": {},\n        \"rules\": []\n    },\n    \"editor\": {\n        \"globals\": {},\n        \"rules\": []\n    }\n}\n"
             } else {
                 "{\n    \"variables\": {},\n    \"rules\": []\n}\n"
             };
-            args = json!({"base_file":base,"default":template});
+            if unified {
+                let filename = base.rsplit('/').next().unwrap_or(&active);
+                let user_file = data.join("Themes").join(filename);
+                args = json!({
+                    "base_file": base,
+                    "user_file": user_file.to_string_lossy(),
+                    "default": template
+                });
+            } else {
+                args = json!({"base_file":base,"default":template});
+            }
             self.panels.set_message(if auto {
                 if self.workspace.dark {
                     UiText::tr_fmt(

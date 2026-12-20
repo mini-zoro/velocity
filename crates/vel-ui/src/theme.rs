@@ -312,6 +312,14 @@ impl StyleData {
     pub fn border(&self) -> Option<(scene::Color, f32)> {
         self.border.map(|c| (c, self.border_size))
     }
+    /// First opaque untextured layer fill color, or explicit background, if any.
+    pub fn fill_color(&self) -> Option<scene::Color> {
+        self.layers[..self.layer_count]
+            .iter()
+            .find(|layer| layer.texture.is_none() && layer.color[3] > 0.5)
+            .map(|layer| layer.color)
+            .or_else(|| self.background.filter(|c| c[3] > 0.5))
+    }
 }
 impl Style {
     /// Multiplies all paint channels for a finite caller-owned fade.

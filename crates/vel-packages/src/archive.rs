@@ -86,7 +86,7 @@ impl Inventory {
                 Some(ResourceKind::Syntax)
             } else if path.ends_with(".sublime-color-scheme") || path.ends_with(".tmTheme") {
                 Some(ResourceKind::ColorScheme)
-            } else if path.ends_with(".sublime-theme") {
+            } else if path.ends_with(".sublime-theme") || path.ends_with(".velocity-theme") {
                 Some(ResourceKind::Theme)
             } else if path.ends_with(".sublime-keymap") {
                 Some(ResourceKind::Keymap)
@@ -115,7 +115,11 @@ fn resource(name: &str) -> bool {
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .is_some_and(|ext| {
-            ext.starts_with("sublime-") || matches!(ext, "tmLanguage" | "tmPreferences" | "tmTheme")
+            ext.starts_with("sublime-")
+                || matches!(
+                    ext,
+                    "velocity-theme" | "tmLanguage" | "tmPreferences" | "tmTheme"
+                )
         })
         || name.ends_with(".tmLanguage.json")
 }

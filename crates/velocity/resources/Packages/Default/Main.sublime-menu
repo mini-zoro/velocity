@@ -1300,21 +1300,20 @@
         }
       },
       {
-        "caption": "Color Scheme…",
-        "command": "select_color_scheme"
-      },
-      {
         "caption": "Theme…",
         "command": "select_theme"
       },
       {"caption":"Language","id":"language","children":[]},
       {
-        "caption": "Customize Color Scheme…",
-        "command": "customize_color_scheme"
-      },
-      {
         "caption": "Customize Theme…",
         "command": "customize_theme"
+      },
+      {
+        "caption": "Open Themes Folder",
+        "command": "open_dir",
+        "args": {
+          "dir": "$themes"
+        }
       },
       {
         "caption": "Font",

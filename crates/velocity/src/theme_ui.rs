@@ -9,6 +9,23 @@ thread_local! { static DEFAULT:Rc<RefCell<ThemeUi>>=Rc::new(RefCell::new(ThemeUi
 pub fn default_ui() -> Rc<RefCell<ThemeUi>> {
     DEFAULT.with(Clone::clone)
 }
+/// Metadata for one compiled `.velocity-theme` unified theme.
+#[derive(Debug, Clone)]
+pub struct UnifiedMeta {
+    pub display_name: String,
+    pub appearance: Option<Appearance>,
+    pub file_icons: Option<String>,
+    pub scheme_json: String,
+}
+
+/// Synthesized theme sources and metadata produced from `.velocity-theme` resources.
+#[derive(Debug, Default)]
+pub struct UnifiedAssets {
+    pub theme_sources: Sources,
+    pub meta: BTreeMap<String, UnifiedMeta>,
+    pub errors: BTreeMap<String, String>,
+}
+
 /// A compiled theme: theme name, dark appearance, color scheme and system accent.
 type CompiledKey = (String, bool, String, Option<String>);
 /// The applied choice: theme, dark appearance, color scheme, file icons and system accent.
@@ -21,6 +38,9 @@ pub struct Themes {
     unconditional: Option<Sources>,
     guards: Vec<SettingsGuard>,
     palettes: BTreeMap<String, Palette>,
+    paired_schemes: BTreeMap<String, String>,
+    unified_file_icons: BTreeMap<String, String>,
+    unified_errors: BTreeMap<String, String>,
     mappings: Vec<(String, FileIcons)>,
     icon_paths: BTreeMap<String, String>,
     pub icons: FileIcons,
@@ -35,6 +55,9 @@ pub struct Prepared {
     unconditional: Option<Sources>,
     guards: Vec<SettingsGuard>,
     palettes: BTreeMap<String, Palette>,
+    paired_schemes: BTreeMap<String, String>,
+    unified_file_icons: BTreeMap<String, String>,
+    unified_errors: BTreeMap<String, String>,
     mappings: Vec<(String, FileIcons)>,
     icon_paths: BTreeMap<String, String>,
     icons: FileIcons,
@@ -45,10 +68,11 @@ impl Themes {
     pub fn prepare(
         resources: &Resources,
         schemes: &BTreeMap<String, Arc<vel_color_scheme::ColorScheme>>,
+        unified: &UnifiedAssets,
         settings: &Settings,
         messages: &mut Vec<String>,
     ) -> Prepared {
-        let mut themes = Self::load(resources, schemes, messages);
+        let mut themes = Self::load(resources, schemes, unified, messages);
         // Both OS appearance variants are warm before publication. Changing an
         // installed theme via preferences creates another worker configuration.
         for dark in [false, true] {
@@ -72,6 +96,9 @@ impl Themes {
             unconditional: themes.unconditional,
             guards: themes.guards,
             palettes: themes.palettes,
+            paired_schemes: themes.paired_schemes,
+            unified_file_icons: themes.unified_file_icons,
+            unified_errors: themes.unified_errors,
             mappings: themes.mappings,
             icon_paths: themes.icon_paths,
             icons: themes.icons,
@@ -89,6 +116,9 @@ impl Themes {
             unconditional: prepared.unconditional,
             guards: prepared.guards,
             palettes: prepared.palettes,
+            paired_schemes: prepared.paired_schemes,
+            unified_file_icons: prepared.unified_file_icons,
+            unified_errors: prepared.unified_errors,
             mappings: prepared.mappings,
             icon_paths: prepared.icon_paths,
             icons: prepared.icons,
@@ -98,9 +128,10 @@ impl Themes {
     pub fn load(
         resources: &Resources,
         schemes: &BTreeMap<String, Arc<vel_color_scheme::ColorScheme>>,
+        unified: &UnifiedAssets,
         messages: &mut Vec<String>,
     ) -> Self {
-        let sources = resources
+        let mut sources = resources
             .matching(".sublime-theme")
             .into_iter()
             .filter_map(|r| match r.text() {
@@ -111,6 +142,18 @@ impl Themes {
                 }
             })
             .collect::<Vec<_>>();
+        sources.extend(unified.theme_sources.iter().cloned());
+        let paired_schemes = build_paired_schemes(&sources, schemes, unified);
+        let unified_file_icons = unified
+            .meta
+            .iter()
+            .filter_map(|(name, meta)| {
+                meta.file_icons
+                    .as_ref()
+                    .map(|icons| (name.clone(), icons.clone()))
+            })
+            .collect();
+        let unified_errors = unified.errors.clone();
         let mut mappings = Vec::new();
         let (unconditional, guards) = settings_free_sources(&sources);
         for mapping in resources.matching(".sublime-file-icons") {
@@ -225,6 +268,20 @@ impl Themes {
                     }
                 }
             }
+            if let Some(meta) = unified.meta.get(name)
+                && let Ok(source) = vel_config::json::Document::parse(&meta.scheme_json)
+                && let Some(variables) = source
+                    .value
+                    .get("variables")
+                    .and_then(serde_json::Value::as_object)
+            {
+                for (key, value) in variables {
+                    if let Some(value) = value.as_str() {
+                        vars.insert(key.clone(), value.into());
+                        explicit.insert(key.clone(), value.to_owned());
+                    }
+                }
+            }
             for key in palette.variables.keys().cloned().collect::<Vec<_>>() {
                 if let Some(value) = explicit
                     .get(&key)
@@ -249,15 +306,19 @@ impl Themes {
             guards,
             compiled: BTreeMap::new(),
             palettes,
+            paired_schemes,
+            unified_file_icons,
+            unified_errors,
             mappings,
             icon_paths,
             icons: FileIcons::default(),
             selected: None,
         }
     }
-    pub fn select(&mut self, settings: &Settings, dark: bool) -> Result<(), String> {
+    /// Resolves the active theme filename from settings and appearance.
+    pub fn resolved_theme(settings: &Settings, dark: bool) -> &str {
         let request = settings.string("theme", "auto");
-        let name = if request == "auto" {
+        if request == "auto" {
             settings.string(
                 if dark { "dark_theme" } else { "light_theme" },
                 if dark {
@@ -268,24 +329,43 @@ impl Themes {
             )
         } else {
             request
-        };
-        let scheme = settings.string("color_scheme", "auto");
-        let scheme = if scheme == "auto" {
-            settings.string(
-                if dark {
-                    "dark_color_scheme"
-                } else {
-                    "light_color_scheme"
-                },
-                if dark {
-                    "Velocity Dark.sublime-color-scheme"
-                } else {
-                    "Velocity Light.sublime-color-scheme"
-                },
-            )
+        }
+    }
+    /// Returns the color scheme paired with a theme filename, if any.
+    pub fn paired_scheme(&self, theme_name: &str) -> Option<&str> {
+        let key = theme_name.rsplit('/').next().unwrap_or(theme_name);
+        self.paired_schemes.get(key).map(String::as_str)
+    }
+    /// Resolves the effective editor color scheme for the active unified theme,
+    /// honoring explicit JSON `color_scheme` / `dark_color_scheme` / `light_color_scheme` overrides.
+    pub fn resolved_scheme(&self, settings: &Settings, dark: bool) -> String {
+        let explicit = settings.string("color_scheme", "auto");
+        if explicit != "auto" && !explicit.is_empty() {
+            return explicit.to_owned();
+        }
+        let mode_key = if dark {
+            "dark_color_scheme"
         } else {
-            scheme
+            "light_color_scheme"
         };
+        let mode_scheme = settings.string(mode_key, "auto");
+        if mode_scheme != "auto" && !mode_scheme.is_empty() {
+            return mode_scheme.to_owned();
+        }
+        let active_theme = Self::resolved_theme(settings, dark);
+        if let Some(paired) = self.paired_scheme(active_theme) {
+            return paired.to_owned();
+        }
+        if dark {
+            "Velocity Dark.sublime-color-scheme".into()
+        } else {
+            "Velocity Light.sublime-color-scheme".into()
+        }
+    }
+    pub fn select(&mut self, settings: &Settings, dark: bool) -> Result<(), String> {
+        let name = Self::resolved_theme(settings, dark);
+        let scheme = self.resolved_scheme(settings, dark);
+        let scheme = scheme.as_str();
         let global_icons = settings.string("file_icon_theme", "Velocity.sublime-file-icons");
         let accent = crate::field_chrome::system_accent_hex();
         if self
@@ -315,11 +395,19 @@ impl Themes {
             .cloned()
             .unwrap_or_default();
         let mut icons = FileIcons::default();
-        let theme_icons = format!(
-            "{}.sublime-file-icons",
-            name.trim_end_matches(".sublime-theme")
-        );
-        for wanted in [global_icons, theme_icons.as_str()] {
+        let stem = name
+            .trim_end_matches(".velocity-theme")
+            .trim_end_matches(".sublime-theme");
+        let theme_icons = format!("{stem}.sublime-file-icons");
+        let explicit_icons = self.unified_file_icons.get(name).map(String::as_str);
+        for wanted in [
+            Some(global_icons),
+            Some(theme_icons.as_str()),
+            explicit_icons,
+        ]
+        .into_iter()
+        .flatten()
+        {
             for (path, mapping) in &self.mappings {
                 if path == wanted || path.rsplit('/').next() == Some(wanted) {
                     icons.merge(mapping);
@@ -354,8 +442,10 @@ impl Themes {
     /// The appearance a theme was authored for, compiled with a standard scheme palette.
     /// Themes whose window foreground is unknown return `None`.
     pub(crate) fn appearance(&mut self, name: &str, settings: &Settings) -> Option<Appearance> {
-        let values = vel_config::Value::Object(settings.effective());
-        let scheme = vel_color_scheme::selected_scheme(&values, true).to_owned();
+        let scheme = self
+            .paired_scheme(name)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.resolved_scheme(settings, true));
         let palette = self
             .palettes
             .get(scheme.rsplit('/').next().unwrap_or(&scheme))
@@ -374,14 +464,19 @@ impl Themes {
         if name == "auto" {
             return Ok(());
         }
-        let values = vel_config::Value::Object(settings.effective());
-        let scheme = vel_color_scheme::selected_scheme(&values, dark);
+        if let Some(error) = self.unified_errors.get(name) {
+            return Err(error.clone());
+        }
+        let scheme = self
+            .paired_scheme(name)
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.resolved_scheme(settings, dark));
         let palette = self
             .palettes
-            .get(scheme.rsplit('/').next().unwrap_or(scheme))
+            .get(scheme.rsplit('/').next().unwrap_or(&scheme))
             .cloned()
             .unwrap_or_default();
-        self.compile_choice(name, dark, scheme, &palette)
+        self.compile_choice(name, dark, &scheme, &palette)
             .map(|_| ())
     }
     fn compile_choice(
@@ -440,6 +535,55 @@ impl Themes {
             .or(Some("Theme - Velocity/file.png"))
     }
 }
+/// Builds the theme-filename -> color-scheme-filename pairing table for unified themes
+/// and matching `.sublime-theme` + `.sublime-color-scheme` pairs.
+fn build_paired_schemes(
+    sources: &[(String, String)],
+    schemes: &BTreeMap<String, Arc<vel_color_scheme::ColorScheme>>,
+    unified: &UnifiedAssets,
+) -> BTreeMap<String, String> {
+    let mut pairs = BTreeMap::new();
+    pairs.insert(
+        "Velocity.sublime-theme".into(),
+        "Velocity Dark.sublime-color-scheme".into(),
+    );
+    pairs.insert(
+        "Velocity Light.sublime-theme".into(),
+        "Velocity Light.sublime-color-scheme".into(),
+    );
+    for (path, source) in sources {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if !name.ends_with(".sublime-theme") {
+            continue;
+        }
+        if let Ok(doc) = vel_config::json::Document::parse(source)
+            && let Some(explicit) = doc
+                .value
+                .get("color_scheme")
+                .and_then(serde_json::Value::as_str)
+            && !explicit.is_empty()
+        {
+            pairs.insert(name.to_owned(), explicit.to_owned());
+            continue;
+        }
+        if pairs.contains_key(name) {
+            continue;
+        }
+        let stem = name.trim_end_matches(".sublime-theme");
+        for ext in [".sublime-color-scheme", ".tmTheme"] {
+            let candidate = format!("{stem}{ext}");
+            if schemes.contains_key(&candidate) {
+                pairs.insert(name.to_owned(), candidate);
+                break;
+            }
+        }
+    }
+    for name in unified.meta.keys() {
+        pairs.insert(name.clone(), name.clone());
+    }
+    pairs
+}
+
 /// The theme fragment that sets Velocity's `focus` variable to a system accent.
 fn accent_fragment(hex: &str) -> String {
     format!("{{\"variables\": {{\"focus\": \"{hex}\"}}}}")

@@ -740,6 +740,7 @@ pub fn selected_scheme(settings: &Value, dark: bool) -> &str {
                 "light_color_scheme"
             })
             .and_then(Value::as_str)
+            .filter(|s| *s != "auto" && !s.is_empty())
             .unwrap_or(if dark {
                 "Velocity Dark.sublime-color-scheme"
             } else {
