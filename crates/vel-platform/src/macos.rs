@@ -2588,6 +2588,12 @@ impl Delegate {
             msg_send![super(allocated), initWithContentRect: frame, styleMask: style, backing: NSBackingStoreType::Buffered, defer: false]
         };
         let window = window.into_super();
+        // The CAMetalLayer drawable is sRGB (wgpu resolves SurfaceColorSpace::Auto to
+        // Srgb), and the app's colors are sRGB. With the display's color space as the
+        // window default, CoreAnimation converts layer and AppKit colors to it on every
+        // commit, allocating about 11 MiB of ColorSync conversion tables. An sRGB
+        // window skips those in-process transforms; the display maps sRGB itself.
+        window.setColorSpace(Some(&NSColorSpace::sRGBColorSpace()));
         h.phase("window_created");
         let utility = self.ivars().options.kind == crate::WindowKind::Utility;
         let minimum = self
