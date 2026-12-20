@@ -607,9 +607,8 @@ struct PreparedGpu {
 }
 
 #[cfg(windows)]
-static PREWARM: std::sync::Mutex<
-    Option<std::sync::mpsc::Receiver<Result<PreparedGpu, String>>>,
-> = std::sync::Mutex::new(None);
+static PREWARM: std::sync::Mutex<Option<std::sync::mpsc::Receiver<Result<PreparedGpu, String>>>> =
+    std::sync::Mutex::new(None);
 
 /// Starts building the first window's device on a background thread. The
 /// first [`GpuContext::for_surface`] call waits for and uses the result; if
