@@ -643,6 +643,12 @@ impl App {
         }
         self.startup_done = true;
         self.finish_startup_services("scanout_wait_expired_begin")?;
+        // The startup pass left its configuration, compiled themes and
+        // first-frame scene behind pages that Windows will not return on its
+        // own; the deferred release compacts the heap and trims the working
+        // set once the window is on screen and input is quiet.
+        #[cfg(windows)]
+        vel_platform::memory_pressure::request_startup_release();
         w.request_frame_at(Instant::now());
         Ok(())
     }
@@ -5980,10 +5986,64 @@ impl App {
         }
         Ok(())
     }
+    /// Creates the DX12 renderer for this window if it does not exist yet.
+    /// The device is prepared by a startup worker; taking it after the first
+    /// scene is built lets the wait overlap the scene work.
+    #[cfg(windows)]
+    fn start_renderer(&mut self, w: &WindowHandle) -> Result<(), String> {
+        if self.renderer.is_some() {
+            return Ok(());
+        }
+        let hwnd = w
+            .hwnd()
+            .ok_or("native HWND missing during renderer startup")?;
+        let size = w.content_size();
+        let scale = w.scale_factor();
+        let cache_dir = self
+            .workspace
+            .data_path()
+            .map(|p| p.join("Cache/Renderer"))
+            .unwrap_or_else(|| std::env::temp_dir().join("velocity-renderer-cache"));
+        // SAFETY: The native host owns this handler and releases its
+        // renderer on this thread before destroying the HWND.
+        let renderer = unsafe {
+            Renderer::from_hwnd(
+                hwnd.as_ptr(),
+                (size.width * scale).round() as u32,
+                (size.height * scale).round() as u32,
+                false,
+                &cache_dir,
+                |phase| self.clock.mark(phase),
+                |adapter| {
+                    self.reporter.emit(json!({
+                        "kind": "dx12_adapter",
+                        "name": adapter.name,
+                        "backend": format!("{:?}", adapter.backend),
+                        "device_type": format!("{:?}", adapter.device_type),
+                        "driver": adapter.driver,
+                        "driver_info": adapter.driver_info,
+                    }))
+                },
+            )?
+        };
+        if let Some(reason) = renderer.software_fallback() {
+            // Rare and slower: keep a trace a user can send back with a report.
+            crate::report::append_diagnostics(
+                crate::startup_failure::LOG_NAME,
+                &[format!(
+                    "hardware graphics failed, drawing with WARP: {reason}"
+                )],
+            );
+        }
+        self.renderer = Some(renderer);
+        Ok(())
+    }
     /// Rebuilds the offscreen first frame that startup presents on each tick.
     fn reprepare_startup_frame(&mut self, w: &WindowHandle) -> Result<(), String> {
         let scene = self.render_scene();
         self.publish_tab_strips(Some(w));
+        #[cfg(windows)]
+        self.start_renderer(w)?;
         self.renderer
             .as_mut()
             .ok_or("renderer missing")?
@@ -6104,59 +6164,24 @@ impl AppHandler for App {
             .metrics
             .enable_native()?;
         self.view.reveal(self.workspace.editor());
-        let cache_dir = self
-            .workspace
-            .data_path()
-            .map(|p| p.join("Cache/Renderer"))
-            .unwrap_or_else(|| std::env::temp_dir().join("velocity-renderer-cache"));
         #[cfg(target_os = "macos")]
-        let renderer = Renderer::new(
-            w.clone(),
-            self.options.mode == Mode::Scroll,
-            &cache_dir,
-            |phase| self.clock.mark(phase),
-        )?;
-        #[cfg(windows)]
-        let renderer = {
-            let hwnd = w
-                .hwnd()
-                .ok_or("native HWND missing during renderer startup")?;
-            let size = w.content_size();
-            let scale = w.scale_factor();
-            // SAFETY: The native host owns this handler and releases its
-            // renderer on this thread before destroying the HWND.
-            unsafe {
-                Renderer::from_hwnd(
-                    hwnd.as_ptr(),
-                    (size.width * scale).round() as u32,
-                    (size.height * scale).round() as u32,
-                    false,
-                    &cache_dir,
-                    |phase| self.clock.mark(phase),
-                    |adapter| {
-                        self.reporter.emit(json!({
-                            "kind": "dx12_adapter",
-                            "name": adapter.name,
-                            "backend": format!("{:?}", adapter.backend),
-                            "device_type": format!("{:?}", adapter.device_type),
-                            "driver": adapter.driver,
-                            "driver_info": adapter.driver_info,
-                        }))
-                    },
-                )?
-            }
-        };
-        #[cfg(windows)]
-        if let Some(reason) = renderer.software_fallback() {
-            // Rare and slower: keep a trace a user can send back with a report.
-            crate::report::append_diagnostics(
-                crate::startup_failure::LOG_NAME,
-                &[format!(
-                    "hardware graphics failed, drawing with WARP: {reason}"
-                )],
-            );
+        {
+            let cache_dir = self
+                .workspace
+                .data_path()
+                .map(|p| p.join("Cache/Renderer"))
+                .unwrap_or_else(|| std::env::temp_dir().join("velocity-renderer-cache"));
+            let renderer = Renderer::new(
+                w.clone(),
+                self.options.mode == Mode::Scroll,
+                &cache_dir,
+                |phase| self.clock.mark(phase),
+            )?;
+            self.renderer = Some(renderer);
         }
-        self.renderer = Some(renderer);
+        // Windows creates the DX12 renderer in the first StartupPrepare frame:
+        // its device is prepared on a worker during startup, and building the
+        // first scene before waiting for it overlaps the two.
         for record in std::mem::take(&mut self.workspace.telemetry) {
             self.reporter.emit(record)?;
         }
@@ -7038,6 +7063,8 @@ impl AppHandler for App {
             }
             self.publish_tab_strips(Some(w));
             self.clock.mark("first_scene_ready");
+            #[cfg(windows)]
+            self.start_renderer(w)?;
             self.renderer
                 .as_mut()
                 .ok_or("renderer missing")?

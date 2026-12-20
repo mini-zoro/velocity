@@ -26,6 +26,13 @@ mod shared_atlas;
 use context::{CreationTimes, GpuContext};
 use shared_atlas::GpuAtlas;
 
+/// Starts preparing the DX12 device off the UI thread (see
+/// `gpu_context::start_prewarm`).
+#[cfg(windows)]
+pub(super) fn prewarm(cache_dir: &Path) {
+    context::start_prewarm(cache_dir);
+}
+
 #[cfg(target_os = "macos")]
 type NativeWindow = WindowHandle;
 #[cfg(windows)]
@@ -222,6 +229,11 @@ impl Renderer {
                     return Err("DX12 surface must support BGRA8 and COPY_DST".into());
                 }
                 config.present_mode = wgpu::PresentMode::Fifo;
+                // DXGI's flip model keeps latency + 1 back buffers: one is
+                // being drawn while the compositor holds the other. Latency 1
+                // keeps two window-sized buffers instead of three, saving a
+                // full-frame buffer and a frame of present latency.
+                config.desired_maximum_frame_latency = 1;
                 config.usage |= wgpu::TextureUsages::COPY_DST;
                 config.format = wgpu::TextureFormat::Bgra8Unorm;
                 surface.configure(device, &config);

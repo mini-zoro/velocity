@@ -1,6 +1,7 @@
 //! STA Shell services and clipboard ownership.
 use super::{WindowHandle, wide};
 use std::{
+    cell::Cell,
     ffi::{OsString, c_void},
     io,
     mem::{size_of, transmute},
@@ -14,7 +15,7 @@ use windows::{
         Foundation::HWND as ComHwnd,
         System::Com::{
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree,
         },
         UI::Shell::{
             FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST,
@@ -47,24 +48,27 @@ use windows_sys::Win32::{
 };
 use windows_sys::w;
 
-pub(super) struct Apartment;
-
-impl Apartment {
-    pub(super) fn new() -> Result<Self, String> {
-        // SAFETY: This GUI thread owns every COM interface used here. Both S_OK
-        // and S_FALSE add a reference balanced by the guard's destructor.
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
-            .ok()
-            .map_err(|error| format!("CoInitializeEx: {error}"))?;
-        Ok(Self)
-    }
+thread_local! {
+    /// Set once this thread entered the COM apartment. The first
+    /// `CoInitializeEx` loads COM and sets up an STA (about 100 ms on Windows
+    /// 11). Creating the first window needs that apartment anyway, so the app
+    /// enters it at startup through `windows::prepare_ui` while configuration
+    /// loads. Dialogs and taskbar calls still enter it themselves in case they
+    /// run first.
+    static APARTMENT: Cell<bool> = const { Cell::new(false) };
 }
 
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        // SAFETY: Balanced with successful initialization on this same thread.
-        unsafe { CoUninitialize() };
+/// Enters the calling thread's single-threaded COM apartment on first use.
+/// The apartment stays initialized for the life of the thread.
+pub(super) fn ensure_apartment() -> windows::core::Result<()> {
+    if APARTMENT.get() {
+        return Ok(());
     }
+    // SAFETY: Called on the thread that owns every COM interface used here.
+    // Both S_OK and S_FALSE leave the thread in a single-threaded apartment.
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.ok()?;
+    APARTMENT.set(true);
+    Ok(())
 }
 
 impl WindowHandle {
@@ -196,6 +200,7 @@ impl WindowHandle {
         use windows::Win32::UI::Shell::{
             Common::ITEMIDLIST, SHOpenFolderAndSelectItems, SHParseDisplayName,
         };
+        ensure_apartment().map_err(|error| format!("CoInitializeEx: {error}"))?;
         let name = shell_path(path)?;
         let mut pidl: *mut ITEMIDLIST = null_mut();
         // SAFETY: The path is absolute and NUL-terminated. The STA remains
@@ -277,6 +282,9 @@ impl WindowHandle {
 }
 
 fn set_taskbar_progress(hwnd: HWND, active: bool) -> bool {
+    if ensure_apartment().is_err() {
+        return false;
+    }
     // SAFETY: The interface and HWND are used only in the initialized GUI STA.
     unsafe {
         let bar: windows::core::Result<ITaskbarList3> =
@@ -325,6 +333,7 @@ fn open_dialog_options(folders: bool) -> FILEOPENDIALOGOPTIONS {
 }
 
 fn open_dialog(hwnd: HWND, folders: bool) -> windows::core::Result<Vec<PathBuf>> {
+    ensure_apartment()?;
     // SAFETY: COM was initialized in the GUI STA. All interfaces and transient
     // out parameters stay in this call stack and the parent HWND is live or null.
     unsafe {
@@ -351,6 +360,7 @@ fn save_dialog(
     directory: Option<&Path>,
     captions: Option<(&str, &str)>,
 ) -> windows::core::Result<PathBuf> {
+    ensure_apartment()?;
     // SAFETY: COM is initialized. Strings are terminated and borrowed only for
     // calls that copy them; the modal dialog owns any object refs it keeps.
     unsafe {
