@@ -138,6 +138,10 @@ impl App {
         app.settings_window = true;
         app.session_due = None;
         app.panels.side_visible = false;
+        let settings = app.workspace.settings.clone();
+        app.workspace
+            .appearance
+            .classify_themes(&mut app.workspace.themes, &settings);
         app.workspace.settings_page = Some(Box::new(Page::new(&app.workspace)));
         Ok(app)
     }

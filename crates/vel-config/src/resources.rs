@@ -132,8 +132,10 @@ impl Resources {
     ) -> Result<(), String> {
         let installed = data.join("Installed Packages");
         let packages = data.join("Packages");
+        let themes = data.join("Themes");
         observe(&installed);
         observe(&packages);
+        observe(&themes);
         // Also watch missing or dangling User directories. The target of an
         // external User symlink may appear without a change to Packages.
         observe(&packages.join("User"));
@@ -160,6 +162,9 @@ impl Resources {
                 }
                 resource_result(result, &path, warnings)?;
             }
+        }
+        if themes.is_dir() {
+            self.load_themes_dir(&themes, warnings, &mut observe)?;
         }
         if packages.is_dir() {
             self.loose(&packages, Tier::Loose, warnings, observe)?;
@@ -211,6 +216,133 @@ impl Resources {
         Ok(())
     }
 
+    fn load_themes_dir(
+        &mut self,
+        themes: &Path,
+        warnings: &mut Option<&mut Vec<String>>,
+        observe: &mut impl FnMut(&Path),
+    ) -> Result<(), String> {
+        let mut entries = fs::read_dir(themes)
+            .map_err(|e| e.to_string())?
+            .map(|e| e.map(|e| e.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        entries.sort();
+        // Archives first so loose files or unpacked theme folders in Themes/ override them.
+        for path in entries.iter().filter(|p| {
+            !hidden(p)
+                && p.is_file()
+                && p.extension()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .is_some_and(|ext| {
+                        matches!(ext, "zip" | "velocity-theme-pack" | "sublime-package")
+                    })
+        }) {
+            observe(path);
+            let result = self.theme_archive(path);
+            resource_result(result, path, warnings)?;
+        }
+        // Direct loose files inside Themes/ (e.g. Themes/My Theme.velocity-theme).
+        for path in entries
+            .iter()
+            .filter(|p| !hidden(p) && p.is_file() && loose_resource(p))
+        {
+            observe(path);
+            let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+                continue;
+            };
+            let key = format!("Packages/Themes/{name}");
+            let result = (|| {
+                let mut bytes = Vec::new();
+                read_limited(&mut open_regular(path)?, &mut bytes)?;
+                self.insert_tier(&key, bytes, path.to_owned(), Tier::Loose);
+                Ok(())
+            })();
+            resource_result(result, path, warnings)?;
+        }
+        // Loose theme folders inside Themes/ (e.g. Themes/My Pack/...).
+        walk_loose(themes, loose_limit(), warnings, |path, directory| {
+            observe(path);
+            if directory {
+                return Ok(());
+            }
+            let relative = path.strip_prefix(themes).map_err(|e| e.to_string())?;
+            let key = format!(
+                "Packages/Themes/{}",
+                crate::paths::slash_separated(relative)
+            );
+            if key.ends_with(".py") {
+                self.plugins.insert(key, Tier::Loose);
+            } else {
+                let mut bytes = Vec::new();
+                read_limited(&mut open_regular(path)?, &mut bytes)?;
+                self.insert_tier(&key, bytes, path.to_owned(), Tier::Loose);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+    fn theme_archive(&mut self, path: &Path) -> Result<(), String> {
+        let pack = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or("non-UTF8 theme pack")?;
+        let mut archive = zip::ZipArchive::new(open_regular(path)?).map_err(|e| e.to_string())?;
+        let mut files: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        for i in 0..archive.len() {
+            let mut file = archive.by_index(i).map_err(|e| e.to_string())?;
+            let relative = file.enclosed_name().ok_or("unsafe archive resource path")?;
+            if relative.ancestors().any(hidden) {
+                continue;
+            }
+            if file.is_symlink() {
+                return Err("archive contains a symlink".into());
+            }
+            if file.is_dir() {
+                continue;
+            }
+            if file.size() > 32 * 1024 * 1024 {
+                return Err("resource exceeds 32 MiB limit".into());
+            }
+            let mut bytes = Vec::new();
+            read_limited(&mut file, &mut bytes)?;
+            files.push((relative, bytes));
+        }
+        // Strip a single wrapping folder if every entry shares one (e.g. zipped theme directory).
+        let common_root = files
+            .first()
+            .and_then(|(p, _)| {
+                let mut components = p.components();
+                let first = components.next()?;
+                components.next()?;
+                Some(first.as_os_str().to_os_string())
+            })
+            .filter(|root| {
+                files.iter().all(|(p, _)| {
+                    let mut components = p.components();
+                    components
+                        .next()
+                        .is_some_and(|c| c.as_os_str() == root.as_os_str())
+                        && components.next().is_some()
+                })
+            });
+        for (relative, bytes) in files {
+            let stripped = match common_root.as_deref() {
+                Some(root) => relative.strip_prefix(Path::new(root)).unwrap_or(&relative),
+                None => relative.as_path(),
+            };
+            let key = format!(
+                "Packages/Themes/{pack}/{}",
+                crate::paths::slash_separated(stripped)
+            );
+            if key.ends_with(".py") {
+                self.plugins.insert(key, Tier::Installed);
+            } else {
+                self.insert_tier(&key, bytes, path.to_owned(), Tier::Installed);
+            }
+        }
+        Ok(())
+    }
     fn loose(
         &mut self,
         root: &Path,
@@ -236,10 +368,11 @@ impl Resources {
         })
     }
     /// Applies the effective package exclusion to every resource consumer.
-    /// User preferences always remain readable so a disabled package can be enabled.
+    /// User preferences and the Themes folder always remain readable.
     pub fn set_ignored(&mut self, ignored: BTreeSet<String>) {
         self.ignored = ignored;
         self.ignored.remove("User");
+        self.ignored.remove("Themes");
     }
     /// Whether a package contributes resources in this overlay.
     pub fn package_enabled(&self, package: &str) -> bool {
@@ -702,7 +835,10 @@ fn shipped_resource(path: &Path) -> bool {
             .and_then(std::ffi::OsStr::to_str)
             .is_some_and(|ext| {
                 ext.starts_with("sublime-")
-                    || matches!(ext, "tmLanguage" | "tmPreferences" | "tmTheme")
+                    || matches!(
+                        ext,
+                        "velocity-theme" | "tmLanguage" | "tmPreferences" | "tmTheme"
+                    )
             })
         || path.to_string_lossy().ends_with(".tmLanguage.json")
 }
@@ -759,7 +895,16 @@ pub fn read_one(data: &Path, path: &str) -> Result<Option<Resource>, String> {
                     .all(|p| !p.is_empty() && !p.starts_with('.'))
         })
         .ok_or("invalid package resource path")?;
-    let loose = data.join(path);
+    let loose = if package == "Themes" {
+        let direct = data.join("Themes").join(relative);
+        if direct.exists() {
+            direct
+        } else {
+            data.join(path)
+        }
+    } else {
+        data.join(path)
+    };
     let mut bytes = Vec::new();
     let origin = match checked_open(&loose) {
         Ok(mut file) => {
@@ -797,6 +942,83 @@ pub fn read_one(data: &Path, path: &str) -> Result<Option<Resource>, String> {
         tier: Tier::Loose,
     }))
 }
+#[cfg(test)]
+#[test]
+fn themes_directory_loads_files_folders_and_zip_packs_with_loose_precedence() {
+    let root = tempfile::tempdir().unwrap();
+    let themes = root.path().join("Themes");
+    fs::create_dir(&themes).unwrap();
+
+    // 1. Single loose .velocity-theme file directly inside Themes/.
+    fs::write(
+        themes.join("Solar.velocity-theme"),
+        r#"{"name":"Solar","appearance":"dark"}"#,
+    )
+    .unwrap();
+
+    // 2. Folder theme pack inside Themes/.
+    let pack_dir = themes.join("Studio");
+    fs::create_dir(&pack_dir).unwrap();
+    fs::write(
+        pack_dir.join("Studio.velocity-theme"),
+        r#"{"name":"Studio","appearance":"light"}"#,
+    )
+    .unwrap();
+    fs::write(pack_dir.join("badge.png"), b"\x89PNG").unwrap();
+
+    // 3. Zip theme pack with a single wrapping top-level folder.
+    let zip_path = themes.join("ArchivePack.zip");
+    {
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file("ArchivePack/ArchivePack.velocity-theme", options)
+            .unwrap();
+        std::io::Write::write_all(
+            &mut writer,
+            br#"{"name":"ArchivePack","appearance":"dark"}"#,
+        )
+        .unwrap();
+        writer.start_file("ArchivePack/icon.png", options).unwrap();
+        std::io::Write::write_all(&mut writer, b"\x89PNG").unwrap();
+        writer.finish().unwrap();
+    }
+
+    let mut observed = Vec::new();
+    let mut resources = Resources::default();
+    let warnings = resources.load_with_warnings_observing(root.path(), |path| {
+        observed.push(path.to_owned());
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(observed.contains(&themes));
+    assert!(observed.contains(&themes.join("Solar.velocity-theme")));
+    assert!(observed.contains(&zip_path));
+    assert!(
+        resources
+            .get("Packages/Themes/Solar.velocity-theme")
+            .is_some()
+    );
+    assert!(
+        resources
+            .get("Packages/Themes/Studio/Studio.velocity-theme")
+            .is_some()
+    );
+    assert!(resources.get("Packages/Themes/Studio/badge.png").is_some());
+    assert!(
+        resources
+            .get("Packages/Themes/ArchivePack/ArchivePack.velocity-theme")
+            .is_some()
+    );
+    assert!(
+        resources
+            .get("Packages/Themes/ArchivePack/icon.png")
+            .is_some()
+    );
+    // Matching returns all three .velocity-theme entries.
+    assert_eq!(resources.matching(".velocity-theme").len(), 3);
+}
+
 fn read_limited(reader: &mut impl Read, bytes: &mut Vec<u8>) -> Result<(), String> {
     const LIMIT: u64 = 32 * 1024 * 1024;
     reader
