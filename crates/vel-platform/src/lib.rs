@@ -670,6 +670,17 @@ impl Platform {
         macos::prepare_application(activate)
     }
 }
+#[cfg(windows)]
+impl Platform {
+    /// Enters the UI thread's single-threaded COM apartment ahead of
+    /// [`Platform::run_with_options`], which repeats it idempotently. Main thread
+    /// only: the first `CoInitializeEx` loads COM (about 100 ms on Windows 11),
+    /// and creating the first window needs that apartment anyway, so the caller
+    /// overlaps the load with work on other threads.
+    pub fn prepare_ui() -> Result<(), String> {
+        windows::prepare_ui()
+    }
+}
 impl Platform {
     /// Sets the native watchdog's bounded event log for this interactive process.
     #[cfg(any(target_os = "macos", windows))]

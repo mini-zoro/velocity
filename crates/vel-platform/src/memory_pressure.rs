@@ -183,6 +183,16 @@ pub fn request() {
     }
 }
 
+/// Asks Windows to take back the pages startup work left resident once the
+/// first frame is on screen and input is quiet. Other platforms already
+/// release memory through their allocators and do nothing.
+pub fn request_startup_release() {
+    #[cfg(windows)]
+    if enabled() {
+        crate::memory_guard::windows::request_startup_release();
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn worker() -> Option<&'static Worker> {
     enabled()

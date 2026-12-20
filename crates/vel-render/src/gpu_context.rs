@@ -50,6 +50,15 @@ pub(super) struct CreationTimes {
     pub(super) pipeline_ms: f64,
 }
 
+/// A shared context together with the surface it was configured for.
+#[cfg(windows)]
+type SurfaceContext = (
+    Rc<GpuContext>,
+    wgpu::Surface<'static>,
+    wgpu::SurfaceConfiguration,
+    CreationTimes,
+);
+
 impl GpuContext {
     pub(super) fn for_surface(
         create_surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>, String>,
@@ -72,6 +81,20 @@ impl GpuContext {
         String,
     > {
         let existing = NATIVE.with_borrow(Weak::upgrade);
+        #[cfg(windows)]
+        if existing.is_none()
+            && let Some(Ok(prepared)) = take_prewarm()
+            && let Some((gpu, surface, config, times)) = Self::resume_prewarmed(
+                prepared,
+                &create_surface,
+                &configure,
+                &mut adapter_selected,
+                phase,
+            )?
+        {
+            NATIVE.with_borrow_mut(|slot| *slot = Rc::downgrade(&gpu));
+            return Ok((gpu, surface, config, times));
+        }
         let instance = match &existing {
             Some(gpu) => {
                 gpu.check_device()?;
@@ -223,10 +246,216 @@ impl GpuContext {
             has_queries,
             has_cache,
         } = parts;
+        let objects = DeviceObjects::build(&device, &adapter, has_cache, cache_dir, times);
+        Self::with_objects(
+            instance,
+            adapter,
+            device,
+            queue,
+            has_queries,
+            objects,
+            None,
+            software_fallback,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_objects(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        has_queries: bool,
+        objects: DeviceObjects,
+        prebuilt_pipeline: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+        software_fallback: Option<String>,
+    ) -> Self {
         let lost = Arc::new(AtomicBool::new(false));
         let callback_flag = Arc::clone(&lost);
         device.set_device_lost_callback(move |_, _| callback_flag.store(true, Ordering::Release));
+        let mut pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline> = HashMap::new();
+        if let Some((format, pipeline)) = prebuilt_pipeline {
+            pipelines.insert(format, pipeline);
+        }
+        let DeviceObjects {
+            sampler,
+            atlas_layout,
+            screen_layout,
+            shader,
+            layout,
+            cache,
+            cache_path,
+            cache_loaded_bytes,
+        } = objects;
+        Self {
+            instance,
+            device,
+            queue,
+            atlas: RefCell::new(GpuAtlas::new()),
+            layouts: RefCell::new(LineLayoutCache::new(2048)),
+            atlas_layout,
+            screen_layout,
+            sampler,
+            adapter,
+            shader,
+            layout,
+            pipelines: RefCell::new(pipelines),
+            cache,
+            cache_path,
+            cache_loaded_bytes,
+            has_queries,
+            lost,
+            software_fallback,
+        }
+    }
 
+    /// Uses the worker-prepared device for this window's surface. Returns
+    /// `Ok(None)` when the surface cannot be configured with it, so the caller
+    /// can build a device the usual way (including the WARP fallback).
+    #[cfg(windows)]
+    fn resume_prewarmed(
+        prepared: PreparedGpu,
+        create_surface: &impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>, String>,
+        configure: &impl Fn(
+            &wgpu::Surface<'static>,
+            &wgpu::Adapter,
+            &wgpu::Device,
+        ) -> Result<wgpu::SurfaceConfiguration, String>,
+        adapter_selected: &mut impl FnMut(&wgpu::AdapterInfo) -> Result<(), String>,
+        phase: &mut impl FnMut(&'static str),
+    ) -> Result<Option<SurfaceContext>, String> {
+        let PreparedGpu {
+            instance,
+            adapter,
+            parts,
+            objects,
+            pipeline,
+            times,
+        } = prepared;
+        phase("wgpu_instance");
+        let surface = create_surface(&instance)?;
+        phase("surface_created");
+        let Ok(config) = configure(&surface, &adapter, &parts.device) else {
+            return Ok(None);
+        };
+        adapter_selected(&adapter.get_info())?;
+        phase("adapter");
+        phase("device_queue");
+        phase("surface_configured");
+        let DeviceParts {
+            device,
+            queue,
+            has_queries,
+            ..
+        } = parts;
+        // `Renderer::from_hwnd` always configures a BGRA8 surface on Windows,
+        // which is the format the prewarm worker compiled its pipeline for.
+        let gpu = Rc::new(Self::with_objects(
+            instance,
+            adapter,
+            device,
+            queue,
+            has_queries,
+            objects,
+            Some((wgpu::TextureFormat::Bgra8Unorm, pipeline)),
+            None,
+        ));
+        phase("shader_module");
+        Ok(Some((gpu, surface, config, times)))
+    }
+
+    pub(super) fn pipeline(
+        &self,
+        format: wgpu::TextureFormat,
+        times: &mut CreationTimes,
+    ) -> wgpu::RenderPipeline {
+        self.pipelines
+            .borrow_mut()
+            .entry(format)
+            .or_insert_with(|| {
+                let start = Instant::now();
+                let pipeline = create_editor_pipeline(
+                    &self.device,
+                    &self.shader,
+                    &self.layout,
+                    self.cache.as_ref(),
+                    format,
+                );
+                times.pipeline_ms = ms(start.elapsed());
+                pipeline
+            })
+            .clone()
+    }
+
+    pub(super) fn adapter_info(&self) -> wgpu::AdapterInfo {
+        self.adapter.get_info()
+    }
+
+    pub(super) fn has_cache(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    pub(super) fn software_fallback(&self) -> Option<&str> {
+        self.software_fallback.as_deref()
+    }
+
+    pub(super) fn trim_layouts(&self) {
+        let mut layouts = self.layouts.borrow_mut();
+        if !layouts.is_empty() {
+            *layouts = LineLayoutCache::new(2048);
+        }
+    }
+
+    pub(super) fn check_device(&self) -> Result<(), String> {
+        if self.lost.load(Ordering::Acquire) {
+            // Both native event loops already treat a renderer error as fatal.
+            // Do not recover a single surface onto a different device.
+            return Err(
+                "shared rendering device lost; restart Velocity to redraw all windows".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn persist_pipeline_cache(&self) -> Result<(), String> {
+        if let Some((bytes, path)) = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.get_data())
+            .zip(self.cache_path.as_ref())
+        {
+            let parent = path.parent().ok_or("invalid cache path")?;
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+            std::fs::write(&temp, bytes)
+                .and_then(|()| std::fs::rename(&temp, path))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+/// Device-owned objects that depend only on the adapter and device, never on
+/// a window or surface format.
+struct DeviceObjects {
+    sampler: wgpu::Sampler,
+    atlas_layout: wgpu::BindGroupLayout,
+    screen_layout: wgpu::BindGroupLayout,
+    shader: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    cache: Option<wgpu::PipelineCache>,
+    cache_path: Option<PathBuf>,
+    cache_loaded_bytes: usize,
+}
+
+impl DeviceObjects {
+    fn build(
+        device: &wgpu::Device,
+        adapter: &wgpu::Adapter,
+        has_cache: bool,
+        cache_dir: Option<&Path>,
+        times: &mut CreationTimes,
+    ) -> Self {
         let cache_path = cache_dir.filter(|_| has_cache).map(|dir| {
             let info = adapter.get_info();
             let key = wgpu::util::pipeline_cache_key(&info)
@@ -313,119 +542,137 @@ impl GpuContext {
             immediate_size: 0,
         });
         Self {
-            instance,
-            device,
-            queue,
-            atlas: RefCell::new(GpuAtlas::new()),
-            layouts: RefCell::new(LineLayoutCache::new(2048)),
+            sampler,
             atlas_layout,
             screen_layout,
-            sampler,
-            adapter,
             shader,
             layout,
-            pipelines: RefCell::default(),
             cache,
             cache_path,
             cache_loaded_bytes: cache_bytes.as_ref().map_or(0, Vec::len),
-            has_queries,
-            lost,
-            software_fallback,
         }
     }
+}
 
-    pub(super) fn pipeline(
-        &self,
-        format: wgpu::TextureFormat,
-        times: &mut CreationTimes,
-    ) -> wgpu::RenderPipeline {
-        self.pipelines
-            .borrow_mut()
-            .entry(format)
-            .or_insert_with(|| {
-                let attrs = wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32x4];
-                let start = Instant::now();
-                let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("Velocity editor primitives"),
-                    layout: Some(&self.layout),
-                    vertex: wgpu::VertexState {
-                        module: &self.shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: Default::default(),
-                        buffers: &[Some(wgpu::VertexBufferLayout {
-                            array_stride: size_of::<Instance>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &attrs,
-                        })],
-                    },
-                    primitive: Default::default(),
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &self.shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    multiview_mask: None,
-                    cache: self.cache.as_ref(),
-                });
-                times.pipeline_ms = ms(start.elapsed());
-                pipeline
-            })
-            .clone()
-    }
+fn create_editor_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    cache: Option<&wgpu::PipelineCache>,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let attrs = wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32x4];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Velocity editor primitives"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<Instance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &attrs,
+            })],
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache,
+    })
+}
 
-    pub(super) fn adapter_info(&self) -> wgpu::AdapterInfo {
-        self.adapter.get_info()
-    }
+/// A DX12 device, its layout objects and first render pipeline prepared on a
+/// worker thread while the rest of startup loads. The first window's renderer
+/// takes it on the UI thread.
+#[cfg(windows)]
+struct PreparedGpu {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    parts: DeviceParts,
+    objects: DeviceObjects,
+    pipeline: wgpu::RenderPipeline,
+    times: CreationTimes,
+}
 
-    pub(super) fn has_cache(&self) -> bool {
-        self.cache.is_some()
-    }
+#[cfg(windows)]
+static PREWARM: std::sync::Mutex<Option<std::sync::mpsc::Receiver<Result<PreparedGpu, String>>>> =
+    std::sync::Mutex::new(None);
 
-    pub(super) fn software_fallback(&self) -> Option<&str> {
-        self.software_fallback.as_deref()
+/// Starts building the first window's device on a background thread. The
+/// first [`GpuContext::for_surface`] call waits for and uses the result; if
+/// anything fails, that call builds the device synchronously as before.
+#[cfg(windows)]
+pub(super) fn start_prewarm(cache_dir: &Path) {
+    let dir = cache_dir.to_path_buf();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("velocity-gpu-prewarm".into())
+        .spawn(move || {
+            let _ = sender.send(prepare_gpu(&dir));
+        });
+    if spawned.is_ok()
+        && let Ok(mut slot) = PREWARM.lock()
+    {
+        *slot = Some(receiver);
     }
+}
 
-    pub(super) fn trim_layouts(&self) {
-        let mut layouts = self.layouts.borrow_mut();
-        if !layouts.is_empty() {
-            *layouts = LineLayoutCache::new(2048);
-        }
-    }
+#[cfg(windows)]
+fn take_prewarm() -> Option<Result<PreparedGpu, String>> {
+    let receiver = PREWARM.lock().ok()?.take()?;
+    Some(
+        receiver
+            .recv()
+            .unwrap_or_else(|_| Err("GPU prewarm worker stopped".into())),
+    )
+}
 
-    pub(super) fn check_device(&self) -> Result<(), String> {
-        if self.lost.load(Ordering::Acquire) {
-            // Both native event loops already treat a renderer error as fatal.
-            // Do not recover a single surface onto a different device.
-            return Err(
-                "shared rendering device lost; restart Velocity to redraw all windows".into(),
-            );
-        }
-        Ok(())
-    }
-
-    pub(super) fn persist_pipeline_cache(&self) -> Result<(), String> {
-        if let Some((bytes, path)) = self
-            .cache
-            .as_ref()
-            .and_then(|c| c.get_data())
-            .zip(self.cache_path.as_ref())
-        {
-            let parent = path.parent().ok_or("invalid cache path")?;
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-            std::fs::write(&temp, bytes)
-                .and_then(|()| std::fs::rename(&temp, path))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
+/// Creates the DX12 device without a surface hint. On DX12 every adapter
+/// accepts a window surface, so the adapter chosen here is the same one the
+/// synchronous path selects; `resume_prewarmed` still configures the real
+/// surface before committing to it.
+#[cfg(windows)]
+fn prepare_gpu(cache_dir: &Path) -> Result<PreparedGpu, String> {
+    let instance = GpuContext::make_instance();
+    let adapter = GpuContext::request_adapter(&instance, None, false)?;
+    let mut times = CreationTimes::default();
+    let parts = DeviceParts::request(&adapter, false, &mut times)?;
+    let objects = DeviceObjects::build(
+        &parts.device,
+        &adapter,
+        parts.has_cache,
+        Some(cache_dir),
+        &mut times,
+    );
+    let start = Instant::now();
+    let pipeline = create_editor_pipeline(
+        &parts.device,
+        &objects.shader,
+        &objects.layout,
+        objects.cache.as_ref(),
+        wgpu::TextureFormat::Bgra8Unorm,
+    );
+    times.pipeline_ms = ms(start.elapsed());
+    Ok(PreparedGpu {
+        instance,
+        adapter,
+        parts,
+        objects,
+        pipeline,
+        times,
+    })
 }
 
 struct DeviceParts {
