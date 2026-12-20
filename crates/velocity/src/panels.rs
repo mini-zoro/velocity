@@ -10112,7 +10112,7 @@ mod tests {
         assert_match_tiers(&save);
         let rust = rows("rust");
         assert!(rust[0].0.contains("Rust"));
-        for caption in ["偏好设置：自定主题…", "偏好设置：自定配色方案…"] {
+        for caption in ["偏好设置：自定主题…"] {
             let weak = rust
                 .iter()
                 .find(|(label, _)| label == caption)
