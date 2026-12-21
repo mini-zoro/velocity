@@ -1045,8 +1045,8 @@ pub(crate) fn index_options(settings: &vel_config::settings::Settings) -> IndexO
     let large = crate::large::rules(settings);
     IndexOptions {
         index_workers: settings.usize("index_workers", 0),
-        index_exclude_patterns: patterns(settings, "index_exclude_patterns"),
-        index_include_patterns: patterns(settings, "index_include_patterns"),
+        index_exclude_patterns: value_patterns(settings.get("index_exclude_patterns")),
+        index_include_patterns: value_patterns(settings.get("index_include_patterns")),
         index_exclude_gitignore: settings.bool("index_exclude_gitignore", true),
         index_skip_unknown_extensions: settings.bool("index_skip_unknown_extensions", true),
         max_file_size: settings.usize("index_max_file_size", 2 * 1024 * 1024) as u64,
@@ -1054,10 +1054,6 @@ pub(crate) fn index_options(settings: &vel_config::settings::Settings) -> IndexO
         max_highlight_line_bytes: large.max_highlight_line_bytes,
         ..IndexOptions::default()
     }
-}
-
-fn patterns(settings: &vel_config::settings::Settings, key: &str) -> Vec<String> {
-    value_patterns(settings.get(key))
 }
 
 fn value_patterns(value: Option<&vel_config::Value>) -> Vec<String> {

@@ -944,12 +944,23 @@ impl App {
         policy.hot.retain(false)
             && (self.workspace.project_path().is_none() || policy.project_hot_exit)
     }
-    fn open_project_for_session(&mut self, project: PathBuf) -> Result<(), String> {
-        if self.options.safe_mode {
-            self.workspace.open_project_with_restore(project, false)
-        } else {
-            self.workspace.open_project(project)
+    fn switch_project_for_session(&mut self, project: PathBuf) -> Result<(), String> {
+        let restore = !self.options.safe_mode;
+        self.switch_workspace(|app| {
+            let canonical = std::fs::canonicalize(&project)
+                .map_err(|error| format!("{}: {error}", project.display()))?;
+            app.workspace
+                .switch_project_to(Some(canonical), false)
+                .map_err(|error| format!("{}: {error}", project.display()))
+        })?;
+        if restore {
+            self.workspace
+                .restore_current_project_session()
+                .map_err(|error| format!("{}: {error}", project.display()))?;
         }
+        self.panels.reset(&self.workspace);
+        vel_platform::memory_pressure::request();
+        Ok(())
     }
     fn switch_to_project(
         &mut self,
@@ -968,12 +979,7 @@ impl App {
         {
             return Ok(());
         }
-        self.switch_workspace(|app| {
-            app.open_project_for_session(path.clone())
-                .map_err(|error| format!("{}: {error}", path.display()))
-        })?;
-        self.panels.reset(&self.workspace);
-        Ok(())
+        self.switch_project_for_session(path)
     }
 
     fn user_switch_project(
@@ -1007,6 +1013,7 @@ impl App {
             }
             return Err(error);
         }
+        self.release_switched_views();
         self.sessions
             .borrow_mut()
             .finish_departure(self.session_id)?;
@@ -1665,11 +1672,7 @@ impl App {
                 {
                     return Err("Save changes before switching projects".to_owned());
                 }
-                self.switch_workspace(|app| {
-                    app.open_project_for_session(project.clone())
-                        .map_err(|error| format!("{}: {error}", project.display()))
-                })?;
-                self.panels.reset(&self.workspace);
+                self.switch_project_for_session(project.clone())?;
                 Ok::<_, String>(())
             })();
             if let Err(error) = result {
@@ -4365,6 +4368,31 @@ impl App {
     /// used to remove tabs without their views, leaving each view, its layout caches and
     /// any decoded image preview resident. Counting views against tabs is not enough:
     /// a closed sheet's view can be matched by a live tab that has no parked view.
+    fn release_switched_views(&mut self) {
+        self.prune_closed_sheet_views();
+        if self
+            .view_buffer
+            .is_some_and(|old| self.workspace.sheet_index(old).is_none())
+        {
+            self.caret_observed = None;
+            let system_overlay = self.view.system_scroller_overlay;
+            if let Some(status) = self.image_status.take()
+                && self.panels.message == status
+            {
+                self.panels.message.clear();
+            }
+            let mut replacement = View::new(
+                self.view.size,
+                self.fonts.as_ref().map_or(8., |f| f.cell as f64),
+                self.fonts.as_ref().map_or(12., |f| f.ascent as f64),
+            );
+            replacement.set_system_scroller_overlay(system_overlay);
+            self.view = replacement;
+            self.view_buffer = None;
+            self.view_goto_preview = None;
+            self.sheet_bounds.clear();
+        }
+    }
     fn prune_closed_sheet_views(&mut self) {
         if self.closed_sheet_generation == self.workspace.closed_sheet_generation {
             return;
