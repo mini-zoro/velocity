@@ -95,6 +95,14 @@ pub(crate) fn request_close_release(bytes: usize) {
     CLOSE_RELEASE.with_borrow_mut(|release| release.note(bytes, now));
 }
 
+/// Startup allocates configuration, compiled themes and the first-frame scene
+/// that are freed before the first present. Windows keeps freed heap pages
+/// resident until asked, so schedule the same deferred compaction and working
+/// set trim a closed tab gets, once the first frame has settled.
+pub(crate) fn request_startup_release() {
+    request_close_release(crate::memory_pressure::LARGE_WORK_BYTES);
+}
+
 /// A closed window always frees at least its surface, frame buffers and the
 /// thread's document caches, even when the platform layer cannot measure them.
 /// Non-interactive processes (benchmarks, helpers) do not run the relief.

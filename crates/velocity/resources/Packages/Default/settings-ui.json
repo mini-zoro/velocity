@@ -180,12 +180,12 @@
   "show_errors_inline": {"group": "build", "control": "bool", "name": "Show Inline Build Errors", "description": "Show build diagnostics next to the relevant source line."},
 
   // Themes and packages.
-  "theme": {"group": "packages", "control": "text", "name": "Theme", "description": "Choose an interface theme or follow the system appearance."},
+  "theme": {"group": "packages", "control": "text", "aliases": ["color scheme","主题","配色"], "name": "Theme", "description": "Choose a unified theme for the interface and editor, or follow the system appearance."},
   "light_theme": {"group": "packages", "control": "text", "name": "Light Theme", "description": "Use this theme in light mode when Theme is automatic."},
   "dark_theme": {"group": "packages", "control": "text", "name": "Dark Theme", "description": "Use this theme in dark mode when Theme is automatic."},
-  "color_scheme": {"group": "packages", "control": "text", "name": "Color Scheme", "description": "Choose an editor color scheme or follow the system appearance."},
-  "light_color_scheme": {"group": "packages", "control": "text", "name": "Light Color Scheme", "description": "Use this scheme in light mode when Color Scheme is automatic."},
-  "dark_color_scheme": {"group": "packages", "control": "text", "name": "Dark Color Scheme", "description": "Use this scheme in dark mode when Color Scheme is automatic."},
+  "color_scheme": {"group": "packages", "control": "text", "name": "Color Scheme", "description": "Optionally override the active theme’s editor colors, or leave automatic to follow the theme."},
+  "light_color_scheme": {"group": "packages", "control": "text", "name": "Light Color Scheme", "description": "Optionally override editor colors in light mode, or leave automatic to follow the theme."},
+  "dark_color_scheme": {"group": "packages", "control": "text", "name": "Dark Color Scheme", "description": "Optionally override editor colors in dark mode, or leave automatic to follow the theme."},
   "ignored_packages": {"group": "packages", "control": "array", "name": "Ignored Packages", "description": "Disable the packages in this list."},
   "package_index_url": {"group": "packages", "control": "json_only", "name": "Package Index URL", "description": "Choose the address used to look up packages."},
 

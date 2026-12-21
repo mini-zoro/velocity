@@ -294,6 +294,9 @@ impl Workspace {
             }
             tab.editor.sync();
         }
+        if crate::workspace::appearance::KEYS.contains(&key) {
+            let _ = self.recolor_appearance();
+        }
     }
     /// Converts a preview to an ordinary tab and records it in recent files once.
     pub fn make_permanent(&mut self, index: usize) {

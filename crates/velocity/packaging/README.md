@@ -56,6 +56,10 @@ Velocity.app/Contents/
     Packages/Color Scheme - Velocity/  original light/dark schemes and design notes
     Packages/Theme - One/              One Dark / One Light chrome and their MIT license
     Packages/Color Scheme - One/       One Dark / One Light editor palettes
+    Packages/Theme - Catppuccin/       Catppuccin Mocha / Latte unified themes (MIT)
+    Packages/Theme - Tokyo Night/      Tokyo Night / Light unified themes (MIT)
+    Packages/Theme - Nord/             Nord unified theme (MIT)
+    Packages/Theme - Gruvbox/          Gruvbox Dark / Light unified themes (MIT)
     Dictionaries/en_US/                .aff/.dic, LICENSE and provenance
     LICENSES/                          Velocity and dependency notices, including MPL text
     build-info.json

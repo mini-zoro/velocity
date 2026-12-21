@@ -1136,7 +1136,14 @@ impl Drop for DpiGuard {
     }
 }
 
+/// Enters the UI thread's COM apartment ahead of [`run`], so the one-time load
+/// overlaps other startup work. Main thread only; repeated calls cost nothing.
+pub(super) fn prepare_ui() -> Result<(), String> {
+    shell::ensure_apartment().map_err(|error| format!("CoInitializeEx: {error}"))
+}
+
 pub(super) fn run(options: WindowOptions, app: Box<dyn AppHandler>) -> Result<(), String> {
+    prepare_ui()?;
     // SAFETY: The API changes only this process/thread DPI policy. If a process
     // manifest set it already, still request PMv2 for this GUI thread.
     let _dpi = unsafe {
@@ -1147,7 +1154,6 @@ pub(super) fn run(options: WindowOptions, app: Box<dyn AppHandler>) -> Result<()
         }
         DpiGuard(previous)
     };
-    let _apartment = shell::Apartment::new()?;
     // SAFETY: The module is the running executable (no input name). Shared
     // system cursor/icon handles need not be freed. Registration copies class data.
     let class = unsafe {

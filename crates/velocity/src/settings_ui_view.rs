@@ -121,18 +121,99 @@ pub(super) struct Ink {
     fg: Color,
 }
 
+fn srgb_luminance(color: Color) -> f32 {
+    let channel = |c: f32| {
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color[0]) + 0.7152 * channel(color[1]) + 0.0722 * channel(color[2])
+}
+
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (hi, lo) = (srgb_luminance(a), srgb_luminance(b));
+    let (hi, lo) = if hi >= lo { (hi, lo) } else { (lo, hi) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 impl Ink {
     fn new(theme: &mut ThemeUi, settings: &Settings, dark: bool) -> Self {
         use vel_theme::{Element, ElementPath};
-        // The bundled theme's surfaces: a sidebar in the window chrome's colour, content in
-        // the floating panels' colour, lighter control faces.
-        let Surfaces {
-            bg,
-            sidebar,
-            control,
-            fg,
-        } = if dark { DARK } else { LIGHT };
-        let (accent, fill, red) = if dark {
+        let defaults = if dark { DARK } else { LIGHT };
+        // Derive Settings window surfaces from the active unified theme so switching themes
+        // reskins both the editor and Settings windows together; fall back to Velocity's
+        // baseline surfaces for third-party themes without opaque panel/sidebar fills.
+        let mut normal = theme.style(
+            crate::panels::StyleId::SettingsLabel.at(0),
+            &ElementPath(&[
+                Element::new("window", &[]),
+                Element::new("label_control", &[]),
+            ]),
+            settings,
+        );
+        let window_style = theme.style(
+            crate::panels::StyleId::SettingsLabel.at(6),
+            &ElementPath(&[Element::new("window", &[])]),
+            settings,
+        );
+        let sidebar_style = theme.style(
+            crate::panels::StyleId::SettingsLabel.at(1),
+            &ElementPath(&[
+                Element::new("window", &[]),
+                Element::new("sidebar_container", &[]),
+            ]),
+            settings,
+        );
+        let overlay_style = theme.style(
+            crate::panels::StyleId::SettingsLabel.at(2),
+            &ElementPath(&[
+                Element::new("window", &[]),
+                Element::new("overlay_control", &[]),
+            ]),
+            settings,
+        );
+        let field_style = theme.style(
+            crate::panels::StyleId::SettingsLabel.at(3),
+            &ElementPath(&[
+                Element::new("window", &[]),
+                Element::new("text_line_control", &[]),
+            ]),
+            settings,
+        );
+        let focused_field = theme.style(
+            crate::panels::StyleId::SettingsLabel.at(4),
+            &ElementPath(&[
+                Element::new("window", &[]),
+                Element::new("text_line_control", &["focused"]),
+            ]),
+            settings,
+        );
+        let invalid_field = theme.style(
+            crate::panels::StyleId::SettingsLabel.at(5),
+            &ElementPath(&[
+                Element::new("window", &[]),
+                Element::new("text_line_control", &["invalid"]),
+            ]),
+            settings,
+        );
+        let sidebar = sidebar_style.fill_color().unwrap_or(defaults.sidebar);
+        let bg = overlay_style.fill_color().unwrap_or(defaults.bg);
+        let fg = if window_style.foreground[3] > 0.5
+            && contrast_ratio(window_style.foreground, bg) >= 4.5
+            && contrast_ratio(window_style.foreground, sidebar) >= 4.5
+        {
+            window_style.foreground
+        } else {
+            defaults.fg
+        };
+        let control = if dark {
+            mix(bg, [1.; 4], 0.08).map(|c| (c * 255.).round() / 255.)
+        } else {
+            field_style.fill_color().unwrap_or(defaults.control)
+        };
+        let (default_accent, default_fill, default_red) = if dark {
             (
                 [0.36, 0.68, 1., 1.],
                 [0.04, 0.50, 1., 1.],
@@ -145,14 +226,29 @@ impl Ink {
                 [0.68, 0.020, 0.026, 1.],
             )
         };
-        let mut normal = theme.style(
-            crate::panels::StyleId::SettingsLabel.at(0),
-            &ElementPath(&[
-                Element::new("window", &[]),
-                Element::new("label_control", &[]),
-            ]),
-            settings,
-        );
+        let accent =
+            if field_style.matched[3] > 0.5 && contrast_ratio(field_style.matched, bg) >= 4.5 {
+                field_style.matched
+            } else {
+                default_accent
+            };
+        let theme_fill = focused_field
+            .border()
+            .map(|(color, _)| color)
+            .filter(|c| c[3] > 0.5)
+            .unwrap_or(default_fill);
+        let red = invalid_field
+            .border()
+            .map(|(color, _)| color)
+            .filter(|c| c[3] > 0.5 && contrast_ratio(*c, bg) >= 4.5)
+            .unwrap_or(default_red);
+        // Use the system accent for Velocity's default themes, and the theme's own focus
+        // color when a custom or preset theme specifies its own palette.
+        let fill = if sidebar == defaults.sidebar && bg == defaults.bg {
+            crate::field_chrome::system_accent().unwrap_or(default_fill)
+        } else {
+            theme_fill
+        };
         normal.foreground = fg;
         normal.case = None;
         let derive = |color, ratio, bold| {
@@ -179,10 +275,7 @@ impl Ink {
             field: mix(bg, fg, 0.07),
             line: mix(bg, fg, 0.13),
             accent,
-            // Checked boxes, chosen radios and focus rings follow the system accent, like
-            // native controls; accent-colored text keeps the fixed, contrast-checked blue.
-            // The main thread's copy, so headless renders and tests stay deterministic.
-            fill: crate::field_chrome::system_accent().unwrap_or(fill),
+            fill,
             control,
             border: mix(bg, fg, if dark { 0.22 } else { 0.20 }),
             outline: mix(bg, fg, if dark { 0.50 } else { 0.47 }),

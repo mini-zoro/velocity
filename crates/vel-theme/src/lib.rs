@@ -10,6 +10,7 @@ mod registry;
 #[cfg(test)]
 mod resource_colors;
 mod textures;
+pub mod unified;
 use fnv::{FnvHashMap, FnvHasher};
 pub use palette::Palette;
 pub use properties::*;
@@ -257,10 +258,15 @@ pub fn load_resources(
             })
             .collect();
         found.sort_by_key(|r| {
-            (
-                r.path.trim_start_matches("Packages/").starts_with("User/"),
-                r.path,
-            )
+            let trimmed = r.path.trim_start_matches("Packages/");
+            let rank = if trimmed.starts_with("User/") {
+                2u8
+            } else if trimmed.starts_with("Themes/") {
+                1u8
+            } else {
+                0u8
+            };
+            (rank, r.path)
         });
         if found.is_empty() {
             return Err(Error::Format(format!("theme resource not found: {name}")));

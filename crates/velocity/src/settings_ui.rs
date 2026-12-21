@@ -559,8 +559,8 @@ mod model {
         pub(super) page_offset: f64,
         pub(super) page_extent: f64,
         pub(super) page_bounds: Rect,
-        /// Installed theme and color scheme values for the curated popups.
-        catalogs: [Vec<Value>; 2],
+        /// Installed theme, dark/light theme, and color scheme values for the curated popups.
+        catalogs: [Vec<Value>; 4],
         /// Scroll the selected curated control into view on the next paint.
         pub(super) reveal: bool,
         /// Installed font families, once the window has asked the system for them.
@@ -791,14 +791,25 @@ mod model {
                     }),
                 });
             }
-            let catalog = |items: &[crate::workspace::appearance::Resource]| {
+            let all_values = |items: &[crate::workspace::appearance::Resource]| {
                 std::iter::once(Value::from("auto"))
                     .chain(items.iter().map(|item| Value::from(item.value.as_str())))
                     .collect::<Vec<_>>()
             };
+            let mode_themes = |wants: vel_theme::Appearance| {
+                workspace
+                    .appearance
+                    .themes
+                    .iter()
+                    .filter(|item| item.appearance.is_none_or(|a| a == wants))
+                    .map(|item| Value::from(item.value.as_str()))
+                    .collect::<Vec<_>>()
+            };
             self.catalogs = [
-                catalog(&workspace.appearance.themes),
-                catalog(&workspace.appearance.schemes),
+                all_values(&workspace.appearance.themes),
+                mode_themes(vel_theme::Appearance::Dark),
+                mode_themes(vel_theme::Appearance::Light),
+                all_values(&workspace.appearance.schemes),
             ];
             self.entries = pages::pages()
                 .iter()
@@ -897,7 +908,12 @@ mod model {
                             };
                             let font = *control == Some(pages::Style::Font);
                             let mut values = match catalog {
-                                Some(schemes) => self.catalogs[usize::from(schemes)].clone(),
+                                Some(true) => self.catalogs[3].clone(),
+                                Some(false) => match key.as_str() {
+                                    "dark_theme" => self.catalogs[1].clone(),
+                                    "light_theme" => self.catalogs[2].clone(),
+                                    _ => self.catalogs[0].clone(),
+                                },
                                 None if font => self.fonts.clone(),
                                 None => choices.clone().unwrap_or_else(|| entry.choices().to_vec()),
                             };

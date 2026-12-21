@@ -932,12 +932,207 @@ fn one_dark_and_one_light_are_offered_for_their_own_mode() {
         Some(vel_theme::Appearance::Light)
     );
 
-    // The theme and the color scheme are separate settings; choosing a fixed
-    // theme keeps the automatic scheme on the theme's own appearance.
+    // Selecting a theme unifies chrome and editor colors by pairing its matching scheme.
     choose(&mut a, "One Light", "theme");
-    assert_eq!(scheme(&a).name, "Velocity Light");
+    assert_eq!(scheme(&a).name, "One Light");
     key(&mut a, "escape");
     named(&mut a, "select_theme", json!({}));
     choose(&mut a, "One Dark", "theme");
-    assert_eq!(scheme(&a).name, "Velocity Dark");
+    assert_eq!(scheme(&a).name, "One Dark");
+}
+
+#[test]
+fn bundled_unified_themes_switch_chrome_and_editor_together() {
+    let dir = profile();
+    let mut a = app("fn fixture() {}", "Rust", Some(dir.path()));
+    named(&mut a, "select_theme", json!({}));
+    let rows: Vec<(&str, &str)> = a
+        .panels
+        .quick
+        .items
+        .iter()
+        .map(|item| (item.caption.as_str(), item.annotation.as_str()))
+        .collect();
+    for (name, dark) in [
+        ("Catppuccin Mocha", true),
+        ("Catppuccin Latte", false),
+        ("Tokyo Night", true),
+        ("Tokyo Night Light", false),
+        ("Nord", true),
+        ("Gruvbox Dark", true),
+        ("Gruvbox Light", false),
+    ] {
+        assert!(rows.contains(&(name, "theme")), "missing {name}");
+        if dark {
+            assert!(
+                rows.contains(&(
+                    format!("Dark: {name} (applies in Dark mode)").as_str(),
+                    "dark_theme"
+                )),
+                "missing dark_theme row for {name}"
+            );
+            assert!(!rows.iter().any(|(c, k)| {
+                *k == "light_theme" && c.starts_with(&format!("Light: {name} ("))
+            }));
+        } else {
+            assert!(
+                rows.contains(&(
+                    format!("Light: {name} (applies in Light mode)").as_str(),
+                    "light_theme"
+                )),
+                "missing light_theme row for {name}"
+            );
+            assert!(
+                !rows.iter().any(|(c, k)| {
+                    *k == "dark_theme" && c.starts_with(&format!("Dark: {name} ("))
+                })
+            );
+        }
+    }
+    choose(&mut a, "Catppuccin Mocha", "theme");
+    assert_eq!(scheme(&a).name, "Catppuccin Mocha");
+    assert_eq!(
+        scheme(&a).globals.color("background"),
+        Some(vel_color_scheme::Color::rgb(0x1e, 0x1e, 0x2e))
+    );
+    choose(&mut a, "Gruvbox Light", "theme");
+    assert_eq!(scheme(&a).name, "Gruvbox Light");
+    assert_eq!(
+        scheme(&a).globals.color("background"),
+        Some(vel_color_scheme::Color::rgb(0xfb, 0xf1, 0xc7))
+    );
+    key(&mut a, "enter");
+    a.workspace.wait_resources();
+    assert_eq!(scheme(&a).name, "Gruvbox Light");
+}
+
+#[test]
+fn themes_folder_loads_custom_files_folders_zip_packs_and_overrides() {
+    let dir = profile();
+    let themes = dir.path().join("Themes");
+    std::fs::create_dir_all(&themes).unwrap();
+
+    // 1. Single loose .velocity-theme file.
+    std::fs::write(
+        themes.join("Oceanic.velocity-theme"),
+        r##"{
+            "name": "Oceanic",
+            "appearance": "dark",
+            "variables": {"bg": "#0b192c", "surface": "#07111f", "fg": "#e2ecf8", "blue": "#66b2ff"}
+        }"##,
+    )
+    .unwrap();
+
+    // 2. Folder theme pack.
+    let folder = themes.join("ForestPack");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("Forest.velocity-theme"),
+        r##"{
+            "name": "Forest",
+            "appearance": "dark",
+            "variables": {"bg": "#112218", "surface": "#0b1710", "fg": "#dcefe2", "blue": "#74d69c"}
+        }"##,
+    )
+    .unwrap();
+
+    // 3. Zip theme pack.
+    {
+        let file = std::fs::File::create(themes.join("DuskPack.zip")).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        writer
+            .start_file("DuskPack/Dusk.velocity-theme", options)
+            .unwrap();
+        std::io::Write::write_all(
+            &mut writer,
+            br##"{"name":"Dusk","appearance":"light","variables":{"bg":"#f6f2eb","surface":"#ebe4d8","fg":"#2d2a26","blue":"#2a6099"}}"##,
+        )
+        .unwrap();
+        writer.finish().unwrap();
+    }
+
+    // 4. Partial user override in Themes/ merging onto built-in Nord.
+    std::fs::write(
+        themes.join("Nord.velocity-theme"),
+        r##"{"variables": {"bg": "#242933"}}"##,
+    )
+    .unwrap();
+
+    let mut a = app("fn fixture() {}", "Rust", Some(dir.path()));
+    named(&mut a, "select_theme", json!({}));
+    for (name, expected_bg) in [
+        ("Oceanic", vel_color_scheme::Color::rgb(0x0b, 0x19, 0x2c)),
+        ("Forest", vel_color_scheme::Color::rgb(0x11, 0x22, 0x18)),
+        ("Dusk", vel_color_scheme::Color::rgb(0xf6, 0xf2, 0xeb)),
+        ("Nord", vel_color_scheme::Color::rgb(0x24, 0x29, 0x33)),
+    ] {
+        choose(&mut a, name, "theme");
+        assert_eq!(scheme(&a).name, name);
+        assert_eq!(
+            scheme(&a).globals.color("background"),
+            Some(expected_bg),
+            "{name}"
+        );
+    }
+    key(&mut a, "escape");
+
+    // open_dir with $themes resolves to data_dir/Themes.
+    named(&mut a, "open_dir", json!({"dir": "$themes"}));
+    assert_eq!(a.revealed_directory.as_deref(), Some(themes.as_path()));
+
+    // customize_theme on a .velocity-theme opens Themes/<Name>.velocity-theme with the unified template.
+    named(&mut a, "select_theme", json!({}));
+    choose(&mut a, "Tokyo Night", "theme");
+    key(&mut a, "enter");
+    a.workspace.wait_resources();
+    named(&mut a, "customize_theme", json!({}));
+    let customized = a.opened_settings.last().expect("customize window");
+    let expected_user = dir
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Themes/Tokyo Night.velocity-theme");
+    assert_eq!(
+        customized.workspace.tabs[customized.workspace.active].path,
+        Some(expected_user.clone())
+    );
+    let doc = vel_config::json::Document::parse(&std::fs::read_to_string(&expected_user).unwrap())
+        .unwrap();
+    assert!(doc.value["ui"].is_object());
+    assert!(doc.value["editor"].is_object());
+}
+
+#[test]
+fn legacy_color_scheme_override_works_and_unified_theme_selection_replaces_it() {
+    let dir = profile();
+    let prefs = dir
+        .path()
+        .join("Packages/User/Preferences.sublime-settings");
+    std::fs::write(
+        &prefs,
+        r#"{"color_scheme": "Amber.sublime-color-scheme", "theme": "auto"}"#,
+    )
+    .unwrap();
+    let mut a = app("fn fixture() {}", "Rust", Some(dir.path()));
+    // Legacy explicit JSON color_scheme still takes effect.
+    assert_eq!(scheme(&a).name, "Amber");
+
+    // Selecting a unified theme in the picker previews and commits its own paired scheme.
+    named(&mut a, "select_theme", json!({}));
+    choose(&mut a, "Tokyo Night", "theme");
+    assert_eq!(scheme(&a).name, "Tokyo Night");
+    key(&mut a, "escape");
+    assert_eq!(scheme(&a).name, "Amber");
+
+    named(&mut a, "select_theme", json!({}));
+    choose(&mut a, "Tokyo Night", "theme");
+    key(&mut a, "enter");
+    a.workspace.wait_resources();
+    assert_eq!(scheme(&a).name, "Tokyo Night");
+    let saved = vel_config::json::Document::parse(&std::fs::read_to_string(&prefs).unwrap())
+        .unwrap()
+        .value;
+    assert_eq!(saved["theme"], "Tokyo Night.velocity-theme");
+    assert_eq!(saved["color_scheme"], "auto");
 }
