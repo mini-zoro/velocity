@@ -4,7 +4,6 @@ use std::{
     cell::Cell,
     ffi::{OsString, c_void},
     io,
-    mem::{size_of, transmute},
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Component, Path, PathBuf, Prefix},
     ptr::{NonNull, null, null_mut},
@@ -28,20 +27,17 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 use windows_sys::Win32::{
-    Foundation::{ERROR_SUCCESS, FreeLibrary, HGLOBAL, HWND, LPARAM, WPARAM},
+    Foundation::{HGLOBAL, HWND, LPARAM, WPARAM},
     System::{
         DataExchange::{
             COPYDATASTRUCT, CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard,
             RegisterClipboardFormatW, SetClipboardData,
         },
-        LibraryLoader::{
-            GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-        },
+        LibraryLoader::GetModuleHandleW,
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
         Ole::CF_UNICODETEXT,
     },
     UI::{
-        Controls::{TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDF_ALLOW_DIALOG_CANCELLATION},
         Shell::{DragFinish, DragQueryFileW, HDROP, SHARD_PATHW, SHAddToRecentDocs, ShellExecuteW},
         WindowsAndMessaging::*,
     },
@@ -105,7 +101,7 @@ impl WindowHandle {
         detail: &str,
         buttons: &[&str],
         cancel: Option<usize>,
-        _destructive: Option<usize>,
+        destructive: Option<usize>,
     ) -> usize {
         let buttons = if buttons.is_empty() {
             &["OK"][..]
@@ -114,7 +110,9 @@ impl WindowHandle {
         };
         let buttons = &buttons[..buttons.len().min(32)];
         let hwnd = self.parent();
-        let answer = task_dialog(hwnd, message, detail, buttons)
+        // The self-drawn alert follows the window's theme like the self-drawn
+        // menus; a classic dialog is only the fallback when it cannot be shown.
+        let answer = super::dialog::alert(&self.0, hwnd, message, detail, buttons, destructive)
             .unwrap_or_else(|| classic_dialog(hwnd, message, detail, buttons));
         if answer == usize::MAX {
             cancel.unwrap_or(answer)
@@ -603,55 +601,7 @@ fn decode_paths(bytes: &[u8]) -> Option<Vec<PathBuf>> {
         .collect()
 }
 
-type TaskDialog =
-    unsafe extern "system" fn(*const TASKDIALOGCONFIG, *mut i32, *mut i32, *mut i32) -> i32;
 const FIRST_BUTTON: u16 = 100;
-
-fn task_dialog(hwnd: HWND, message: &str, detail: &str, buttons: &[&str]) -> Option<usize> {
-    // ComCtl32 v6 may not be selected until the executable has a manifest.
-    // Resolve at runtime so this never imposes a missing import on the binary.
-    // SAFETY: Load a fixed OS DLL from the system directory, not PATH or cwd.
-    let module =
-        unsafe { LoadLibraryExW(w!("comctl32.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-    let module = NonNull::new(module)?;
-    // SAFETY: The library is loaded. If exported, the symbol has this documented signature.
-    let procedure = unsafe {
-        GetProcAddress(module.as_ptr(), c"TaskDialogIndirect".as_ptr().cast())
-            .map(|proc| transmute::<_, TaskDialog>(proc))
-    };
-    let result = procedure.and_then(|call| {
-        let message = wide(message);
-        let detail = wide(detail);
-        let captions: Vec<_> = buttons.iter().map(|button| wide(button)).collect();
-        let native: Vec<_> = captions
-            .iter()
-            .enumerate()
-            .map(|(index, caption)| TASKDIALOG_BUTTON {
-                nButtonID: i32::from(FIRST_BUTTON) + index as i32,
-                pszButtonText: caption.as_ptr(),
-            })
-            .collect();
-        let config = TASKDIALOGCONFIG {
-            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-            hwndParent: hwnd,
-            pszWindowTitle: w!("Velocity"),
-            pszMainInstruction: message.as_ptr(),
-            pszContent: detail.as_ptr(),
-            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
-            cButtons: native.len() as u32,
-            pButtons: native.as_ptr(),
-            nDefaultButton: i32::from(FIRST_BUTTON),
-            ..Default::default()
-        };
-        let mut pressed = 0;
-        // SAFETY: Config and caption storage remain live through the modal call.
-        let status = unsafe { call(&config, &mut pressed, null_mut(), null_mut()) };
-        (status >= ERROR_SUCCESS as i32).then(|| answer(pressed as isize, buttons.len()))
-    });
-    // SAFETY: The call returned before releasing its DLL.
-    unsafe { FreeLibrary(module.as_ptr()) };
-    result
-}
 
 fn answer(id: isize, buttons: usize) -> usize {
     id.checked_sub(FIRST_BUTTON as isize)

@@ -167,6 +167,50 @@ namespace VelocityDesktop {
         public static bool InMenu(IntPtr hwnd) {
             return Menus(hwnd).Length != 0 || MenuState(hwnd) != 0;
         }
+        const string DialogWindowClass = "VelocityDialogWindow";
+        static uint _dialogInfoMessage;
+        static uint _dialogClickMessage;
+        static uint DialogInfoMessage() {
+            if (_dialogInfoMessage == 0) _dialogInfoMessage = RegisterWindowMessageW("VelocityDialogInfo");
+            return _dialogInfoMessage;
+        }
+        static uint DialogClickMessage() {
+            if (_dialogClickMessage == 0) _dialogClickMessage = RegisterWindowMessageW("VelocityDialogClick");
+            return _dialogClickMessage;
+        }
+        // The app draws its alerts itself now: a layered VelocityDialogWindow with no
+        // child controls. It answers two registered messages: how many buttons it has
+        // and where each one sits relative to its window, and a click on one of them,
+        // so the same checks can read a button's area and click it without controls.
+        public static bool IsSelfDrawnDialog(IntPtr hwnd) { return Class(hwnd) == DialogWindowClass; }
+        static IntPtr DialogQuery(IntPtr hwnd, uint message, UIntPtr wparam, out UIntPtr result) {
+            result = UIntPtr.Zero;
+            if (message == 0 || hwnd == IntPtr.Zero) return IntPtr.Zero;
+            return SendMessageTimeoutW(hwnd, message, (IntPtr)(long)wparam.ToUInt64(), IntPtr.Zero, 2, 250, out result);
+        }
+        public static int DialogButtons(IntPtr hwnd) {
+            UIntPtr result;
+            return DialogQuery(hwnd, DialogInfoMessage(), UIntPtr.Zero, out result) == IntPtr.Zero
+                ? -1 : (int)result.ToUInt64();
+        }
+        // Button areas are sent relative to the window in 16-bit halves of the two
+        // LRESULTs, which always fit on screen; the window's origin restores screen
+        // coordinates.
+        public static Rectangle DialogButtonArea(IntPtr hwnd, int index) {
+            UIntPtr position, size;
+            if (DialogQuery(hwnd, DialogInfoMessage(), (UIntPtr)(1 + index), out position) == IntPtr.Zero ||
+                DialogQuery(hwnd, DialogInfoMessage(), (UIntPtr)(0x100 + 1 + index), out size) == IntPtr.Zero)
+                return Rectangle.Empty;
+            Rectangle window = Outer(hwnd);
+            long p = (long)position.ToUInt64(), s = (long)size.ToUInt64();
+            int width = (int)(s & 0xffff), height = (int)((s >> 16) & 0xffff);
+            if (width == 0 || height == 0) return Rectangle.Empty;
+            return new Rectangle(window.X + (int)(p & 0xffff), window.Y + (int)((p >> 16) & 0xffff), width, height);
+        }
+        public static void DialogClick(IntPtr hwnd, int id) {
+            UIntPtr ignored;
+            DialogQuery(hwnd, DialogClickMessage(), (UIntPtr)(100 + id), out ignored);
+        }
         public static bool OwnedBy(IntPtr popup, IntPtr owner) { return GetAncestor(popup, 3) == owner; }
         public static IntPtr FilenameFocus(IntPtr dialog) {
             var info = new GuiThread { Size = (uint)Marshal.SizeOf(typeof(GuiThread)) };

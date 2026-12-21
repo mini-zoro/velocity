@@ -114,7 +114,7 @@ function Get-EditorWindows([uint32] $ProcessId = 0) {
 
 function Get-OwnedDialog([IntPtr] $Window, [string] $CaptionPattern) {
     [VelocityDesktop.Native]::Windows([VelocityDesktop.Native]::Pid($Window)) | Where-Object {
-        [VelocityDesktop.Native]::Class($_) -eq '#32770' -and
+        ([VelocityDesktop.Native]::Class($_) -eq '#32770' -or [VelocityDesktop.Native]::IsSelfDrawnDialog($_)) -and
         [VelocityDesktop.Native]::OwnedBy($_, $Window) -and
         [VelocityDesktop.Native]::Title($_) -match $CaptionPattern
     } | Select-Object -First 1

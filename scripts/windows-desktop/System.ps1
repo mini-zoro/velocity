@@ -6,13 +6,21 @@ function Start-CmdHelper([string] $Label, [string] $Arguments) {
 
 function Confirm-StdinClose([IntPtr] $Window, [IntPtr] $Dialog) {
     $null = Wait-Until 'owned save prompt is foreground' { [VelocityDesktop.Native]::Foreground -eq $Dialog }
-    # Both native alert implementations use 100 + index for their buttons.
-    $button = Wait-Until "native Don't Save button" {
-        $control = [VelocityDesktop.Native]::GetDlgItem($Dialog, 101)
-        if ($control -ne [IntPtr]::Zero -and [VelocityDesktop.Native]::Class($control) -eq 'Button' -and
-                [VelocityDesktop.Native]::ControlText($control) -ceq "Don't Save") { $control }
+    $area = Wait-Until "Don't Save button" {
+        # The themed alert is self-drawn and reports its button areas; the native
+        # fallback uses 100 + index control ids.
+        if ([VelocityDesktop.Native]::IsSelfDrawnDialog($Dialog)) {
+            $buttons = [VelocityDesktop.Native]::DialogButtons($Dialog)
+            if ($buttons -ge 2) { [VelocityDesktop.Native]::DialogButtonArea($Dialog, 1) }
+            else { [Drawing.Rectangle]::Empty }
+        } else {
+            $control = [VelocityDesktop.Native]::GetDlgItem($Dialog, 101)
+            if ($control -ne [IntPtr]::Zero -and [VelocityDesktop.Native]::Class($control) -eq 'Button' -and
+                    [VelocityDesktop.Native]::ControlText($control) -ceq "Don't Save") {
+                [VelocityDesktop.Native]::Outer($control)
+            } else { [Drawing.Rectangle]::Empty }
+        }
     } 4
-    $area = [VelocityDesktop.Native]::Outer($button)
     Assert-That (-not $area.IsEmpty -and [VelocityDesktop.Native]::Foreground -eq $Dialog) 'The save prompt no longer owns the input target'
     Click-Rectangle $area
     $null = Wait-Until 'stdin save prompt is dismissed' { -not (Get-OwnedDialog $Window '^Velocity$') }
