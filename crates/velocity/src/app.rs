@@ -4867,7 +4867,10 @@ impl App {
         } else {
             Some(focused)
         };
-        let mut scene = vel_render::scene::Scene::default();
+        let mut scene = vel_render::scene::Scene {
+            background: self.view.editor_background(self.workspace.editor()),
+            ..vel_render::scene::Scene::default()
+        };
         let mut chrome = SceneLayer::default();
         let mut lifted_tab = SceneLayer::default();
         // Tab strip backgrounds sit below the tabs' layer, so a card tab's shadow (drawn first
