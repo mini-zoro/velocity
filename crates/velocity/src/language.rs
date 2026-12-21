@@ -573,8 +573,8 @@ impl Assets {
             PACKED
                 .get_or_init(|| {
                     let phase = std::time::Instant::now();
-                    let mut syntaxes: SyntaxSet =
-                        bincode::deserialize(INDEX).map_err(|e| e.to_string())?;
+                    let mut syntaxes =
+                        SyntaxSet::deserialize_embedded(INDEX).map_err(|e| e.to_string())?;
                     let roots = packages_roots();
                     let aliases: Vec<_> = crate::shipped::grammars()
                         .filter_map(|path| {

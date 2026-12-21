@@ -63,13 +63,17 @@ unsafe fn win32_surface(
 }
 
 const ATLAS_SIDE: u32 = 1024;
+/// RGBA color glyph and image pages: theme icons are at most 48 px, emoji fit
+/// comfortably, and larger images already tile at the page boundary. A 512-side
+/// page is 1 MiB instead of 4 MiB, while the mask array keeps the 1024-side pages
+/// that hold a screenful of text.
+pub(crate) const COLOR_ATLAS_SIDE: u32 = 512;
 /// R8 coverage pages, 1 MiB each.
 const MASK_PAGES: usize = 8;
-/// RGBA pages for color glyphs and images, 4 MiB each. One page fewer than the old
-/// shared RGBA budget: that budget always held at least one page of UI text, which
-/// now lives in the mask array.
-const COLOR_PAGES: usize = 7;
-const MIN_INSTANCE_BYTES: u64 = 1024 * 1024;
+/// RGBA pages for color glyphs and images, 1 MiB each. The page count keeps the
+/// total RGBA pixel budget of the old 1024-side, four-megabyte pages.
+const COLOR_PAGES: usize = 28;
+const MIN_INSTANCE_BYTES: u64 = 256 * 1024;
 const INSTANCE_SHRINK_FRAMES: u32 = 120;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -439,7 +443,7 @@ impl Renderer {
     pub fn atlas_info(&self) -> Value {
         let atlas = self.gpu.atlas.borrow();
         let ([mask_pages, color_pages], [mask_layers, color_layers]) = atlas.pages();
-        json!({"side":ATLAS_SIDE,"pages":mask_pages + color_pages,"mask_pages":mask_pages,"color_pages":color_pages,"mask_layers":mask_layers,"color_layers":color_layers,"allocated_array_layers":atlas.allocated_layers(),"allocated_texture_bytes":atlas.bytes(),"glyph_keys":atlas.len(),"page_evictions":atlas.evictions(),"generation":atlas.generation(),"layout_cache_entries":self.gpu.layouts.borrow().len(),"instance_buffer_bytes":self.capacity,"offscreen_bytes":if self.offscreen.is_some(){u64::from(self.config.width)*u64::from(self.config.height)*4}else{0},"draw_calls":self.batches.len()})
+        json!({"side":ATLAS_SIDE,"color_side":COLOR_ATLAS_SIDE,"pages":mask_pages + color_pages,"mask_pages":mask_pages,"color_pages":color_pages,"mask_layers":mask_layers,"color_layers":color_layers,"allocated_array_layers":atlas.allocated_layers(),"allocated_texture_bytes":atlas.bytes(),"glyph_keys":atlas.len(),"page_evictions":atlas.evictions(),"generation":atlas.generation(),"layout_cache_entries":self.gpu.layouts.borrow().len(),"instance_buffer_bytes":self.capacity,"offscreen_bytes":if self.offscreen.is_some(){u64::from(self.config.width)*u64::from(self.config.height)*4}else{0},"draw_calls":self.batches.len()})
     }
 
     fn prepare(&mut self, scene: &Scene, fonts: &mut Fonts, scale: f32) -> Result<(), String> {
@@ -547,7 +551,7 @@ impl Renderer {
                         PrimitiveKind::Rect,
                     )),
                     Surface::Image(r) => {
-                        let tile = (ATLAS_SIDE - 2) as f32;
+                        let tile = (COLOR_ATLAS_SIDE - 2) as f32;
                         if r.source[2] <= 0. || r.source[3] <= 0. {
                             continue;
                         }
@@ -583,8 +587,8 @@ impl Renderer {
                                 let entry = atlas.image_tile(
                                     gpu,
                                     &r.image,
-                                    tx * (ATLAS_SIDE - 2),
-                                    ty * (ATLAS_SIDE - 2),
+                                    tx * (COLOR_ATLAS_SIDE - 2),
+                                    ty * (COLOR_ATLAS_SIDE - 2),
                                 )?;
                                 let mut q = quad(
                                     rect,
@@ -594,7 +598,7 @@ impl Renderer {
                                     [0.; 4],
                                     PrimitiveKind::Glyph,
                                 );
-                                let side = ATLAS_SIDE as f32;
+                                let side = COLOR_ATLAS_SIDE as f32;
                                 q.uv = [
                                     (entry.slot.x as f32 + left - tx as f32 * tile) / side,
                                     (entry.slot.y as f32 + top - ty as f32 * tile) / side,
@@ -757,7 +761,11 @@ impl Renderer {
                     };
                     if let Some((entry, raster)) = atlas.glyph(gpu, fonts, g.face, key)? {
                         let s = entry.slot;
-                        let side = ATLAS_SIDE as f32;
+                        let side = if raster.color {
+                            COLOR_ATLAS_SIDE
+                        } else {
+                            ATLAS_SIDE
+                        } as f32;
                         let color = run
                             .highlight
                             .as_ref()

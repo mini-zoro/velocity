@@ -193,7 +193,7 @@ impl ThemeSource {
             for s in &selector.settings {
                 setting_keys.push(s.key.clone());
             }
-            let mut values = BTreeMap::new();
+            let mut values = properties::PropertyMap::default();
             for (name, value) in rule
                 .as_object()
                 .ok_or_else(|| Error::Format("rule must be object".into()))?
@@ -449,7 +449,7 @@ impl Selector {
 #[derive(Debug, Clone)]
 struct Rule {
     selector: Selector,
-    values: BTreeMap<Property, PropertyValue>,
+    values: properties::PropertyMap,
 }
 /// Immutable compiled rule set. No CSS specificity is applied: later properties win.
 #[derive(Debug, Clone)]
@@ -526,7 +526,7 @@ impl Theme {
         let mut out = ResolvedStyle::default();
         for rule in &self.rules {
             if rule.selector.matches(path, settings, platform) {
-                for (key, value) in &rule.values {
+                for (key, value) in rule.values.iter() {
                     if matches!(value, PropertyValue::Reset) {
                         out.values.remove(key);
                     } else {

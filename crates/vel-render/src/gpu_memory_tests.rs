@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     font::Fonts,
-    scene::{Layer, Scene, SolidRect, TextRun},
+    scene::{Image, ImageQuad, Layer, Scene, SolidRect, Surface, TextRun},
 };
 use vel_platform::Rect;
 
@@ -431,4 +431,75 @@ fn cjk_scroll_and_document_close_release_cpu_glyph_caches() {
     assert_eq!(renderer.gpu.layouts.borrow().storage_bytes(), 0);
     assert_eq!(fonts.document_cache_bytes(), (0, 0));
     assert_eq!(fonts.file_storage_bytes(), files);
+}
+
+#[test]
+fn images_tile_across_smaller_color_pages_and_keep_their_pixels() {
+    let Some((mut renderer, mut fonts)) = renderer() else {
+        return;
+    };
+    // 600 x 530 crosses the 512-texel color page boundary (510 usable texels).
+    let (width, height) = (600_u32, 530_u32);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let r = (x / 3) as u8;
+            let g = (y / 4) as u8;
+            let b = ((x + y) % 251) as u8;
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    let image = std::sync::Arc::new(Image {
+        logical_size: [width as f32, height as f32],
+        id: 77,
+        width,
+        height,
+        rgba: rgba.clone().into(),
+    });
+    let clip = Rect {
+        x: 0.,
+        y: 0.,
+        width: 800.,
+        height: 600.,
+    };
+    let scene = Scene {
+        background: [0.; 4],
+        layers: vec![Layer {
+            surfaces: vec![Surface::Image(ImageQuad {
+                image,
+                source: [0., 0., width as f32, height as f32],
+                rect: Rect {
+                    x: 10.,
+                    y: 10.,
+                    width: f64::from(width),
+                    height: f64::from(height),
+                },
+                clip,
+                color: [1.; 4],
+            })],
+            ..Default::default()
+        }],
+    };
+    let pixels = renderer.render_rgba(&scene, &mut fonts, 1.).unwrap();
+    for &(x, y) in &[
+        (5_u32, 5_u32),
+        (509, 5),
+        (510, 5),
+        (5, 509),
+        (510, 510),
+        (300, 520),
+        (599, 529),
+    ] {
+        let dst = ((10 + y) as usize * 800 + (10 + x) as usize) * 4;
+        let src = (y as usize * width as usize + x as usize) * 4;
+        assert_eq!(
+            &pixels[dst..dst + 4],
+            &rgba[src..src + 4],
+            "pixel ({x}, {y})"
+        );
+    }
+    let atlas = renderer.atlas_info();
+    assert_eq!(atlas["color_side"], 512);
+    // The two full-height tiles each need a page; the two short strips share a third.
+    assert!(atlas["color_layers"].as_u64().unwrap() >= 3);
 }

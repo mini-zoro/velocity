@@ -6,8 +6,8 @@
 //! page costs 1 MiB instead of 4 MiB. Each array grows one page at a time and has its
 //! own page LRU; a kind that has never been drawn holds a one-texel placeholder.
 use super::{
-    ATLAS_SIDE, AtlasEntry, COLOR_PAGES, GlyphKey, GpuContext, Image, MASK_PAGES, PageKind,
-    PagedAtlas,
+    ATLAS_SIDE, AtlasEntry, COLOR_ATLAS_SIDE, COLOR_PAGES, GlyphKey, GpuContext, Image, MASK_PAGES,
+    PageKind, PagedAtlas,
 };
 use crate::font::FontStore;
 use std::collections::{HashMap, HashSet};
@@ -34,14 +34,22 @@ struct PageTexture {
 #[derive(Debug)]
 struct Pages {
     kind: PageKind,
+    /// Page edge in texels: mask pages hold text coverage, color pages only the
+    /// small icons and color glyphs that need RGBA storage.
+    side: u32,
     atlas: PagedAtlas,
     texture: Option<PageTexture>,
 }
 impl Pages {
     fn new(kind: PageKind, maximum: usize) -> Self {
+        let side = match kind {
+            PageKind::Mask => ATLAS_SIDE,
+            PageKind::Color => COLOR_ATLAS_SIDE,
+        };
         Self {
             kind,
-            atlas: PagedAtlas::new(ATLAS_SIDE, maximum),
+            side,
+            atlas: PagedAtlas::new(side, maximum),
             texture: None,
         }
     }
@@ -61,7 +69,7 @@ impl Pages {
         self.texture.as_ref().map_or(0, |t| t.pages)
     }
     fn bytes(&self) -> u64 {
-        u64::from(ATLAS_SIDE).pow(2) * u64::from(self.texel_bytes()) * u64::from(self.layers())
+        u64::from(self.side).pow(2) * u64::from(self.texel_bytes()) * u64::from(self.layers())
     }
     /// Grows the page array to `pages` layers (copying existing pages), or creates
     /// the placeholder. Returns true when the texture object changed.
@@ -77,15 +85,15 @@ impl Pages {
             }
             _ => {}
         }
-        let texture = make_texture(&gpu.device, self.format(), ATLAS_SIDE, pages);
+        let texture = make_texture(&gpu.device, self.format(), self.side, pages);
         if let Some(old) = self.texture.as_ref().filter(|old| old.pages > 0) {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             encoder.copy_texture_to_texture(
                 old.texture.as_image_copy(),
                 texture.as_image_copy(),
                 wgpu::Extent3d {
-                    width: ATLAS_SIDE,
-                    height: ATLAS_SIDE,
+                    width: self.side,
+                    height: self.side,
                     depth_or_array_layers: old.pages,
                 },
             );
@@ -314,8 +322,8 @@ impl GpuAtlas {
         if image.rgba.len() != image.width as usize * image.height as usize * 4 {
             return Err("invalid image buffer".into());
         }
-        let tile_width = (image.width - tile_x).min(ATLAS_SIDE - 2);
-        let tile_height = (image.height - tile_y).min(ATLAS_SIDE - 2);
+        let tile_width = (image.width - tile_x).min(self.color.side - 2);
+        let tile_height = (image.height - tile_y).min(self.color.side - 2);
         let entry = self.color.atlas.allocate_image_tile(
             image.id,
             tile_x,
