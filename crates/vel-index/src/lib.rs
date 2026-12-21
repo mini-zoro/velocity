@@ -46,18 +46,28 @@ pub fn analyze(
         source.lines().next().unwrap_or(""),
         None,
     );
-    analyze_source(source, syntaxes, syntax, metadata, || false)
+    let mut word_scratch = data::WordScratch::default();
+    analyze_source(
+        source,
+        syntaxes,
+        syntax,
+        metadata,
+        &mut word_scratch,
+        || false,
+    )
 }
 
-fn analyze_source(
+pub(crate) fn analyze_source(
     source: &str,
     syntaxes: &SyntaxSet,
     syntax: Option<&SyntaxReference>,
     metadata: &MetadataSet,
+    word_scratch: &mut data::WordScratch,
     cancelled: impl Fn() -> bool,
 ) -> Result<FileAnalysis, Error> {
     let mut result = FileAnalysis {
-        words: WordStatistics::from_text_cancellable(source, &cancelled).ok_or(Error::Cancelled)?,
+        words: WordStatistics::from_text_cancellable_with_scratch(source, word_scratch, &cancelled)
+            .ok_or(Error::Cancelled)?,
         ..FileAnalysis::default()
     };
     let Some(syntax) = syntax else {
@@ -122,7 +132,7 @@ pub fn analyze_scopes(
         ));
     }
     let mut result = FileAnalysis {
-        words: WordStatistics::from_text(&scopes.text.to_string()),
+        words: WordStatistics::from_rope(&scopes.text),
         ..FileAnalysis::default()
     };
     for symbol in &symbols.symbols {
