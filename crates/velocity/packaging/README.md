@@ -90,7 +90,7 @@ and space-containing paths, symlink invocation, relative paths, `--`, stdin, `-n
 and socket naming; this is not a native GUI end-to-end test. Existing workspace tests also
 exercise the actual instance server and close-driven waiters.
 
-### Finder New Text File (round 45)
+### Finder context menu: New Text File and Open with Velocity (round 45)
 
 `bundle.py` builds the Finder Sync extension with the macOS Command Line Tools' `swiftc`;
 Xcode is not needed for the local build. The package script signs the extension first, with
@@ -107,12 +107,19 @@ use [System Settings > General > Login Items & Extensions > Finder](https://supp
 (under Extensions) and toggle Velocity. On macOS 14, look for Finder Extensions in
 System Settings > Privacy & Security > Extensions.
 
-Finder chooses the action's language; Velocity chooses the file's name using its own UI
-language. The extension never writes the file. It opens the request in its containing app
-with running-app substitution disabled. Velocity accepts only a single absolute `dir`
-argument from the Apple-event audit token of that bundle's exact extension executable.
-Unauthenticated links, including direct opens from a browser or Terminal, do not create files.
-Verify the Finder action and rejection of unauthenticated links on a real Mac.
+Finder chooses the actions' language; Velocity chooses the file's name using its own UI
+language. The extension offers two context-menu items: **New Text File** on folders, folder
+backgrounds and selections, and **Open with Velocity** on selected items (every selected file
+or folder) and on folder backgrounds (the folder itself). Both enable the same Finder
+extension, so the onboarding prompt and the `finder_new_text_file` setting cover both.
+
+The extension never writes the file. It opens the request in its containing app with
+running-app substitution disabled. Velocity accepts only a single absolute `dir` argument from
+the Apple-event audit token of that bundle's exact extension executable. Unauthenticated links,
+including direct opens from a browser or Terminal, do not create files. Open with Velocity uses
+ordinary Finder open events for the selected file or folder URLs, which go through the same
+path validation and window routing as other Finder opens (D4). Verify both Finder actions and
+rejection of unauthenticated links on a real Mac.
 
 DMGs use a read-only HFS+ filesystem built by DiscRecording (`hdiutil makehybrid -hfs`), then
 UDZO compression. The root contains only the app and `Applications -> /Applications`.
@@ -249,6 +256,9 @@ Native acceptance checklist (outside the sandbox; results remain pending human r
 
 - [ ] From a stopped app, Finder Open With → Velocity opens a text file, a binary and a
   large text file through their normal loaders; the startup open event is retained.
+- [ ] With the Finder extension enabled, right-click selected files and a folder in Finder:
+  **Open with Velocity** opens them as tabs and a project; on a folder background it opens
+  that folder. **New Text File** still creates the empty file.
 - [ ] After explicitly choosing Velocity in Get Info → Open with → Change All…, double-click
   a disposable text file. Repeat while Velocity is running: its key window receives the tab.
 - [ ] Drop files and a folder onto the Dock icon, then onto the editor, tab strip and side bar.

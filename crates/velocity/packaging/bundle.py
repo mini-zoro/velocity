@@ -221,7 +221,9 @@ def validate_finder_extension(app, app_plist, architectures):
     for language in LOCALIZATIONS:
         strings = contents / "Resources" / f"{language}.lproj/Localizable.strings"
         localization = subprocess.check_output(["/usr/bin/plutil", "-convert", "xml1", "-o", "-", strings])
-        assert plistlib.loads(localization).get("New Text File"), language
+        strings = plistlib.loads(localization)
+        assert strings.get("New Text File"), language
+        assert strings.get("Open with Velocity"), language
     executable = contents / "MacOS" / FINDER_EXECUTABLE
     assert os.access(executable, os.X_OK), executable
     validate_macho(executable, architectures, app_plist["LSMinimumSystemVersion"])

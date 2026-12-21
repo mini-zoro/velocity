@@ -191,7 +191,7 @@ impl App {
         let decision = Dialog::new(
             UiText::tr("Finder Extension"),
             UiText::tr(
-                "Add \u{201c}New Text File\u{201d} to the Finder context menu so you can create a text file from any folder.",
+                "Add \u{201c}New Text File\u{201d} and \u{201c}Open with Velocity\u{201d} to the Finder context menu.",
             ),
             [
                 UiText::tr("Enable"),

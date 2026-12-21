@@ -49,9 +49,10 @@ W2 supplied the Win32 host; W3 integrates the editor and packages it.
   resource. The ZIP includes both binaries, bundled resources, the public
   language corpus (not Sublime's Default UI package), licenses and unsigned
   installation guidance. The per-user installer adds a Start menu shortcut,
-  alternate Explorer Open with registration for common text formats, and an
-  unchecked option to add `vel.exe` to the user's PATH. It does not change the
-  user's default handlers. [Inno Setup is installed on the runner image](https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md).
+  alternate Explorer Open with registration for common text formats, an
+  **Open with Velocity** context-menu verb for files, folders and folder
+  backgrounds (like VS Code's "Open with Code"), and an unchecked option to add
+  `vel.exe` to the user's PATH. It does not change the user's default handlers. [Inno Setup is installed on the runner image](https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md).
 
 ### Windows keymap parity
 

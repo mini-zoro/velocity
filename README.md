@@ -84,7 +84,8 @@ Download the latest build from [GitHub Releases](https://github.com/mini-zoro/ve
 <summary><b>Windows</b> 10 (version 1703 or later) or 11, x64</summary>
 
 - `Velocity-<version>-windows-x64-setup.exe` installs for the current user, with a Start menu
-  entry, Explorer "Open with" and an optional PATH entry.
+  entry, Explorer "Open with" and "Open with Velocity" context-menu entries, and an optional
+  PATH entry.
 - `Velocity-<version>-windows-x64.zip` is portable: run `velocity.exe`; `vel.exe` is the
   command-line client.
 

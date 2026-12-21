@@ -108,9 +108,15 @@ class FinderExtension(unittest.TestCase):
             appex = app / "Contents/PlugIns/VelocityFinderNewFile.appex"
             architectures = ["arm64", "x86_64"]
             bundle.assemble_finder_extension(app, self.source, self.app_plist, architectures)
-            for language, title in [("en", "New Text File"), ("zh-Hans", "新建文本文件")]:
+            for language, titles in [
+                ("en", ("New Text File", "Open with Velocity")),
+                ("zh-Hans", ("新建文本文件", "用 Velocity 打开")),
+            ]:
                 strings = appex / "Contents/Resources" / f"{language}.lproj/Localizable.strings"
-                self.assertEqual(strings.read_text(encoding="utf-8"), f'"New Text File" = "{title}";\n')
+                self.assertEqual(
+                    strings.read_text(encoding="utf-8"),
+                    f'"New Text File" = "{titles[0]}";\n"Open with Velocity" = "{titles[1]}";\n',
+                )
             subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none",
                             "--entitlements", self.source / "entitlements.plist", appex], check=True)
             bundle.validate_finder_extension(app, self.app_plist, architectures)

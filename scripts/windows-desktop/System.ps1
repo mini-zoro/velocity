@@ -523,10 +523,17 @@ function Test-Installer {
     $classes = 'HKCU:\Software\Classes'
     $ownerKey = 'HKCU:\Software\Velocity\Installer'
     $registrations = @("$classes\Velocity.TextFile", "$classes\Applications\velocity.exe")
+    # Direct Explorer context-menu verbs: any file, a folder, and a folder background.
+    $verbs = @(
+        @{ key = "$classes\*\shell\Velocity"; argument = '%1' },
+        @{ key = "$classes\Directory\shell\Velocity"; argument = '%1' },
+        @{ key = "$classes\Directory\Background\shell\Velocity"; argument = '%V' }
+    )
+    $verbKeys = @($verbs | ForEach-Object { $_.key })
     $extensions = 'txt','text','log','md','json','toml','yaml','yml','ini','csv','xml'
     $originalPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     $originalChoice = Read-RegistryValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.txt\UserChoice' 'ProgId'
-    foreach ($key in @($dir, $shortcut, $ownerKey) + $registrations) {
+    foreach ($key in @($dir, $shortcut, $ownerKey) + $registrations + $verbKeys) {
         Assert-That (-not (Test-Path -LiteralPath $key)) "Existing Velocity installation/state; refusing to change $key"
     }
     foreach ($view in 'Registry64','Registry32') {
@@ -556,6 +563,11 @@ function Test-Installer {
         Invoke-Probe 'Explorer Open with registrations, without replacing UserChoice' {
             foreach ($registration in $registrations) {
                 Assert-That ((Read-RegistryValue "$registration\shell\open\command" '') -eq ('"' + $ctx.InstalledGui + '" "%1"')) "Invalid Open with command: $registration"
+            }
+            foreach ($verb in $verbs) {
+                Assert-That ((Read-RegistryValue $verb.key '') -eq 'Open with Velocity') "Invalid context menu caption: $($verb.key)"
+                Assert-That ((Read-RegistryValue $verb.key 'Icon') -eq ($ctx.InstalledGui + ',0')) "Invalid context menu icon: $($verb.key)"
+                Assert-That ((Read-RegistryValue "$($verb.key)\command" '') -eq ('"' + $ctx.InstalledGui + '" "' + $verb.argument + '"')) "Invalid context menu command: $($verb.key)"
             }
             foreach ($extension in $extensions) {
                 Assert-That ($null -ne (Read-RegistryValue "$classes\.$extension\OpenWithProgids" 'Velocity.TextFile')) "Missing .$extension Open with registration"
@@ -590,7 +602,7 @@ function Test-Installer {
         }
         Invoke-Probe 'Uninstall removes binaries, shortcut, Open with and PATH entry' {
             $null = Wait-Until 'uninstaller removes packaged executables' { -not (Test-Path -LiteralPath $ctx.InstalledGui) -and -not (Test-Path -LiteralPath $ctx.InstalledCli) }
-            foreach ($key in @($shortcut, $ownerKey) + $registrations) {
+            foreach ($key in @($shortcut, $ownerKey) + $registrations + $verbKeys) {
                 Assert-That (-not (Test-Path -LiteralPath $key)) "Uninstall left $key"
             }
             foreach ($view in 'Registry64','Registry32') {

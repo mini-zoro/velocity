@@ -8,6 +8,10 @@ Extract the entire ZIP and open velocity.exe, or run the optional per-user
 installer. No administrator permission is needed. Both distributions use
 %APPDATA%\Velocity for your profile, not the application directory.
 
+The installer adds "Open with Velocity" to Explorer's right-click menu for
+files, folders and folder backgrounds, and offers Velocity in "Open with" for
+common text formats. It does not change your default apps.
+
 If Velocity cannot start, it shows the reason in a dialog and appends it to
 %LOCALAPPDATA%\Velocity\Logs\startup.log. Include that file in a report.
 

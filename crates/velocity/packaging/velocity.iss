@@ -51,6 +51,17 @@ Root: HKCU; Subkey: "Software\Classes\.ini\OpenWithProgids"; ValueType: string; 
 Root: HKCU; Subkey: "Software\Classes\.csv\OpenWithProgids"; ValueType: string; ValueName: "Velocity.TextFile"; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\.xml\OpenWithProgids"; ValueType: string; ValueName: "Velocity.TextFile"; Flags: uninsdeletevalue uninsdeletekeyifempty
 Root: HKCU; Subkey: "Software\Classes\.sol\OpenWithProgids"; ValueType: string; ValueName: "Velocity.TextFile"; Flags: uninsdeletevalue uninsdeletekeyifempty
+; Direct Explorer context-menu verbs, like VS Code's "Open with Code": any file, a folder,
+; and a folder background (the desktop included). %V is the folder for background clicks.
+Root: HKCU; Subkey: "Software\Classes\*\shell\Velocity"; ValueType: string; ValueData: "Open with Velocity"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\Velocity"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\velocity.exe,0"
+Root: HKCU; Subkey: "Software\Classes\*\shell\Velocity\command"; ValueType: string; ValueData: """{app}\velocity.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\Velocity"; ValueType: string; ValueData: "Open with Velocity"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\Velocity"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\velocity.exe,0"
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\Velocity\command"; ValueType: string; ValueData: """{app}\velocity.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\Velocity"; ValueType: string; ValueData: "Open with Velocity"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\Velocity"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\velocity.exe,0"
+Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\Velocity\command"; ValueType: string; ValueData: """{app}\velocity.exe"" ""%V"""
 
 [Code]
 const
