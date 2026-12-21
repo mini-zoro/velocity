@@ -151,7 +151,10 @@ fn memory_probe_index_and_tabs_steady_state() {
         a.panels.poll(&mut a.workspace, 0..0);
         if a.panels.intel.projects.first().is_some_and(|p| {
             let status = p.index.status();
-            !status.active && status.indexed_files + status.cached_files == files.len()
+            !status.active
+                && status.pending_files == 0
+                && status.total_files == files.len()
+                && status.indexed_files + status.cached_files >= files.len()
         }) {
             break;
         }

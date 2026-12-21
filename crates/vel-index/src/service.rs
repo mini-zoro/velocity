@@ -1776,12 +1776,14 @@ struct IdleCounters {
     stats: std::sync::atomic::AtomicU64,
 }
 
+type AnalysisOutcome = (Option<Stamp>, Option<(AnalyzedFile, budget::Permit)>);
+
 fn analyze_task(
     task: &mut Task,
     resources: &ParseResources,
     budget: &Arc<budget::Budget>,
     scratch: &mut WorkerScratch,
-) -> Result<(Option<Stamp>, Option<(AnalyzedFile, budget::Permit)>), Error> {
+) -> Result<AnalysisOutcome, Error> {
     let options = &resources.options;
     let stopped =
         || resources.cancelled.load(Ordering::Acquire) || task.cancelled.load(Ordering::Acquire);

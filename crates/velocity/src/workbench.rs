@@ -1900,16 +1900,10 @@ impl Workspace {
     pub fn data_path(&self) -> Option<&Path> {
         self.data_dir.as_deref()
     }
+    #[cfg(test)]
     pub fn open_project(&mut self, path: PathBuf) -> Result<(), String> {
-        self.open_project_with_restore(path, true)
-    }
-    pub(crate) fn open_project_with_restore(
-        &mut self,
-        path: PathBuf,
-        restore: bool,
-    ) -> Result<(), String> {
         let path = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
-        self.switch_project_to(Some(path), restore)
+        self.switch_project_to(Some(path), true)
     }
     pub fn save_project_as(&mut self, path: PathBuf) -> Result<(), String> {
         // Keep exclusion rules/unknown fields from the original shareable project.
