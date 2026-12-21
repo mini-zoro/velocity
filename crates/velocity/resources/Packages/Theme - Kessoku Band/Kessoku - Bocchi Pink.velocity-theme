@@ -1,0 +1,201 @@
+{
+  "name": "Kessoku · Bocchi Pink (波奇粉)",
+  "author": "Kessoku Band Fan Theme Pack (Bocchi the Rock!)",
+  "appearance": "dark",
+  "variables": {
+    "bg": "#18101e",
+    "surface": "#110a16",
+    "overlay": "#251830",
+    "inset": "#0d0712",
+    "fg": "#fff2f8",
+    "muted": "#b294ae",
+    "accent": "#ff4da6",
+    "blue": "#2ee6ff",
+    "teal": "#5ce6d8",
+    "green": "#6df5b2",
+    "amber": "#ffe347",
+    "violet": "#c88bff",
+    "rose": "#ff5cb0",
+    "red": "#ff5478",
+    "line": "#09050d",
+    "editor_line": "#321f40",
+    "selection": "#61244f",
+    "guide": "#332240",
+    "border": "#5e3660",
+    "shadow": "#000000b8",
+    "selected": "#421e3e",
+    "selected_focus": "#5e2554",
+    "focus": "#ff4da6",
+    "on_focus": "#110a16",
+    "ring": "color(var(focus) a(0.55))",
+    "card_line": "#ff4da648",
+    "card_shadow": "#00000080",
+    "popup_shadow": "#000000b8",
+    "wash": "#ffffff",
+    "divider": "#47294d",
+    "tab_rule": "#47294d"
+  },
+  "ui": {
+    "rules": [
+      {
+        "class": "text_area_control",
+        "layer0.tint": "var(bg)",
+        "layer0.opacity": 1.0,
+        "layer1.texture": "Theme - Kessoku Band/bocchi-bg.png",
+        "layer1.tint": "#ffffff",
+        "layer1.opacity": 0.16,
+        "layer1.inner_margin": [
+          0,
+          0,
+          340,
+          380
+        ],
+        "layer1.draw_center": false
+      },
+      {
+        "class": "minimap_control",
+        "layer0.tint": "var(bg)",
+        "layer0.opacity": 1.0
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected",
+          "file_dark"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected",
+          "file_light"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "dragging"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "sidebar_container",
+        "layer2.texture": "Theme - Kessoku Band/bocchi.png",
+        "layer2.tint": "#ffffff",
+        "layer2.opacity": 0.2,
+        "layer2.inner_margin": [
+          0,
+          0,
+          128,
+          128
+        ],
+        "layer2.draw_center": false
+      },
+      {
+        "class": "tab_close_button",
+        "parents": [
+          {
+            "class": "tab_control",
+            "attributes": [
+              "dirty"
+            ]
+          }
+        ],
+        "layer1.texture": "Theme - Kessoku Band/bocchi-dot.png",
+        "layer1.tint": "#ffffff",
+        "layer1.opacity": 1.0
+      },
+      {
+        "class": "tab_close_button",
+        "parents": [
+          {
+            "class": "tab_control",
+            "attributes": [
+              "dirty",
+              "hover"
+            ]
+          }
+        ],
+        "layer1.texture": "Theme - Velocity/close.png",
+        "layer1.tint": "var(fg)",
+        "layer1.opacity": 1.0
+      },
+      {
+        "class": "tab_close_button",
+        "attributes": [
+          "hover"
+        ],
+        "layer1.texture": "Theme - Velocity/close.png",
+        "layer1.tint": "var(fg)",
+        "layer1.opacity": 1.0
+      }
+    ]
+  },
+  "editor": {
+    "globals": {
+      "background": "color(var(bg) alpha(0.0))",
+      "gutter": "var(bg)",
+      "line_highlight": "color(var(editor_line) alpha(0.55))",
+      "selection": "color(var(selection) alpha(0.80))",
+      "inactive_selection": "color(var(selection) alpha(0.45))",
+      "caret": "var(accent)",
+      "accent": "var(accent)",
+      "brackets_foreground": "#ff5cb0",
+      "find_highlight": "#ffe347",
+      "find_highlight_foreground": "#110a16",
+      "bracket_contents_foreground": "#2ee6ff",
+      "tags_foreground": "#ff5cb0"
+    },
+    "rules": [
+      {
+        "name": "Bocchi Keywords",
+        "scope": "keyword, storage",
+        "foreground": "#ff5cb0"
+      },
+      {
+        "name": "Bocchi Functions",
+        "scope": "entity.name.function, variable.function, support.function",
+        "foreground": "#2ee6ff"
+      },
+      {
+        "name": "Bocchi Types",
+        "scope": "entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait, entity.name.type, support.type, support.class",
+        "foreground": "#ffe347"
+      },
+      {
+        "name": "Bocchi Strings",
+        "scope": "string",
+        "foreground": "#6df5b2"
+      },
+      {
+        "name": "Bocchi Constants & Numbers",
+        "scope": "constant, variable.other.constant",
+        "foreground": "#ffae57"
+      },
+      {
+        "name": "Bocchi Parameters",
+        "scope": "variable.parameter, constant.language, variable.language",
+        "foreground": "#d499ff"
+      },
+      {
+        "name": "Bocchi Tags & Headings",
+        "scope": "entity.name.tag, markup.heading",
+        "foreground": "#ff5cb0",
+        "font_style": "bold"
+      }
+    ]
+  }
+}

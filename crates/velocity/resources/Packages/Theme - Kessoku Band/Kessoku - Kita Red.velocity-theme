@@ -1,0 +1,202 @@
+{
+  "name": "Kessoku · Kita Red (喜多红)",
+  "author": "Kessoku Band Fan Theme Pack (Bocchi the Rock!)",
+  "appearance": "light",
+  "variables": {
+    "bg": "#fff6f8",
+    "surface": "#ffe0e6",
+    "overlay": "#fffafc",
+    "inset": "#ffffff",
+    "fg": "#2e121a",
+    "muted": "#6e3c49",
+    "accent": "#e6193f",
+    "blue": "#005cc4",
+    "teal": "#006e67",
+    "green": "#067546",
+    "amber": "#a84a00",
+    "violet": "#961088",
+    "rose": "#c91438",
+    "red": "#c41230",
+    "line": "#f5bcc9",
+    "editor_line": "#ffe0e8",
+    "selection": "#ffb8ca",
+    "guide": "#f7ced8",
+    "border": "#eba2b5",
+    "shadow": "#4d0a1a24",
+    "selected": "#ffc9d7",
+    "selected_focus": "#ffa8bf",
+    "focus": "#e0163b",
+    "on_focus": "#ffffff",
+    "ring": "color(var(focus) a(0.50))",
+    "card_line": "#e6193f40",
+    "card_shadow": "#4d0a1a2e",
+    "popup_shadow": "#4d0a1a38",
+    "wash": "#000000",
+    "divider": "#eba2b5",
+    "tab_rule": "#f2b8c7",
+    "find_bg": "#ffd666"
+  },
+  "ui": {
+    "rules": [
+      {
+        "class": "text_area_control",
+        "layer0.tint": "var(bg)",
+        "layer0.opacity": 1.0,
+        "layer1.texture": "Theme - Kessoku Band/kita-bg.png",
+        "layer1.tint": "#ffffff",
+        "layer1.opacity": 0.14,
+        "layer1.inner_margin": [
+          0,
+          0,
+          340,
+          380
+        ],
+        "layer1.draw_center": false
+      },
+      {
+        "class": "minimap_control",
+        "layer0.tint": "var(bg)",
+        "layer0.opacity": 1.0
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected",
+          "file_dark"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected",
+          "file_light"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "dragging"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "sidebar_container",
+        "layer2.texture": "Theme - Kessoku Band/kita.png",
+        "layer2.tint": "#ffffff",
+        "layer2.opacity": 0.22,
+        "layer2.inner_margin": [
+          0,
+          0,
+          128,
+          128
+        ],
+        "layer2.draw_center": false
+      },
+      {
+        "class": "tab_close_button",
+        "parents": [
+          {
+            "class": "tab_control",
+            "attributes": [
+              "dirty"
+            ]
+          }
+        ],
+        "layer1.texture": "Theme - Kessoku Band/kita-dot.png",
+        "layer1.tint": "#ffffff",
+        "layer1.opacity": 1.0
+      },
+      {
+        "class": "tab_close_button",
+        "parents": [
+          {
+            "class": "tab_control",
+            "attributes": [
+              "dirty",
+              "hover"
+            ]
+          }
+        ],
+        "layer1.texture": "Theme - Velocity/close.png",
+        "layer1.tint": "var(fg)",
+        "layer1.opacity": 1.0
+      },
+      {
+        "class": "tab_close_button",
+        "attributes": [
+          "hover"
+        ],
+        "layer1.texture": "Theme - Velocity/close.png",
+        "layer1.tint": "var(fg)",
+        "layer1.opacity": 1.0
+      }
+    ]
+  },
+  "editor": {
+    "globals": {
+      "background": "color(var(bg) alpha(0.0))",
+      "gutter": "var(bg)",
+      "line_highlight": "color(var(editor_line) alpha(0.55))",
+      "selection": "color(var(selection) alpha(0.80))",
+      "inactive_selection": "color(var(selection) alpha(0.45))",
+      "caret": "#e6193f",
+      "accent": "#e6193f",
+      "brackets_foreground": "#e6193f",
+      "find_highlight": "#ffd666",
+      "find_highlight_foreground": "#2e121a",
+      "bracket_contents_foreground": "#067546",
+      "tags_foreground": "#c91438"
+    },
+    "rules": [
+      {
+        "name": "Kita Keywords",
+        "scope": "keyword, storage",
+        "foreground": "#c91438"
+      },
+      {
+        "name": "Kita Functions",
+        "scope": "entity.name.function, variable.function, support.function",
+        "foreground": "#005cc4"
+      },
+      {
+        "name": "Kita Types",
+        "scope": "entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait, entity.name.type, support.type, support.class",
+        "foreground": "#a84a00"
+      },
+      {
+        "name": "Kita Strings",
+        "scope": "string",
+        "foreground": "#067546"
+      },
+      {
+        "name": "Kita Constants & Numbers",
+        "scope": "constant, variable.other.constant",
+        "foreground": "#961088"
+      },
+      {
+        "name": "Kita Parameters",
+        "scope": "variable.parameter, constant.language, variable.language",
+        "foreground": "#b51b49"
+      },
+      {
+        "name": "Kita Tags & Headings",
+        "scope": "entity.name.tag, markup.heading",
+        "foreground": "#c91438",
+        "font_style": "bold"
+      }
+    ]
+  }
+}

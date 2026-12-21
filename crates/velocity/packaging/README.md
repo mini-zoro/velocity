@@ -60,6 +60,7 @@ Velocity.app/Contents/
     Packages/Theme - Tokyo Night/      Tokyo Night / Light unified themes (MIT)
     Packages/Theme - Nord/             Nord unified theme (MIT)
     Packages/Theme - Gruvbox/          Gruvbox Dark / Light unified themes (MIT)
+    Packages/Theme - Kessoku Band/     Kessoku Band (Bocchi the Rock!) unified themes and artwork
     Dictionaries/en_US/                .aff/.dic, LICENSE and provenance
     LICENSES/                          Velocity and dependency notices, including MPL text
     build-info.json

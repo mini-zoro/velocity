@@ -1,0 +1,202 @@
+{
+  "name": "Kessoku · Nijika Gold (虹夏金)",
+  "author": "Kessoku Band Fan Theme Pack (Bocchi the Rock!)",
+  "appearance": "light",
+  "variables": {
+    "bg": "#fffdf0",
+    "surface": "#fff2bd",
+    "overlay": "#fffbeb",
+    "inset": "#ffffff",
+    "fg": "#2b1d08",
+    "muted": "#664d24",
+    "accent": "#ffb800",
+    "blue": "#005eb8",
+    "teal": "#006e69",
+    "green": "#10733b",
+    "amber": "#a84e00",
+    "violet": "#6d24d6",
+    "rose": "#c4163e",
+    "red": "#c41930",
+    "line": "#f0d67a",
+    "editor_line": "#fff0b3",
+    "selection": "#ffe070",
+    "guide": "#f5e39d",
+    "border": "#e6be4c",
+    "shadow": "#593b0024",
+    "selected": "#ffe78f",
+    "selected_focus": "#ffd859",
+    "focus": "#ffc000",
+    "on_focus": "#261600",
+    "ring": "color(var(focus) a(0.55))",
+    "card_line": "#e6a80048",
+    "card_shadow": "#593b002e",
+    "popup_shadow": "#593b0038",
+    "wash": "#000000",
+    "divider": "#e6be4c",
+    "tab_rule": "#ebd075",
+    "find_bg": "#ffda47"
+  },
+  "ui": {
+    "rules": [
+      {
+        "class": "text_area_control",
+        "layer0.tint": "var(bg)",
+        "layer0.opacity": 1.0,
+        "layer1.texture": "Theme - Kessoku Band/nijika-bg.png",
+        "layer1.tint": "#ffffff",
+        "layer1.opacity": 0.17,
+        "layer1.inner_margin": [
+          0,
+          0,
+          340,
+          380
+        ],
+        "layer1.draw_center": false
+      },
+      {
+        "class": "minimap_control",
+        "layer0.tint": "var(bg)",
+        "layer0.opacity": 1.0
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected",
+          "file_dark"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected",
+          "file_light"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "dragging"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "sidebar_container",
+        "layer2.texture": "Theme - Kessoku Band/nijika.png",
+        "layer2.tint": "#ffffff",
+        "layer2.opacity": 0.26,
+        "layer2.inner_margin": [
+          0,
+          0,
+          128,
+          128
+        ],
+        "layer2.draw_center": false
+      },
+      {
+        "class": "tab_close_button",
+        "parents": [
+          {
+            "class": "tab_control",
+            "attributes": [
+              "dirty"
+            ]
+          }
+        ],
+        "layer1.texture": "Theme - Kessoku Band/nijika-dot.png",
+        "layer1.tint": "#ffffff",
+        "layer1.opacity": 1.0
+      },
+      {
+        "class": "tab_close_button",
+        "parents": [
+          {
+            "class": "tab_control",
+            "attributes": [
+              "dirty",
+              "hover"
+            ]
+          }
+        ],
+        "layer1.texture": "Theme - Velocity/close.png",
+        "layer1.tint": "var(fg)",
+        "layer1.opacity": 1.0
+      },
+      {
+        "class": "tab_close_button",
+        "attributes": [
+          "hover"
+        ],
+        "layer1.texture": "Theme - Velocity/close.png",
+        "layer1.tint": "var(fg)",
+        "layer1.opacity": 1.0
+      }
+    ]
+  },
+  "editor": {
+    "globals": {
+      "background": "color(var(bg) alpha(0.0))",
+      "gutter": "var(bg)",
+      "line_highlight": "color(var(editor_line) alpha(0.55))",
+      "selection": "color(var(selection) alpha(0.80))",
+      "inactive_selection": "color(var(selection) alpha(0.45))",
+      "caret": "#d96b00",
+      "accent": "#d96b00",
+      "brackets_foreground": "#c4163e",
+      "find_highlight": "#ffda47",
+      "find_highlight_foreground": "#2b1d08",
+      "bracket_contents_foreground": "#a84e00",
+      "tags_foreground": "#c4163e"
+    },
+    "rules": [
+      {
+        "name": "Nijika Keywords",
+        "scope": "keyword, storage",
+        "foreground": "#a84c00"
+      },
+      {
+        "name": "Nijika Functions",
+        "scope": "entity.name.function, variable.function, support.function",
+        "foreground": "#c4163e"
+      },
+      {
+        "name": "Nijika Types",
+        "scope": "entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait, entity.name.type, support.type, support.class",
+        "foreground": "#005eb8"
+      },
+      {
+        "name": "Nijika Strings",
+        "scope": "string",
+        "foreground": "#10733b"
+      },
+      {
+        "name": "Nijika Constants & Numbers",
+        "scope": "constant, variable.other.constant",
+        "foreground": "#8f5200"
+      },
+      {
+        "name": "Nijika Parameters",
+        "scope": "variable.parameter, constant.language, variable.language",
+        "foreground": "#6d24d6"
+      },
+      {
+        "name": "Nijika Tags & Headings",
+        "scope": "entity.name.tag, markup.heading",
+        "foreground": "#c4163e",
+        "font_style": "bold"
+      }
+    ]
+  }
+}
