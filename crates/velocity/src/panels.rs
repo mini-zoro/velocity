@@ -1132,7 +1132,13 @@ impl Panels {
         self.goto_filter = None;
         self.prepared.clear();
         self.recursive_expansion = None;
-        self.index = (!workspace.folders.is_empty()).then(|| Index::new(workspace.folders.clone()));
+        if workspace.folders.is_empty() {
+            self.index = None;
+        } else if let Some(index) = &self.index {
+            index.set_folders(workspace.folders.clone());
+        } else {
+            self.index = Some(Index::new(workspace.folders.clone()));
+        }
         self.directory_cancel.store(true, Ordering::Release);
         self.directory_cancel = Arc::default();
         self.directory_generation = self.directory_generation.wrapping_add(1);
