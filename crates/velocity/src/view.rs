@@ -2388,10 +2388,10 @@ impl View {
         let width = 8. * vel_ui::theme::ui_scale(&e.settings);
         let right = self.right(e);
         let track_right = right + if self.bar_overlay { 0. } else { width };
-        self.scroll_bar_hover =
-            (track_right - width..track_right).contains(&point.x) && point.y >= self.tab_height;
-        self.minimap_hover = point.x >= right && point.y >= self.tab_height;
-        self.gutter_hover = point.x >= 0. && point.x < self.gutter(e);
+        let in_y = point.y >= self.tab_height && point.y < self.size.height;
+        self.scroll_bar_hover = in_y && (track_right - width..track_right).contains(&point.x);
+        self.minimap_hover = in_y && point.x >= track_right && point.x < self.size.width;
+        self.gutter_hover = in_y && point.x >= 0. && point.x < self.gutter(e);
         if up {
             let consumed = self.minimap_drag;
             self.minimap_drag = false;

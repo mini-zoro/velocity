@@ -703,6 +703,93 @@ fn legacy_scheme_customization_preserves_unconfirmed_behavior() {
     );
 }
 
+#[test]
+fn narrow_group_tab_strip_shrinks_to_min_width_before_scrolling() {
+    let data = tempfile::tempdir().unwrap();
+    let mut a = app(None);
+    a.panels.side_visible = true;
+    // Start from the initial sheet plus 3 opened files = 4 tabs in group 0.
+    for name in ["lib.rs", "config.rs", "README.md"] {
+        let path = data.path().join(name);
+        std::fs::write(&path, format!("// {name}\n")).unwrap();
+        named(&mut a, "open_file", json!({"file": path}));
+    }
+    named(&mut a, "set_layout", json!({"preset": "columns2"}));
+    a.workspace.workbench.active = 1;
+    let right_path = data.path().join("mod.rs");
+    std::fs::write(&right_path, "// mod.rs\n").unwrap();
+    named(&mut a, "open_file", json!({"file": right_path}));
+
+    a.scene();
+    let left_sheets = a.workspace.workbench.groups[0].sheets.clone();
+    assert_eq!(left_sheets.len(), 4);
+    let (_, left_bar, left_max_scroll) = a.tab_bars[0];
+    assert_eq!(left_max_scroll, 0.);
+    assert_eq!(a.workspace.workbench.groups[0].tab_scroll, 0.);
+    assert!(
+        !a.tab_button_hits
+            .iter()
+            .any(|(g, class, _)| *g == 0 && class.starts_with("scroll_tabs_")),
+        "scroll buttons must stay hidden when tabs fit above tab_min_width"
+    );
+    let left_step = a.tab_strips[0].step;
+    assert!(
+        left_step >= 72. && left_step < 140.,
+        "expected shrunk tab step in [72, 140), got {left_step}"
+    );
+    let expected_tab_width = (left_step - 1.).max(left_step * 0.5);
+    for sheet in &left_sheets {
+        let hit = a
+            .tab_hits
+            .iter()
+            .find(|(id, _)| id == sheet)
+            .expect("every left tab must be visible")
+            .1;
+        assert!(
+            (hit.width - expected_tab_width).abs() < 0.01,
+            "tab {sheet} clipped: hit {hit:?}, expected width {expected_tab_width}"
+        );
+        assert!(
+            hit.x >= left_bar.x - 0.01 && hit.x + hit.width <= left_bar.x + left_bar.width + 0.01
+        );
+    }
+    // The right group has a single tab and keeps the full theme tab_width (140).
+    assert!((a.tab_strips[1].step - 140.).abs() < 0.01);
+
+    // Overflowing even at tab_min_width enables scrolling and reveals scroll buttons.
+    named(&mut a, "focus_group", json!({"group": 0}));
+    for _ in 0..4 {
+        named(&mut a, "new_file", json!({}));
+    }
+    a.scene();
+    assert_eq!(a.workspace.workbench.groups[0].sheets.len(), 8);
+    assert!((a.tab_strips[0].step - 72.).abs() < 0.01);
+    assert!(a.tab_bars[0].2 > 0.);
+    assert!(
+        a.tab_button_hits
+            .iter()
+            .any(|(g, class, _)| *g == 0 && *class == "scroll_tabs_left_button")
+    );
+    assert!(
+        a.tab_button_hits
+            .iter()
+            .any(|(g, class, _)| *g == 0 && *class == "scroll_tabs_right_button")
+    );
+
+    // Closing back down to 4 tabs resets tab_scroll to 0 and hides scroll buttons again.
+    for _ in 0..4 {
+        named(&mut a, "close_file", json!({}));
+    }
+    a.scene();
+    assert_eq!(a.tab_bars[0].2, 0.);
+    assert_eq!(a.workspace.workbench.groups[0].tab_scroll, 0.);
+    assert!(
+        !a.tab_button_hits
+            .iter()
+            .any(|(g, class, _)| *g == 0 && class.starts_with("scroll_tabs_"))
+    );
+}
+
 #[path = "group_layout_and_close_tests.rs"]
 mod layout_and_close;
 #[path = "lazy_clone_and_close_tests.rs"]
