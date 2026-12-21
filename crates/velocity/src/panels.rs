@@ -11081,6 +11081,131 @@ mod intelligence_tests {
         assert!(status.lock().unwrap().indices.is_empty());
         assert!(!status.lock().unwrap().loading);
     }
+
+    #[test]
+    fn incremental_folders_and_semantic_keys_keep_unchanged_project_indexes() {
+        let profile = tempfile::tempdir().unwrap();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let dir_c = tempfile::tempdir().unwrap();
+        let root_a = dir_a.path().canonicalize().unwrap();
+        let root_b = dir_b.path().canonicalize().unwrap();
+        let root_c = dir_c.path().canonicalize().unwrap();
+        std::fs::write(root_a.join("a.rs"), "fn alpha_fn() {}\n").unwrap();
+        std::fs::write(root_b.join("b.rs"), "fn beta_fn() {}\n").unwrap();
+        std::fs::write(root_b.join("ignored.rs"), "fn beta_filtered() {}\n").unwrap();
+        std::fs::write(root_c.join("c.rs"), "fn gamma_fn() {}\n").unwrap();
+
+        let mut w = Workspace::new(
+            vel_text::Text::new(),
+            Some(profile.path().into()),
+            None,
+            false,
+        )
+        .unwrap();
+        let mut p = Panels::new(&w, false);
+
+        // 1. Open folder A and wait for its index.
+        p.add_folder(&mut w, root_a.clone()).unwrap();
+        wait(&mut w, &mut p, |_, p| {
+            p.intel.projects.len() == 1
+                && !p.intel.projects[0].index.status().active
+                && !p.intel.projects[0]
+                    .index
+                    .lookup_definition("alpha_fn")
+                    .is_empty()
+        });
+        let index_a = p.intel.projects[0].index.clone();
+
+        // 2. Adding folder B preserves folder A's ProjectIndex Arc without restarting it.
+        p.add_folder(&mut w, root_b.clone()).unwrap();
+        wait(&mut w, &mut p, |_, p| {
+            p.intel.projects.len() == 2
+                && !p.intel.busy()
+                && !p.intel.projects[1]
+                    .index
+                    .lookup_definition("beta_fn")
+                    .is_empty()
+        });
+        assert!(Arc::ptr_eq(&p.intel.projects[0].index, &index_a));
+        assert!(!index_a.status().cancelled);
+        let index_b = p.intel.projects[1].index.clone();
+        let engine_a_before = p.intel.projects[0].engine.clone();
+
+        // 3. Resource revision bumps, folder display-name edits, and fresh Arc wrappers with
+        //    identical semantic inputs must NOT restart either ProjectIndex.
+        w.resource_revision = w.resource_revision.wrapping_add(1);
+        w.folders[0].name = "Renamed Caption".into();
+        let mut msgs = Vec::new();
+        w.catalog = crate::completion::Catalog::load(&w.resources, &mut msgs);
+        w.assets = crate::language::Assets::with_package_overlay(
+            &crate::language::Assets::bundled().unwrap(),
+            w.data_path(),
+            &w.resources,
+            false,
+        )
+        .unwrap();
+        p.poll(&mut w, 0..100);
+        assert_eq!(p.intel.projects.len(), 2);
+        assert!(Arc::ptr_eq(&p.intel.projects[0].index, &index_a));
+        assert!(Arc::ptr_eq(&p.intel.projects[1].index, &index_b));
+        assert!(!Arc::ptr_eq(&p.intel.projects[0].engine, &engine_a_before));
+
+        // 4. Changing rules on folder B alone cancels old B before attaching new B,
+        //    while keeping folder A untouched.
+        w.folders[1].rules = Rules::new(&["ignored.rs".into()], &[], &[]).unwrap();
+        p.poll(&mut w, 0..100);
+        assert!(
+            index_b.status().cancelled,
+            "changed folder index must be cancelled immediately without overlapping new worker"
+        );
+        assert!(Arc::ptr_eq(&p.intel.projects[0].index, &index_a));
+        wait(&mut w, &mut p, |_, p| {
+            p.intel.projects.len() == 2 && !p.intel.busy()
+        });
+        assert!(Arc::ptr_eq(&p.intel.projects[0].index, &index_a));
+        let index_b_rebuilt = p.intel.projects[1].index.clone();
+        assert!(!Arc::ptr_eq(&index_b_rebuilt, &index_b));
+        assert!(
+            index_b_rebuilt
+                .lookup_definition("beta_filtered")
+                .is_empty()
+        );
+        assert_eq!(index_b_rebuilt.lookup_definition("beta_fn").len(), 1);
+
+        // 5. Removing folder B cancels only B; folder A remains active and reusable across
+        //    a project switch that shares folder A.
+        p.remove_sidebar_folder(&mut w, &root_b).unwrap();
+        p.poll(&mut w, 0..100);
+        assert_eq!(p.intel.projects.len(), 1);
+        assert!(index_b_rebuilt.status().cancelled);
+        assert!(Arc::ptr_eq(&p.intel.projects[0].index, &index_a));
+        assert!(!index_a.status().cancelled);
+
+        let project_file = profile.path().join("switch.sublime-project");
+        std::fs::write(
+            &project_file,
+            serde_json::to_string(&json!({
+                "folders": [
+                    { "path": root_a },
+                    { "path": root_c }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        w.open_project(project_file).unwrap();
+        wait(&mut w, &mut p, |_, p| {
+            p.intel.projects.len() == 2
+                && !p.intel.busy()
+                && !p.intel.projects[1]
+                    .index
+                    .lookup_definition("gamma_fn")
+                    .is_empty()
+        });
+        assert!(Arc::ptr_eq(&p.intel.projects[0].index, &index_a));
+        assert!(!index_a.status().cancelled);
+    }
 }
 
 impl Panels {

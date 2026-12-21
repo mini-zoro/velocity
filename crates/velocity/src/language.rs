@@ -556,9 +556,43 @@ pub struct Assets {
     pub metadata: Arc<MetadataSet>,
     /// Corpus staging, index loading, cleanup dispatch and concurrent metadata setup, in ms.
     pub startup_ms: [f64; 4],
+    fingerprint: OnceLock<[u8; 32]>,
 }
 use crate::bundled_syntax::INTERNAL_SYNTAXES;
 impl Assets {
+    /// Content-based digest of syntax definitions and metadata preferences.
+    /// Cached per `Assets` instance; falls back to a unique nonce on unexpected errors.
+    pub fn semantic_fingerprint(&self) -> [u8; 32] {
+        *self.fingerprint.get_or_init(|| {
+            struct HashWriter(blake3::Hasher);
+            impl std::io::Write for HashWriter {
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    self.0.update(buf);
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+            }
+            let mut writer = HashWriter(blake3::Hasher::new());
+            writer.0.update(&self.metadata.fingerprint());
+            if bincode::serialize_into(&mut writer, &*self.syntaxes).is_ok() {
+                *writer.0.finalize().as_bytes()
+            } else {
+                static FALLBACK: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(b"velocity-assets-fallback:");
+                hasher.update(
+                    &FALLBACK
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .to_le_bytes(),
+                );
+                *hasher.finalize().as_bytes()
+            }
+        })
+    }
+
     /// Whether this process already decoded the packed assets (the first interactive
     /// window does). Later windows then share them rather than load a second copy.
     pub(crate) fn packed_ready() -> bool {
@@ -603,6 +637,7 @@ impl Assets {
                         syntaxes: Arc::new(syntaxes),
                         metadata: Arc::new(metadata),
                         startup_ms: [0., syntax_ms, 0., phase.elapsed().as_secs_f64() * 1000.],
+                        fingerprint: OnceLock::new(),
                     }))
                 })
                 .clone(),
@@ -637,6 +672,7 @@ impl Assets {
                     syntaxes: Arc::new(syntaxes?.0),
                     metadata: Arc::new(metadata?),
                     startup_ms: [0., load_ms, 0., metadata_ms],
+                    fingerprint: OnceLock::new(),
                 }))
             })
             .clone()
@@ -719,6 +755,7 @@ impl Assets {
             syntaxes: Arc::new(syntaxes),
             metadata: Arc::new(metadata),
             startup_ms: base.startup_ms,
+            fingerprint: OnceLock::new(),
         }))
     }
 }
