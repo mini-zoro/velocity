@@ -565,3 +565,145 @@ fn dirty_lazy_history_never_reads_unreadable_or_invalid_disk_text() {
         }
     }
 }
+
+#[test]
+fn project_switch_reuses_shared_config_updates_project_overlays_and_rolls_back_failures() {
+    use std::{rc::Rc, sync::Arc};
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let root_a = dir.path().join("root_a");
+    let root_b = dir.path().join("root_b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+    let file_a = root_a.join("a.rs");
+    std::fs::write(&file_a, "fn alpha() {}\n").unwrap();
+
+    let project_a = dir.path().join("alpha.sublime-project");
+    std::fs::write(
+        &project_a,
+        r#"{
+            "folders": [{"path": "root_a", "name": "Alpha"}],
+            "settings": {"tab_size": 2},
+            "build_systems": [{"name": "AlphaBuild", "cmd": ["true"]}]
+        }"#,
+    )
+    .unwrap();
+    let project_b = dir.path().join("beta.sublime-project");
+    std::fs::write(
+        &project_b,
+        r#"{
+            "folders": [{"path": "root_b", "name": "Beta"}],
+            "settings": {"tab_size": 6},
+            "build_systems": [{"name": "BetaBuild", "cmd": ["true"]}]
+        }"#,
+    )
+    .unwrap();
+
+    let mut w = Workspace::new(Text::new(), Some(profile), None, false).unwrap();
+    w.settings.set(Layer::Window, "word_wrap", json!(true));
+    let resources_ptr = Arc::as_ptr(&w.resources);
+    let assets_ptr = Arc::as_ptr(&w.assets);
+    let catalog_ptr = Arc::as_ptr(&w.catalog);
+    let syntax_settings_ptr = Arc::as_ptr(&w.syntax_settings);
+    let theme_ui_ptr = Rc::as_ptr(&w.themes.ui);
+    let gen0 = w.closed_sheet_generation;
+
+    w.open_project(project_a.clone()).unwrap();
+    assert_eq!(Arc::as_ptr(&w.resources), resources_ptr);
+    assert_eq!(Arc::as_ptr(&w.assets), assets_ptr);
+    assert_eq!(Arc::as_ptr(&w.catalog), catalog_ptr);
+    assert_eq!(Arc::as_ptr(&w.syntax_settings), syntax_settings_ptr);
+    assert_eq!(Rc::as_ptr(&w.themes.ui), theme_ui_ptr);
+    assert_ne!(w.closed_sheet_generation, gen0);
+    assert_eq!(w.folders.len(), 1);
+    assert_eq!(w.folders[0].name, "Alpha");
+    assert_eq!(w.settings.usize("tab_size", 4), 2);
+    assert!(w.settings.bool("word_wrap", false));
+    assert!(w.build_systems.iter().any(|b| b.name == "AlphaBuild"));
+    assert!(
+        w.palette
+            .iter()
+            .any(|p| p.invocation.command == "set_build_system"
+                && p.invocation.args["name"] == "AlphaBuild")
+    );
+
+    w.open(FileLocation {
+        path: file_a.clone(),
+        line: 1,
+        column: 4,
+    })
+    .unwrap();
+    w.editor_mut()
+        .run("insert", &json!({"characters": "DIRTY_"}))
+        .unwrap();
+    let sheet_before_fail = w.tabs[w.active].sheet;
+    let caret_before_fail = w.editor().caret;
+    let gen_before_fail = w.closed_sheet_generation;
+
+    // Missing project, malformed JSON, and invalid inline build system must roll back cleanly.
+    assert!(
+        w.open_project(dir.path().join("missing.sublime-project"))
+            .is_err()
+    );
+    let broken_json = dir.path().join("broken.sublime-project");
+    std::fs::write(&broken_json, "{ not valid json").unwrap();
+    assert!(w.open_project(broken_json).is_err());
+    let broken_build = dir.path().join("broken_build.sublime-project");
+    std::fs::write(&broken_build, r#"{"build_systems": [{}]}"#).unwrap();
+    assert!(w.open_project(broken_build).is_err());
+
+    assert_eq!(
+        w.project_path(),
+        Some(std::fs::canonicalize(&project_a).unwrap().as_path())
+    );
+    assert_eq!(w.tabs[w.active].sheet, sheet_before_fail);
+    assert_eq!(w.editor().caret, caret_before_fail);
+    assert_eq!(w.editor().text.to_string(), "fn DIRTY_alpha() {}\n");
+    assert!(w.tabs[w.active].dirty());
+    assert_eq!(w.closed_sheet_generation, gen_before_fail);
+    assert_eq!(w.folders[0].name, "Alpha");
+    assert_eq!(w.settings.usize("tab_size", 4), 2);
+
+    // Switching to Project B updates overlays, menus and palette while sharing core Arcs.
+    w.open_project(project_b.clone()).unwrap();
+    assert_eq!(Arc::as_ptr(&w.resources), resources_ptr);
+    assert_eq!(Arc::as_ptr(&w.assets), assets_ptr);
+    assert_eq!(Arc::as_ptr(&w.catalog), catalog_ptr);
+    assert_eq!(Arc::as_ptr(&w.syntax_settings), syntax_settings_ptr);
+    assert_eq!(Rc::as_ptr(&w.themes.ui), theme_ui_ptr);
+    assert_ne!(w.closed_sheet_generation, gen_before_fail);
+    assert_eq!(w.folders.len(), 1);
+    assert_eq!(w.folders[0].name, "Beta");
+    assert_eq!(w.settings.usize("tab_size", 4), 6);
+    assert!(w.settings.bool("word_wrap", false));
+    assert!(!w.build_systems.iter().any(|b| b.name == "AlphaBuild"));
+    assert!(w.build_systems.iter().any(|b| b.name == "BetaBuild"));
+    assert!(
+        !w.palette
+            .iter()
+            .any(|p| p.invocation.command == "set_build_system"
+                && p.invocation.args["name"] == "AlphaBuild")
+    );
+    assert!(
+        w.palette
+            .iter()
+            .any(|p| p.invocation.command == "set_build_system"
+                && p.invocation.args["name"] == "BetaBuild")
+    );
+
+    // Closing the project clears project overlays while keeping shared resources and recents.
+    let gen_before_close = w.closed_sheet_generation;
+    w.close_project().unwrap();
+    assert_eq!(Arc::as_ptr(&w.resources), resources_ptr);
+    assert_eq!(Arc::as_ptr(&w.assets), assets_ptr);
+    assert_eq!(Arc::as_ptr(&w.catalog), catalog_ptr);
+    assert_eq!(Arc::as_ptr(&w.syntax_settings), syntax_settings_ptr);
+    assert_eq!(Rc::as_ptr(&w.themes.ui), theme_ui_ptr);
+    assert_ne!(w.closed_sheet_generation, gen_before_close);
+    assert!(w.project_path().is_none());
+    assert!(w.folders.is_empty());
+    assert_eq!(w.settings.usize("tab_size", 0), 4);
+    assert!(w.settings.bool("word_wrap", false));
+    assert!(!w.build_systems.iter().any(|b| b.name == "BetaBuild"));
+    assert_eq!(w.recent_projects.len(), 2);
+}

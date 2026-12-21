@@ -857,8 +857,8 @@ pub struct Workspace {
     pub git: crate::git_ui::GitUi,
     pub catalog: Arc<crate::completion::Catalog>,
     pub assets: Arc<crate::language::Assets>,
-    pub(crate) syntax_settings: crate::shipped::SyntaxSettings,
-    schemes: BTreeMap<String, Arc<vel_color_scheme::ColorScheme>>,
+    pub(crate) syntax_settings: Arc<crate::shipped::SyntaxSettings>,
+    schemes: Arc<BTreeMap<String, Arc<vel_color_scheme::ColorScheme>>>,
     pub dark: bool,
     pub workbench: vel_ui::workbench::Workbench,
     pub distraction_free: bool,
@@ -902,12 +902,14 @@ pub struct Workspace {
     pub(crate) palette_revision: u64,
     /// Macro filenames from the background resource overlay; contents are loaded on demand.
     pub(crate) macro_paths: std::collections::BTreeSet<String>,
-    pub(crate) resources: Resources,
+    pub(crate) resources: Arc<Resources>,
     pub messages: Vec<String>,
+    base_messages: Vec<String>,
     /// File load/reload diagnostics, consumed by status text and never modal alerts.
     pub(crate) load_notices: Vec<String>,
     /// Consolidated authoring diagnostics; consumed by the status bar, never alerts.
     pub(crate) resource_reports: Vec<String>,
+    base_resource_reports: Vec<String>,
     pub(crate) settings_diagnostics: Option<Vec<vel_config::resources::SettingsDiagnostic>>,
     pub(crate) restore_failures: Vec<crate::problems::RestoreFailure>,
     pub(crate) load_failures: Vec<(u64, crate::problems::FileFailure)>,
@@ -935,6 +937,7 @@ pub struct Workspace {
     pub(crate) data_dir: Option<PathBuf>,
     pub(crate) project: Option<PathBuf>,
     config_stamp: ConfigStamps,
+    resource_stamps: ConfigStamps,
     config_rx: Option<std::sync::mpsc::Receiver<ConfigLoad>>,
     last_config_check: Option<Instant>,
     reload_requested: bool,
@@ -1065,11 +1068,11 @@ pub(crate) fn absolute_folder(path: &Path) -> Result<PathBuf, String> {
 struct Configuration {
     appearance: appearance::Catalog,
     themes: crate::theme_ui::Prepared,
-    resources: Resources,
+    resources: Arc<Resources>,
     settings: Settings,
     keymap: Keymap,
-    syntax_settings: crate::shipped::SyntaxSettings,
-    schemes: BTreeMap<String, Arc<vel_color_scheme::ColorScheme>>,
+    syntax_settings: Arc<crate::shipped::SyntaxSettings>,
+    schemes: Arc<BTreeMap<String, Arc<vel_color_scheme::ColorScheme>>>,
     assets: Arc<crate::language::Assets>,
     catalog: Arc<crate::completion::Catalog>,
     menus: Vec<MenuItem>,
@@ -1086,7 +1089,9 @@ struct Configuration {
     build_systems: crate::shipped::Builds,
     project_model: vel_session::project::Project,
     messages: Vec<String>,
+    base_messages: Vec<String>,
     resource_reports: Vec<String>,
+    base_resource_reports: Vec<String>,
     settings_diagnostics: Vec<vel_config::resources::SettingsDiagnostic>,
     ignored_user_keymaps: IgnoredKeymaps,
 }
@@ -1468,6 +1473,7 @@ pub(crate) struct StartupConfiguration(
 struct ConfigLoad {
     result: Result<Configuration, String>,
     stamps: ConfigStamps,
+    resource_stamps: ConfigStamps,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1605,6 +1611,179 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+fn shipped_preferences_schema() -> &'static serde_json::Map<String, Value> {
+    static SCHEMA: std::sync::OnceLock<serde_json::Map<String, Value>> = std::sync::OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        Document::parse(include_str!(
+            "../resources/Packages/Default/Preferences.sublime-settings"
+        ))
+        .expect("shipped Preferences.sublime-settings")
+        .value
+        .as_object()
+        .expect("shipped settings object")
+        .clone()
+    })
+}
+
+struct ProjectOverlay {
+    project_stamp: Option<(PathBuf, Option<(u64, SystemTime)>)>,
+    project_model: vel_session::project::Project,
+    project_builds: Vec<vel_build::BuildSystem>,
+    folders: Vec<vel_search::project::Folder>,
+    settings: Settings,
+    messages: Vec<String>,
+    reports: Vec<String>,
+}
+
+fn read_project_overlay(
+    project: Option<&Path>,
+    base_settings: &Settings,
+    syntax_settings: &crate::shipped::SyntaxSettings,
+) -> Result<ProjectOverlay, String> {
+    let project_stamp = project.map(|path| (path.to_owned(), stamp(path)));
+    let mut settings = Settings::default();
+    for layer in [Layer::Default, Layer::Platform, Layer::User, Layer::Window] {
+        settings.share_layer_from(layer, base_settings);
+    }
+    settings.replace(
+        Layer::Syntax,
+        Value::Object(syntax_settings.values("Plain Text.sublime-syntax", "Plain Text")),
+    )?;
+    let mut messages = Vec::new();
+    let mut reports = Vec::new();
+    let mut project_builds = Vec::new();
+    let mut project_model = vel_session::project::Project::default();
+    let mut folder_values = Vec::new();
+    if let Some(path) = project {
+        let source =
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let doc = Document::parse(&source)?;
+        project_model = serde_json::from_value(doc.value.clone()).map_err(|e| e.to_string())?;
+        for value in &project_model.build_systems {
+            let name = value["name"]
+                .as_str()
+                .ok_or("project build system needs name")?;
+            project_builds.push(vel_build::BuildSystem::from_value(name, value.clone())?);
+        }
+        let mut project_settings = doc
+            .value
+            .get("settings")
+            .cloned()
+            .unwrap_or(serde_json::json!({}));
+        if let Some(values) = project_settings.as_object_mut() {
+            values.remove("ignored_packages");
+            let issues = vel_config::settings::validate_layer(values, shipped_preferences_schema());
+            if !issues.is_empty() {
+                reports.push(format!("{}: {}", path.display(), issues.join("; ")));
+            }
+        }
+        settings.replace(Layer::Project, project_settings)?;
+        folder_values = doc
+            .value
+            .get("folders")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+    }
+    if let (_, Some(warning)) = fileio::fallback_encoding(&settings.editor().fallback_encoding) {
+        messages.push(warning);
+    }
+    let mut folders = Vec::new();
+    let patterns = |value: Option<&Value>| -> Vec<String> {
+        value
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for folder in folder_values {
+        let path = PathBuf::from(folder["path"].as_str().ok_or("project folder needs path")?);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            project
+                .and_then(|p| p.parent())
+                .unwrap_or(Path::new("."))
+                .join(path)
+        };
+        let path = absolute_folder(&path)?;
+        let mut excludes = Vec::new();
+        for key in [
+            "file_exclude_patterns",
+            "folder_exclude_patterns",
+            "binary_file_patterns",
+        ] {
+            let mut list = patterns(settings.get(key));
+            list.extend(patterns(folder.get(key)));
+            excludes.push(list);
+        }
+        folders.push(vel_search::project::Folder {
+            name: folder["name"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                }),
+            path,
+            rules: vel_search::project::Rules::new(&excludes[0], &excludes[1], &excludes[2])?
+                .with_includes(
+                    &patterns(folder.get("file_include_patterns")),
+                    &patterns(folder.get("folder_include_patterns")),
+                )?,
+            follow_links: folder["follow_symlinks"].as_bool().unwrap_or(true),
+        });
+    }
+    Ok(ProjectOverlay {
+        project_stamp,
+        project_model,
+        project_builds,
+        folders,
+        settings,
+        messages,
+        reports,
+    })
+}
+
+fn install_build_systems_menu(
+    menus: &mut [MenuItem],
+    build_systems: &crate::shipped::Builds,
+) -> Result<(), String> {
+    if let Some(tools) = menus.iter_mut().find(|m| m.id == "tools")
+        && let Some(item) = tools.children.iter_mut().find(|m| {
+            m.command.as_deref() == Some("show_build_systems")
+                || m.children
+                    .iter()
+                    .any(|c| c.command.as_deref() == Some("new_build_system"))
+        })
+    {
+        let choices = std::iter::once("Automatic")
+            .chain(build_systems.names())
+            .map(|name| {
+                serde_json::json!({
+                    "caption": name,
+                    "command": "set_build_system",
+                    "args": {"name": name},
+                })
+            })
+            .collect::<Vec<_>>();
+        item.caption = "Build System".into();
+        item.command = None;
+        item.children =
+            serde_json::from_value(serde_json::json!(choices)).map_err(|e| e.to_string())?;
+        item.children.extend(ui::parse::<MenuItem>(
+            r#"[{"caption":"New Build System","command":"new_build_system"}]"#,
+        )?);
+    }
+    Ok(())
+}
+
 impl Configuration {
     #[cfg(test)]
     fn load(data_dir: Option<PathBuf>, project: Option<PathBuf>) -> Result<Self, String> {
@@ -1627,19 +1806,30 @@ impl Configuration {
         kind: ConfigKind,
         phases: &mut crate::report::StartupPhases,
     ) -> ConfigLoad {
-        let mut stamps = Vec::new();
+        let project_stamp = project.as_ref().map(|path| (path.clone(), stamp(path)));
+        let mut resource_stamps = Vec::new();
         let result = Self::read(
             data_dir,
             project,
             window_overrides,
             preferred_languages,
-            &mut stamps,
+            &mut resource_stamps,
             kind,
             phases,
         );
-        stamps.sort_by(|a, b| a.0.cmp(&b.0));
-        stamps.dedup_by(|a, b| a.0 == b.0);
-        ConfigLoad { result, stamps }
+        resource_stamps.sort_by(|a, b| a.0.cmp(&b.0));
+        resource_stamps.dedup_by(|a, b| a.0 == b.0);
+        let mut stamps = resource_stamps.clone();
+        if let Some(entry) = project_stamp {
+            stamps.push(entry);
+            stamps.sort_by(|a, b| a.0.cmp(&b.0));
+            stamps.dedup_by(|a, b| a.0 == b.0);
+        }
+        ConfigLoad {
+            result,
+            stamps,
+            resource_stamps,
+        }
     }
 
     fn read(
@@ -1651,9 +1841,6 @@ impl Configuration {
         kind: ConfigKind,
         phases: &mut crate::report::StartupPhases,
     ) -> Result<Self, String> {
-        if let Some(path) = &project {
-            stamps.push((path.clone(), stamp(path)));
-        }
         // A configured sync folder is reconciled before anything is read, so an
         // imported Preferences file is what this configuration load sees.
         if let Some(data_dir) = &data_dir
@@ -1965,11 +2152,7 @@ impl Configuration {
         let mut syntax_settings = crate::shipped::SyntaxSettings::default();
         // Derive known key types from our shipped settings, not from an
         // installed package which might itself need validation.
-        let schema = Document::parse(include_str!(
-            "../resources/Packages/Default/Preferences.sublime-settings"
-        ))?
-        .value;
-        let schema = schema.as_object().expect("shipped settings object");
+        let schema = shipped_preferences_schema();
         for resource in resources.matching(".sublime-settings") {
             let file = resource.path.rsplit('/').next().unwrap_or("");
             if let Some(name) = file.strip_suffix(".sublime-settings")
@@ -2055,106 +2238,22 @@ impl Configuration {
                 distraction_settings.extend(values.clone());
             }
         }
-        let mut project_builds = Vec::new();
-        let project_model = project
-            .as_deref()
-            .map(vel_session::project::Project::load)
-            .transpose()?
-            .unwrap_or_default();
-        for value in &project_model.build_systems {
-            let name = value["name"]
-                .as_str()
-                .ok_or("project build system needs name")?;
-            project_builds.push(vel_build::BuildSystem::from_value(name, value.clone())?);
-        }
+        let overlay = read_project_overlay(project.as_deref(), &settings, &syntax_settings)?;
+        let project_model = overlay.project_model;
         let build_systems = crate::shipped::Builds::new(
             resources
                 .matching(".sublime-build")
                 .into_iter()
                 .cloned()
                 .collect(),
-            project_builds,
+            overlay.project_builds,
         );
-        let mut folder_values = Vec::new();
-        if let Some(path) = &project {
-            let doc = Document::parse(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?;
-            let mut project_settings = doc
-                .value
-                .get("settings")
-                .cloned()
-                .unwrap_or(serde_json::json!({}));
-            if let Some(values) = project_settings.as_object_mut() {
-                values.remove("ignored_packages");
-                let issues = vel_config::settings::validate_layer(values, schema);
-                if !issues.is_empty() {
-                    resource_reports.push(format!("{}: {}", path.display(), issues.join("; ")));
-                }
-            }
-            settings.replace(Layer::Project, project_settings)?;
-            folder_values = doc
-                .value
-                .get("folders")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-        }
-        if let (_, Some(warning)) = fileio::fallback_encoding(&settings.editor().fallback_encoding)
-        {
-            resource_messages.push(warning);
-        }
-        let mut folders = Vec::new();
-        let patterns = |value: Option<&Value>| -> Vec<String> {
-            value
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        for folder in folder_values {
-            let path = PathBuf::from(folder["path"].as_str().ok_or("project folder needs path")?);
-            let path = if path.is_absolute() {
-                path
-            } else {
-                project
-                    .as_ref()
-                    .and_then(|p| p.parent())
-                    .unwrap_or(Path::new("."))
-                    .join(path)
-            };
-            let path = absolute_folder(&path)?;
-            let mut excludes = Vec::new();
-            for key in [
-                "file_exclude_patterns",
-                "folder_exclude_patterns",
-                "binary_file_patterns",
-            ] {
-                let mut list = patterns(settings.get(key));
-                list.extend(patterns(folder.get(key)));
-                excludes.push(list);
-            }
-            folders.push(vel_search::project::Folder {
-                name: folder["name"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        path.file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    }),
-                path,
-                rules: vel_search::project::Rules::new(&excludes[0], &excludes[1], &excludes[2])?
-                    .with_includes(
-                    &patterns(folder.get("file_include_patterns")),
-                    &patterns(folder.get("folder_include_patterns")),
-                )?,
-                follow_links: folder["follow_symlinks"].as_bool().unwrap_or(true),
-            });
-        }
+        let settings = overlay.settings;
+        let folders = overlay.folders;
+        let overlay_messages_at = resource_messages.len();
+        let overlay_reports_at = resource_reports.len();
+        let overlay_messages = overlay.messages;
+        let overlay_reports = overlay.reports;
         phases.mark("settings_ready");
         let registry = Editor::command_registry();
         let known = |name: &str| name == "noop" || registry.kind(name).is_some();
@@ -2280,22 +2379,7 @@ impl Configuration {
             }
         }
         phases.mark("menus_mousemap_ready");
-        if let Some(tools) = menus.iter_mut().find(|m| m.id == "tools") {
-            let choices=std::iter::once("Automatic").chain(build_systems.names()).map(|name|serde_json::json!({"caption":name,"command":"set_build_system","args":{"name":name}})).collect::<Vec<_>>();
-            if let Some(item) = tools
-                .children
-                .iter_mut()
-                .find(|m| m.command.as_deref() == Some("show_build_systems"))
-            {
-                item.caption = "Build System".into();
-                item.command = None;
-                item.children = serde_json::from_value(serde_json::json!(choices))
-                    .map_err(|e| e.to_string())?;
-                item.children.extend(ui::parse::<MenuItem>(
-                    r#"[{"caption":"New Build System","command":"new_build_system"}]"#,
-                )?);
-            }
-        }
+        install_build_systems_menu(&mut menus, &build_systems)?;
         let mut palette_extra = Vec::new();
         crate::release::extend_commands(&mut palette_extra, &mut menus, &settings);
         crate::ui_language::menu_rows(&mut menus, &translations);
@@ -2424,11 +2508,20 @@ impl Configuration {
         }
         write_resource_log(data_dir.as_deref(), &resource_log, &mut resource_reports);
         phases.mark("resource_reports_ready");
-        let resources = Arc::try_unwrap(resources)
-            .map_err(|_| "startup configuration still shares resources".to_owned())?;
+        let base_messages = resource_messages.clone();
+        let base_resource_reports = resource_reports.clone();
+        if !overlay_messages.is_empty() {
+            resource_messages.splice(overlay_messages_at..overlay_messages_at, overlay_messages);
+        }
+        if !overlay_reports.is_empty() {
+            resource_reports.splice(overlay_reports_at..overlay_reports_at, overlay_reports);
+        }
+        let syntax_settings = Arc::new(syntax_settings);
+        let schemes = Arc::new(schemes);
         Ok(Self {
             appearance,
             resource_reports,
+            base_resource_reports,
             settings_diagnostics,
             ignored_user_keymaps,
             themes,
@@ -2453,6 +2546,7 @@ impl Configuration {
             build_systems,
             project_model,
             messages: resource_messages,
+            base_messages,
         })
     }
 }
@@ -2696,6 +2790,7 @@ impl Workspace {
         let ConfigLoad {
             result,
             stamps: config_stamp,
+            resource_stamps,
         } = load;
         let Configuration {
             appearance,
@@ -2721,7 +2816,9 @@ impl Workspace {
             build_systems,
             project_model,
             messages: resource_messages,
+            base_messages,
             mut resource_reports,
+            mut base_resource_reports,
             settings_diagnostics,
             ignored_user_keymaps,
         } = result?;
@@ -2729,6 +2826,11 @@ impl Workspace {
             &IgnoredKeymaps::new(),
             &ignored_user_keymaps,
             &mut resource_reports,
+        );
+        report_ignored_keymaps(
+            &IgnoredKeymaps::new(),
+            &ignored_user_keymaps,
+            &mut base_resource_reports,
         );
         let empty = text.is_none();
         let tab = Tab::new(text.unwrap_or_default(), &settings, &keymap)?;
@@ -2809,9 +2911,11 @@ impl Workspace {
             palette_revision: 0,
             macro_paths,
             messages,
+            base_messages,
             resources,
             load_notices: Vec::new(),
             resource_reports,
+            base_resource_reports,
             settings_diagnostics: Some(settings_diagnostics),
             restore_failures: Vec::new(),
             load_failures: Vec::new(),
@@ -2839,6 +2943,7 @@ impl Workspace {
             data_dir,
             project,
             config_stamp,
+            resource_stamps,
             config_rx: None,
             last_config_check: None,
             reload_requested: false,
@@ -2858,6 +2963,325 @@ impl Workspace {
         workspace.sync_ui_language();
         phases.mark("workspace_ready");
         Ok(workspace)
+    }
+
+    fn user_resources_current(&self) -> bool {
+        !self.reload_requested
+            && self.config_rx.is_none()
+            && self.settings_writes.is_empty()
+            && !self.settings_reload_deferred
+            && self.appearance_preview.is_none()
+            && self.appearance_commits.is_empty()
+            && self
+                .resource_stamps
+                .iter()
+                .all(|(path, saved)| stamp(path) == *saved)
+    }
+
+    fn reset_window_state_for_project_switch(&mut self, initial_tab: Tab) {
+        self.pending_revert = None;
+        self.settings_page = None;
+        self.jump_history = Default::default();
+        self.appearance_preview = None;
+        self.appearance_commits = Vec::new();
+        self.appearance_notice = None;
+        self.git = Default::default();
+        self.workbench = vel_ui::workbench::Workbench::default();
+        self.distraction_free = false;
+        self.window_layers = Default::default();
+        self.fullscreen = false;
+        self.build_system = None;
+        self.goto_recent_files = Vec::new();
+        self.transient_folders = Default::default();
+        self.tabs = vec![initial_tab];
+        self.closed_sheet_generation = self.closed_sheet_generation.wrapping_add(1);
+        self.active = 0;
+        self.empty = true;
+        self.closed_files = Vec::new();
+        self.open_as_choices = Default::default();
+        self.closed_text = BTreeMap::new();
+        self.stdout_sheets = Default::default();
+        self.load_notices = Vec::new();
+        self.settings_reports = Default::default();
+        self.restore_failures = Vec::new();
+        self.load_failures = Vec::new();
+        self.startup_open_failures = Vec::new();
+        self.sidebar_open_result = None;
+        self.external_pending = false;
+        self.restore_in_progress = false;
+        self.restore_source = None;
+        self.restore_deadline = None;
+        self.restore_original = None;
+        if !self.telemetry_enabled.unwrap_or(false) {
+            self.telemetry = Vec::new();
+        }
+        self.themes.ui.borrow_mut().trim_caches();
+    }
+
+    /// Switches to `project` (`None` closes the current project) without duplicating
+    /// unchanged application resources, syntax assets, schemes, catalog or UI themes.
+    /// Validates the incoming project configuration before mutating `self`, drops the
+    /// departing project's tabs and caches, and optionally restores the project session.
+    pub(crate) fn switch_project_to(
+        &mut self,
+        project: Option<PathBuf>,
+        restore: bool,
+    ) -> Result<(), String> {
+        if self.user_resources_current() {
+            let overlay =
+                read_project_overlay(project.as_deref(), &self.settings, &self.syntax_settings)?;
+            let initial_tab = Tab::new(Text::new(), &overlay.settings, &self.keymap)?;
+            let builds_changed =
+                !self.project_model.build_systems.is_empty() || !overlay.project_builds.is_empty();
+            let new_build_systems = builds_changed.then(|| {
+                crate::shipped::Builds::new(
+                    self.resources
+                        .matching(".sublime-build")
+                        .into_iter()
+                        .cloned()
+                        .collect(),
+                    overlay.project_builds,
+                )
+            });
+            let rebuild_menus_palette = self.project_model.build_systems
+                != overlay.project_model.build_systems
+                || self.settings.get("package_index_url")
+                    != overlay.settings.get("package_index_url");
+            let updated_menus = if rebuild_menus_palette {
+                let mut menus = if let Some(seed) = &self.startup_palette {
+                    seed.menus.clone()
+                } else {
+                    self.menus.clone()
+                };
+                if let Some(open_recent) =
+                    menus
+                        .iter_mut()
+                        .find(|menu| menu.id == "file")
+                        .and_then(|menu| {
+                            menu.children
+                                .iter_mut()
+                                .find(|item| item.id == "open_recent")
+                        })
+                {
+                    open_recent.children.clear();
+                }
+                let active_builds = new_build_systems.as_ref().unwrap_or(&self.build_systems);
+                install_build_systems_menu(&mut menus, active_builds)?;
+                Some(menus)
+            } else {
+                None
+            };
+
+            let watch_documents = self.watcher.take().is_some();
+            self.startup_watcher = false;
+            self.reset_window_state_for_project_switch(initial_tab);
+
+            let mut messages = self.base_messages.clone();
+            messages.extend(overlay.messages);
+            self.messages = messages;
+            let mut reports = self.base_resource_reports.clone();
+            reports.extend(overlay.reports);
+            self.resource_reports = reports;
+
+            self.watcher = if watch_documents {
+                match Watcher::new() {
+                    Ok(w) => Some(w),
+                    Err(e) => {
+                        self.messages
+                            .push(format!("file notifications unavailable: {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut stamps = self.resource_stamps.clone();
+            if let Some(entry) = overlay.project_stamp {
+                stamps.push(entry);
+                stamps.sort_by(|a, b| a.0.cmp(&b.0));
+                stamps.dedup_by(|a, b| a.0 == b.0);
+            }
+            self.config_stamp = stamps;
+
+            self.project = project;
+            self.project_model = overlay.project_model;
+            if let Some(builds) = new_build_systems {
+                self.build_systems = builds;
+            }
+            self.folders = overlay.folders;
+            self.settings = overlay.settings;
+            if let Some(path) = &self.project {
+                crate::workbench::remember(&mut self.recent_projects, path.clone());
+            }
+
+            if let Some(menus) = updated_menus {
+                let mut palette_extra = Vec::new();
+                crate::release::extend_commands(&mut palette_extra, &mut [], &self.settings);
+                if let Some(seed) = &mut self.startup_palette {
+                    seed.menus = menus.clone();
+                    seed.extra = palette_extra;
+                } else {
+                    self.palette = Vec::new();
+                    let empty_catalogs = vel_i18n::Catalogs::default();
+                    let catalogs = self.translations.catalogs().unwrap_or(&empty_catalogs);
+                    self.palette = load_palette(
+                        &self.resources,
+                        &menus,
+                        palette_extra,
+                        catalogs,
+                        &self.assets,
+                        &self.catalog,
+                        &mut self.messages,
+                    );
+                    self.palette_revision = self.palette_revision.wrapping_add(1);
+                }
+                self.menus = menus;
+                self.recent_menu_state = None;
+                self.menu_revision = self.menu_revision.wrapping_add(1);
+            }
+
+            let chrome = self.chrome_dark();
+            if let Err(e) = self.themes.select(&self.settings, chrome) {
+                self.messages.push(e);
+            }
+            self.configure_language(0, None, true)?;
+            self.observe_navigation();
+            self.sync_ui_language();
+        } else {
+            let kind = if self.packed_syntaxes {
+                ConfigKind::InteractiveReload
+            } else {
+                ConfigKind::Eager
+            };
+            let load = Configuration::load_with_window_overrides(
+                self.data_dir.clone(),
+                project.clone(),
+                Some(self.settings.layer(Layer::Window).clone()),
+                self.preferred_languages,
+                kind,
+                &mut Default::default(),
+            );
+            let ConfigLoad {
+                result,
+                stamps: config_stamp,
+                resource_stamps,
+            } = load;
+            let mut config = result?;
+            if !self.settings_write_overrides.is_empty() {
+                let mut values = config.settings.layer(Layer::User).clone();
+                for (key, (_, value)) in &self.settings_write_overrides {
+                    if let Some(value) = value {
+                        values.insert(key.clone(), value.clone());
+                    } else {
+                        values.remove(key);
+                    }
+                }
+                let _ = config.settings.replace(Layer::User, Value::Object(values));
+            }
+            let initial_tab = Tab::new(Text::new(), &config.settings, &config.keymap)?;
+
+            let watch_documents = self.watcher.take().is_some();
+            self.startup_watcher = false;
+            self.config_rx = None;
+            self.reload_requested = false;
+            if self.settings_writes.is_empty() {
+                self.settings_write_overrides.clear();
+                self.settings_reload_deferred = false;
+            } else {
+                self.settings_reload_deferred = true;
+            }
+            self.reset_window_state_for_project_switch(initial_tab);
+
+            report_ignored_keymaps(
+                &IgnoredKeymaps::new(),
+                &config.ignored_user_keymaps,
+                &mut config.base_resource_reports,
+            );
+            report_ignored_keymaps(
+                &IgnoredKeymaps::new(),
+                &config.ignored_user_keymaps,
+                &mut config.resource_reports,
+            );
+            self.base_messages = config.base_messages;
+            self.base_resource_reports = config.base_resource_reports;
+            self.messages = config.messages;
+            self.resource_reports = config.resource_reports;
+            self.settings_diagnostics = Some(config.settings_diagnostics);
+            self.ignored_user_keymaps = config.ignored_user_keymaps;
+            self.watcher = if watch_documents {
+                match Watcher::new() {
+                    Ok(w) => Some(w),
+                    Err(e) => {
+                        self.messages
+                            .push(format!("file notifications unavailable: {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            self.appearance = config.appearance;
+            self.themes.republish(config.themes);
+            self.catalog = config.catalog;
+            self.assets = config.assets;
+            self.syntax_settings = config.syntax_settings;
+            self.schemes = config.schemes;
+            self.distraction_settings = config.distraction_settings;
+            self.build_systems = config.build_systems;
+            self.project_model = config.project_model;
+            self.folders = config.folders;
+            self.menus = config.menus;
+            self.context_menus = config.context_menus;
+            self.widget_context_menu = config.widget_context_menu;
+            self.mousemap = config.mousemap;
+            self.scrollbar_mousemap = config.scrollbar_mousemap;
+            self.palette = config.palette;
+            self.startup_palette = config.startup_palette;
+            self.translations.replace(config.translations);
+            self.macro_paths = config.macro_paths;
+            self.resources = config.resources;
+            self.settings = config.settings;
+            self.keymap = config.keymap;
+            self.project = project;
+            self.config_stamp = config_stamp;
+            self.resource_stamps = resource_stamps;
+            self.recent_menu_state = None;
+            self.menu_revision = self.menu_revision.wrapping_add(1);
+            self.palette_revision = self.palette_revision.wrapping_add(1);
+            self.resource_revision = self.resource_revision.wrapping_add(1);
+            if let Some(path) = &self.project {
+                crate::workbench::remember(&mut self.recent_projects, path.clone());
+            }
+            let chrome = self.chrome_dark();
+            if let Err(e) = self.themes.select(&self.settings, chrome) {
+                self.messages.push(e);
+            }
+            self.configure_language(0, None, true)?;
+            self.observe_navigation();
+            self.sync_ui_language();
+        }
+
+        if restore {
+            self.restore_current_project_session()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_current_project_session(&mut self) -> Result<(), String> {
+        let Some(path) = self.project.clone() else {
+            return Ok(());
+        };
+        let recovery = vel_session::load_project_workspace(&path, self.data_path());
+        self.messages.extend(recovery.messages);
+        if let Some(window) = recovery.session.windows.first() {
+            self.restore_window_from(
+                window,
+                &recovery.session.documents,
+                recovery.source.as_deref(),
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn startup_services_pending(&self) -> bool {
@@ -4591,7 +5015,7 @@ impl Workspace {
             }
         }
         let config_result = self.config_rx.as_ref().and_then(|rx| match rx.try_recv() {
-            Ok(load) => Some((load.result, Some(load.stamps))),
+            Ok(load) => Some((load.result, Some((load.stamps, load.resource_stamps)))),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(error) => Some((Err(error.to_string()), None)),
         });
@@ -4602,8 +5026,9 @@ impl Workspace {
                     .iter()
                     .any(|(path, saved)| path == project && stamp(path) != *saved)
             });
-            if let Some(stamps) = stamps {
+            if let Some((stamps, resource_stamps)) = stamps {
                 self.config_stamp = stamps;
+                self.resource_stamps = resource_stamps;
             }
             let folders = self
                 .folders
@@ -4647,6 +5072,14 @@ impl Workspace {
                         &config.ignored_user_keymaps,
                         &mut config.resource_reports,
                     );
+                    let mut base_resource_reports = config.base_resource_reports;
+                    report_ignored_keymaps(
+                        &IgnoredKeymaps::new(),
+                        &config.ignored_user_keymaps,
+                        &mut base_resource_reports,
+                    );
+                    self.base_messages = config.base_messages;
+                    self.base_resource_reports = base_resource_reports;
                     self.ignored_user_keymaps = config.ignored_user_keymaps;
                     self.resource_reports.append(&mut config.resource_reports);
                     self.settings_diagnostics = Some(config.settings_diagnostics);

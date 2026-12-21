@@ -229,9 +229,11 @@ impl Panels {
                     .expect("saved macro filename")
                     .to_string_lossy()
             );
-            workspace
-                .resources
-                .insert(&resource, source.into_bytes(), path.clone());
+            std::sync::Arc::make_mut(&mut workspace.resources).insert(
+                &resource,
+                source.into_bytes(),
+                path.clone(),
+            );
             workspace.macro_paths.insert(resource);
             workspace.request_resource_reload();
             self.set_message(UiText::tr_fmt(

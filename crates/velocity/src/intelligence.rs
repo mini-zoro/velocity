@@ -2,7 +2,7 @@
 pub(crate) use crate::editor::navigation::Jump;
 use crate::workspace::Workspace;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -14,11 +14,62 @@ use std::{
 use vel_buffer::{BufferId, ChangeId};
 use vel_complete::CompletionEngine;
 use vel_index::{IndexOptions, ProjectIndex, SymbolLocation};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FolderKey {
+    path: PathBuf,
+    rules: vel_search::project::Rules,
+    follow_links: bool,
+    assets_fingerprint: [u8; 32],
+    index_workers: usize,
+    index_exclude_patterns: Vec<String>,
+    index_include_patterns: Vec<String>,
+    index_exclude_gitignore: bool,
+    index_skip_unknown_extensions: bool,
+    max_file_size: u64,
+    long_line_bytes: u64,
+    max_highlight_line_bytes: u64,
+    debounce: Duration,
+    cache_dir: Option<PathBuf>,
+    watch: bool,
+}
+
+#[derive(Clone, Debug)]
+struct DesiredFolder {
+    key: FolderKey,
+    folder: vel_search::project::Folder,
+    options: IndexOptions,
+}
+
+#[derive(Debug)]
+struct StartJob {
+    items: Vec<(u64, DesiredFolder)>,
+    assets: Arc<crate::language::Assets>,
+    catalog: Arc<crate::completion::Catalog>,
+    catalog_ptr: usize,
+}
+
+#[derive(Debug)]
+struct StartedProject {
+    request_id: u64,
+    project: Option<Project>,
+    catalog_ptr: usize,
+    messages: Vec<String>,
+}
+
+type LocalPatternsMap = HashMap<PathBuf, (Vec<String>, Vec<String>)>;
+type LocalPatternsCache = (
+    Option<PathBuf>,
+    Vec<(PathBuf, Vec<String>, Vec<String>)>,
+    LocalPatternsMap,
+);
+
 #[derive(Clone, Debug)]
 pub struct Project {
     pub root: PathBuf,
     pub index: Arc<ProjectIndex>,
     pub engine: Arc<CompletionEngine>,
+    key: FolderKey,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Query {
@@ -123,8 +174,16 @@ impl StatusSource {
 pub struct Intelligence {
     pub projects: Vec<Project>,
     pub status_source: Arc<Mutex<StatusSource>>,
-    key: String,
-    loading: Option<mpsc::Receiver<(Vec<Project>, Vec<String>)>>,
+    initialized: bool,
+    desired_keys: Vec<FolderKey>,
+    pending_loads: Vec<(u64, FolderKey)>,
+    active_requests: Arc<Mutex<HashSet<u64>>>,
+    next_request_id: u64,
+    starter: Option<mpsc::Sender<StartJob>>,
+    opened_tx: mpsc::Sender<StartedProject>,
+    opened_rx: mpsc::Receiver<StartedProject>,
+    catalog_ptr: Option<usize>,
+    local_cache: Option<LocalPatternsCache>,
     tx: vel_mailbox::Sender<Work>,
     publisher: mpsc::SyncSender<Publication>,
     publication_errors: vel_mailbox::Receiver<String>,
@@ -297,11 +356,20 @@ impl Default for Intelligence {
                 }
             })
             .expect("project publication worker");
+        let (opened_tx, opened_rx) = mpsc::channel();
         Self {
             projects: Vec::new(),
             status_source: Default::default(),
-            key: String::new(),
-            loading: None,
+            initialized: false,
+            desired_keys: Vec::new(),
+            pending_loads: Vec::new(),
+            active_requests: Arc::new(Mutex::new(HashSet::new())),
+            next_request_id: 1,
+            starter: None,
+            opened_tx,
+            opened_rx,
+            catalog_ptr: None,
+            local_cache: None,
             tx,
             publisher,
             publication_errors,
@@ -325,8 +393,15 @@ impl Drop for Intelligence {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.tx.cancel();
         self.publication_stopped.store(true, Ordering::Release);
+        self.active_requests.lock().unwrap().clear();
+        self.starter.take();
         for project in &self.projects {
             project.index.cancel();
+        }
+        while let Ok(started) = self.opened_rx.try_recv() {
+            if let Some(project) = started.project {
+                project.index.cancel();
+            }
         }
     }
 }
@@ -349,139 +424,348 @@ impl Intelligence {
             project.index.rescan();
         }
     }
-    pub fn poll(&mut self, workspace: &mut Workspace) -> bool {
+
+    fn is_loading(&self) -> bool {
+        !self.pending_loads.is_empty()
+    }
+
+    fn ensure_starter(&mut self) -> &mpsc::Sender<StartJob> {
+        self.starter.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<StartJob>();
+            let active = self.active_requests.clone();
+            let opened = self.opened_tx.clone();
+            std::thread::Builder::new()
+                .name("velocity-project-start".into())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        for (request_id, item) in job.items {
+                            if !active.lock().unwrap().contains(&request_id) {
+                                let _ = opened.send(StartedProject {
+                                    request_id,
+                                    project: None,
+                                    catalog_ptr: job.catalog_ptr,
+                                    messages: Vec::new(),
+                                });
+                                continue;
+                            }
+                            let mut messages = Vec::new();
+                            let root = item.folder.path.clone();
+                            let project = match open_index(
+                                item.folder,
+                                &job.assets,
+                                item.options,
+                                &mut messages,
+                            ) {
+                                Ok(index) => {
+                                    if !active.lock().unwrap().contains(&request_id) {
+                                        index.cancel();
+                                        let _ = opened.send(StartedProject {
+                                            request_id,
+                                            project: None,
+                                            catalog_ptr: job.catalog_ptr,
+                                            messages: Vec::new(),
+                                        });
+                                        continue;
+                                    }
+                                    let index = Arc::new(index);
+                                    let engine = job
+                                        .catalog
+                                        .engine_for(Some(index.shared_index()), &mut messages);
+                                    Some(Project {
+                                        root,
+                                        index,
+                                        engine,
+                                        key: item.key,
+                                    })
+                                }
+                                Err(error) => {
+                                    messages.push(error);
+                                    None
+                                }
+                            };
+                            let _ = opened.send(StartedProject {
+                                request_id,
+                                project,
+                                catalog_ptr: job.catalog_ptr,
+                                messages,
+                            });
+                        }
+                    }
+                })
+                .expect("project starter worker");
+            tx
+        })
+    }
+
+    fn resolve_local_patterns(&mut self, workspace: &Workspace) -> &LocalPatternsMap {
+        let project_base = workspace
+            .project_path()
+            .and_then(Path::parent)
+            .map(Path::to_owned);
+        let raw: Vec<_> = workspace
+            .project_model
+            .folders
+            .iter()
+            .filter_map(|folder| {
+                let includes = value_patterns(folder.extra.get("index_include_patterns"));
+                let excludes = value_patterns(folder.extra.get("index_exclude_patterns"));
+                if includes.is_empty() && excludes.is_empty() {
+                    return None;
+                }
+                let path = project_base
+                    .as_ref()
+                    .map_or_else(|| folder.path.clone(), |base| base.join(&folder.path));
+                Some((path, includes, excludes))
+            })
+            .collect();
+        let needs_rebuild = self
+            .local_cache
+            .as_ref()
+            .is_none_or(|(cached_base, cached_raw, _)| {
+                *cached_base != project_base || *cached_raw != raw
+            });
+        if needs_rebuild {
+            let mut resolved = HashMap::new();
+            for (path, includes, excludes) in &raw {
+                if let Ok(abs) = crate::workspace::absolute_folder(path) {
+                    resolved.insert(abs, (includes.clone(), excludes.clone()));
+                }
+                if let Ok(canon) = path.canonicalize() {
+                    resolved.insert(canon, (includes.clone(), excludes.clone()));
+                }
+            }
+            self.local_cache = Some((project_base, raw, resolved));
+        }
+        &self.local_cache.as_ref().unwrap().2
+    }
+
+    fn desired_folders(&mut self, workspace: &Workspace) -> Vec<DesiredFolder> {
         let settings = &workspace.settings;
-        // View-local changes do not restart indexing. Only index settings, roots and resource identities do.
-        let key = format!(
-            "{:?}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{:?}:{:?}:{:?}:{:?}",
-            workspace.folders,
-            settings.bool("index_files", true),
-            settings.usize("index_workers", 0),
-            settings.bool("index_exclude_gitignore", true),
-            settings.bool("index_skip_unknown_extensions", true),
-            settings.get("index_exclude_patterns"),
-            settings.get("index_include_patterns"),
-            workspace.resource_revision,
-            settings.usize("index_max_file_size", 2 * 1024 * 1024),
-            settings.get("large_file.long_line_bytes"),
-            settings.get("large_file.max_highlight_line_bytes"),
-            Arc::as_ptr(&workspace.catalog),
-            Arc::as_ptr(&workspace.assets)
-        );
-        let mut changed = false;
+        if !settings.bool("index_files", true) || workspace.folders.is_empty() {
+            return Vec::new();
+        }
+        let assets_fingerprint = workspace.assets.semantic_fingerprint();
+        let base_options = IndexOptions {
+            cache_dir: if cfg!(test) {
+                workspace.data_path().map(|p| p.join("Cache/Index"))
+            } else {
+                std::env::var_os("VELOCITY_CACHE_DIR").map(PathBuf::from)
+            },
+            ..index_options(settings)
+        };
+        let local = self.resolve_local_patterns(workspace);
+        let mut seen = Vec::<FolderKey>::new();
+        let mut desired = Vec::with_capacity(workspace.folders.len());
+        for folder in &workspace.folders {
+            let mut options = base_options.clone();
+            // https://www.sublimetext.com/docs/projects.html#folders-key
+            // Per-folder index arrays extend, not replace, global arrays.
+            if let Some((includes, excludes)) = local.get(&folder.path) {
+                options
+                    .index_include_patterns
+                    .extend(includes.iter().cloned());
+                options
+                    .index_exclude_patterns
+                    .extend(excludes.iter().cloned());
+            }
+            let key = FolderKey {
+                path: folder.path.clone(),
+                rules: folder.rules.clone(),
+                follow_links: folder.follow_links,
+                assets_fingerprint,
+                index_workers: options.index_workers,
+                index_exclude_patterns: options.index_exclude_patterns.clone(),
+                index_include_patterns: options.index_include_patterns.clone(),
+                index_exclude_gitignore: options.index_exclude_gitignore,
+                index_skip_unknown_extensions: options.index_skip_unknown_extensions,
+                max_file_size: options.max_file_size,
+                long_line_bytes: options.long_line_bytes,
+                max_highlight_line_bytes: options.max_highlight_line_bytes,
+                debounce: options.debounce,
+                cache_dir: options.cache_dir.clone(),
+                watch: options.watch,
+            };
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key.clone());
+            desired.push(DesiredFolder {
+                key,
+                folder: folder.clone(),
+                options,
+            });
+        }
+        desired
+    }
+
+    pub fn poll(&mut self, workspace: &mut Workspace) -> bool {
+        let mut changed = !std::mem::replace(&mut self.initialized, true);
         if let Ok(error) = self.publication_errors.try_recv() {
             workspace.messages.push(error);
             changed = true;
         }
         self.publication_pending = false;
-        if self.key != key {
-            if !self.key.is_empty() {
+
+        let catalog_ptr = Arc::as_ptr(&workspace.catalog) as usize;
+        let mut attached_any = false;
+        while let Ok(started) = self.opened_rx.try_recv() {
+            let still_active = self
+                .active_requests
+                .lock()
+                .unwrap()
+                .remove(&started.request_id);
+            self.pending_loads
+                .retain(|(id, _)| *id != started.request_id);
+            if !still_active {
+                if let Some(project) = started.project {
+                    project.index.cancel();
+                }
+                continue;
+            }
+            workspace.messages.extend(started.messages);
+            changed = true;
+            if let Some(mut project) = started.project {
+                if !self.desired_keys.contains(&project.key)
+                    || self
+                        .projects
+                        .iter()
+                        .any(|existing| existing.key == project.key)
+                {
+                    project.index.cancel();
+                    continue;
+                }
+                if started.catalog_ptr != catalog_ptr {
+                    project.engine = workspace
+                        .catalog
+                        .engine_for(Some(project.index.shared_index()), &mut workspace.messages);
+                }
+                // Ready analysis can arrive before the new service attaches. Republish
+                // open buffers under this folder without disturbing unrelated folders.
+                self.published
+                    .retain(|path, _| !path.starts_with(&project.root));
+                self.words.clear();
+                self.projects.push(project);
+                attached_any = true;
+            }
+        }
+
+        // View-local changes, resource_revision bumps and identical Arc replacements do
+        // not restart indexing. Only semantic folder, grammar/metadata and index-option
+        // changes affect the corresponding folder's ProjectIndex.
+        let desired = self.desired_folders(workspace);
+        let desired_keys: Vec<_> = desired.iter().map(|d| d.key.clone()).collect();
+        let keys_changed = self.desired_keys != desired_keys;
+        let mut reset_tab_engines = false;
+
+        if keys_changed {
+            if !self.desired_keys.is_empty() && self.pending {
                 self.generation.fetch_add(1, Ordering::AcqRel);
                 self.pending = false;
             }
-            self.key = key;
-            for project in &self.projects {
+            self.desired_keys = desired_keys;
+            changed = true;
+        }
+
+        let mut removed_any = false;
+        self.projects.retain(|project| {
+            let keep = self.desired_keys.contains(&project.key);
+            if !keep {
                 project.index.cancel();
+                removed_any = true;
             }
-            self.projects.clear();
-            self.published.clear();
+            keep
+        });
+        if removed_any {
+            reset_tab_engines = true;
+            changed = true;
+            self.published.retain(|path, _| {
+                self.projects
+                    .iter()
+                    .any(|project| path.starts_with(&project.root))
+            });
+            if self.projects.is_empty() {
+                self.words.clear();
+            }
+        }
+
+        {
+            let mut active = self.active_requests.lock().unwrap();
+            self.pending_loads.retain(|(id, key)| {
+                let keep = self.desired_keys.contains(key);
+                if !keep {
+                    active.remove(id);
+                    changed = true;
+                }
+                keep
+            });
+        }
+
+        if self.catalog_ptr != Some(catalog_ptr) {
+            self.catalog_ptr = Some(catalog_ptr);
+            if !self.projects.is_empty() {
+                for project in &mut self.projects {
+                    project.engine = workspace
+                        .catalog
+                        .engine_for(Some(project.index.shared_index()), &mut workspace.messages);
+                }
+                changed = true;
+            }
             self.words.clear();
-            self.loading = None;
+            reset_tab_engines = true;
+        }
+
+        if attached_any || keys_changed {
+            let order_before: Vec<_> = self.projects.iter().map(|p| p.root.clone()).collect();
+            self.projects.sort_by_key(|project| {
+                self.desired_keys
+                    .iter()
+                    .position(|key| *key == project.key)
+                    .unwrap_or(usize::MAX)
+            });
+            if self
+                .projects
+                .iter()
+                .map(|p| &p.root)
+                .ne(order_before.iter())
+            {
+                reset_tab_engines = true;
+                changed = true;
+            }
+        }
+
+        let mut to_start = Vec::new();
+        for item in desired {
+            let already_have = self.projects.iter().any(|p| p.key == item.key)
+                || self.pending_loads.iter().any(|(_, key)| *key == item.key);
+            if !already_have {
+                let id = self.next_request_id;
+                self.next_request_id += 1;
+                self.active_requests.lock().unwrap().insert(id);
+                self.pending_loads.push((id, item.key.clone()));
+                to_start.push((id, item));
+            }
+        }
+        if !to_start.is_empty() {
+            let job = StartJob {
+                items: to_start,
+                assets: workspace.assets.clone(),
+                catalog: workspace.catalog.clone(),
+                catalog_ptr,
+            };
+            let _ = self.ensure_starter().send(job);
+            changed = true;
+        }
+
+        if reset_tab_engines {
+            // Release stale engine references on lazy/binary/non-indexed tabs as well,
+            // so a removed folder's shared index can be freed immediately.
             for tab in &mut workspace.tabs {
                 tab.editor
                     .completion
                     .set_engine(workspace.catalog.engine.clone());
             }
-            if settings.bool("index_files", true) && !workspace.folders.is_empty() {
-                let folders = workspace.folders.clone();
-                let project_folders = workspace.project_model.folders.clone();
-                let project_base = workspace
-                    .project_path()
-                    .and_then(Path::parent)
-                    .map(Path::to_owned);
-                let assets = workspace.assets.clone();
-                let catalog = workspace.catalog.clone();
-                let options = IndexOptions {
-                    cache_dir: if cfg!(test) {
-                        workspace.data_path().map(|p| p.join("Cache/Index"))
-                    } else {
-                        std::env::var_os("VELOCITY_CACHE_DIR").map(PathBuf::from)
-                    },
-                    ..index_options(settings)
-                };
-                let (tx, rx) = mpsc::channel();
-                self.loading = Some(rx);
-                let _ = std::thread::Builder::new()
-                    .name("velocity-project-start".into())
-                    .spawn(move || {
-                        let mut projects = Vec::new();
-                        let mut messages = Vec::new();
-                        // https://www.sublimetext.com/docs/projects.html#folders-key
-                        // Per-folder index arrays extend, not replace, global arrays.
-                        let local: std::collections::HashMap<_, _> = project_folders
-                            .into_iter()
-                            .filter_map(|f| {
-                                let path = project_base
-                                    .as_ref()
-                                    .map_or_else(|| f.path.clone(), |base| base.join(&f.path));
-                                Some((path.canonicalize().ok()?, f.extra))
-                            })
-                            .collect();
-                        for folder in folders {
-                            let root = folder.path.clone();
-                            let mut options = options.clone();
-                            if let Some(local) = local.get(&root) {
-                                for (key, patterns) in [
-                                    (
-                                        "index_include_patterns",
-                                        &mut options.index_include_patterns,
-                                    ),
-                                    (
-                                        "index_exclude_patterns",
-                                        &mut options.index_exclude_patterns,
-                                    ),
-                                ] {
-                                    patterns.extend(
-                                        local
-                                            .get(key)
-                                            .and_then(vel_config::Value::as_array)
-                                            .into_iter()
-                                            .flatten()
-                                            .filter_map(vel_config::Value::as_str)
-                                            .map(str::to_owned),
-                                    );
-                                }
-                            }
-                            match open_index(folder, &assets, options, &mut messages) {
-                                Ok(index) => {
-                                    let index = Arc::new(index);
-                                    let engine = catalog
-                                        .engine_for(Some(index.shared_index()), &mut messages);
-                                    projects.push(Project {
-                                        root,
-                                        index,
-                                        engine,
-                                    });
-                                }
-                                Err(e) => messages.push(e),
-                            }
-                        }
-                        let _ = tx.send((projects, messages));
-                    });
-            }
-            changed = true;
         }
-        if let Some((projects, messages)) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok())
-        {
-            self.loading = None;
-            self.projects = projects;
-            // Ready analysis can arrive before the new services. Publish those
-            // snapshots to the new consumers even if the buffer hasn't changed.
-            self.published.clear();
-            self.words.clear();
-            workspace.messages.extend(messages);
-            changed = true;
-        }
+
         let mut live = BTreeSet::new();
         let engines: Vec<_> = std::iter::once(workspace.catalog.engine.clone())
             .chain(self.projects.iter().map(|p| p.engine.clone()))
@@ -600,13 +884,14 @@ impl Intelligence {
         }
         if self.last_status.elapsed() >= Duration::from_millis(100) || changed {
             let before = self.percentage;
-            self.percentage = if self.loading.is_some() {
+            let pending_count = self.pending_loads.len();
+            self.percentage = if pending_count > 0 && self.projects.is_empty() {
                 Some(0)
             } else {
                 let states: Vec<_> = self.projects.iter().map(|p| p.index.status()).collect();
-                states.iter().any(|s| s.active).then(|| {
-                    (states.iter().map(|s| s.fraction()).sum::<f32>() / states.len().max(1) as f32
-                        * 100.) as u32
+                (pending_count > 0 || states.iter().any(|s| s.active)).then(|| {
+                    let denom = (states.len() + pending_count).max(1) as f32;
+                    (states.iter().map(|s| s.fraction()).sum::<f32>() / denom * 100.) as u32
                 })
             };
             changed |= before != self.percentage;
@@ -615,7 +900,7 @@ impl Intelligence {
         if changed {
             let mut status = self.status_source.lock().unwrap();
             status.indices = self.projects.iter().map(|p| p.index.clone()).collect();
-            status.loading = self.loading.is_some();
+            status.loading = self.is_loading();
             status.enabled = workspace.settings.bool("index_files", true);
         }
         changed
@@ -635,15 +920,33 @@ impl Intelligence {
     #[cfg(test)]
     pub(crate) fn defer_project_attachment(&mut self) -> impl FnOnce() + use<> {
         let projects = std::mem::take(&mut self.projects);
-        let (tx, rx) = mpsc::channel();
-        self.loading = Some(rx);
-        move || tx.send((projects, Vec::new())).unwrap()
+        let catalog_ptr = self.catalog_ptr.unwrap_or_default();
+        let mut deferred = Vec::with_capacity(projects.len());
+        {
+            let mut active = self.active_requests.lock().unwrap();
+            for project in projects {
+                let id = self.next_request_id;
+                self.next_request_id += 1;
+                active.insert(id);
+                self.pending_loads.push((id, project.key.clone()));
+                deferred.push((id, project));
+            }
+        }
+        let tx = self.opened_tx.clone();
+        move || {
+            for (request_id, project) in deferred {
+                tx.send(StartedProject {
+                    request_id,
+                    project: Some(project),
+                    catalog_ptr,
+                    messages: Vec::new(),
+                })
+                .unwrap();
+            }
+        }
     }
     pub fn busy(&self) -> bool {
-        self.loading.is_some()
-            || self.pending
-            || self.publication_pending
-            || self.percentage.is_some()
+        self.is_loading() || self.pending || self.publication_pending || self.percentage.is_some()
     }
     pub fn symbol_source(&self) -> Vec<(PathBuf, usize, usize, usize)> {
         self.projects
@@ -742,8 +1045,8 @@ pub(crate) fn index_options(settings: &vel_config::settings::Settings) -> IndexO
     let large = crate::large::rules(settings);
     IndexOptions {
         index_workers: settings.usize("index_workers", 0),
-        index_exclude_patterns: patterns(settings, "index_exclude_patterns"),
-        index_include_patterns: patterns(settings, "index_include_patterns"),
+        index_exclude_patterns: value_patterns(settings.get("index_exclude_patterns")),
+        index_include_patterns: value_patterns(settings.get("index_include_patterns")),
         index_exclude_gitignore: settings.bool("index_exclude_gitignore", true),
         index_skip_unknown_extensions: settings.bool("index_skip_unknown_extensions", true),
         max_file_size: settings.usize("index_max_file_size", 2 * 1024 * 1024) as u64,
@@ -753,9 +1056,8 @@ pub(crate) fn index_options(settings: &vel_config::settings::Settings) -> IndexO
     }
 }
 
-fn patterns(settings: &vel_config::settings::Settings, key: &str) -> Vec<String> {
-    settings
-        .get(key)
+fn value_patterns(value: Option<&vel_config::Value>) -> Vec<String> {
+    value
         .and_then(vel_config::Value::as_array)
         .into_iter()
         .flatten()

@@ -304,6 +304,11 @@ impl Translator {
         }
     }
 
+    /// Returns the currently installed catalog inventory, if any.
+    pub fn catalogs(&self) -> Option<&Catalogs> {
+        self.catalogs.as_deref()
+    }
+
     fn refresh_chain(&mut self) {
         self.chain = self
             .catalogs

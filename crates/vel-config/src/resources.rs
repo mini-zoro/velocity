@@ -96,7 +96,7 @@ impl SettingsDiagnostic {
 }
 
 /// Resource overlay. Add bundled resources, then installed/user data directories.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Resources {
     entries: BTreeMap<String, Resource>,
     ignored: BTreeSet<String>,

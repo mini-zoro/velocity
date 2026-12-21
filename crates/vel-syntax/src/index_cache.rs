@@ -8,6 +8,9 @@ use std::{
 };
 
 static CACHES: LazyLock<Mutex<Vec<Weak<IndexCache>>>> = LazyLock::new(Mutex::default);
+/// Short settle window after the last active index batch finishes before shared
+/// dynamic regex caches and allocator relief run, avoiding thrash across rapid batches.
+const INDEX_BATCH_SETTLE: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Default)]
 pub(crate) struct IndexCache(Mutex<State>);
@@ -31,19 +34,24 @@ impl Drop for IndexActivity {
         let mut state = self.cache.0.lock().unwrap();
         state.batches -= 1;
         let last_batch = state.batches == 0;
-        if last_batch
-            && state
+        if last_batch {
+            if state
                 .runtime
                 .as_ref()
                 .is_some_and(|r| Arc::strong_count(r) == 1)
-        {
-            let retired = state.runtime.take();
-            state.retired = true;
-            drop(state);
-            drop(retired);
-            // The usual idle pass can prune shared dynamic regexes and request
-            // allocator relief. Do not touch those caches on the index writer.
-            vel_regex::wake_idle_trim();
+            {
+                let retired = state.runtime.take();
+                state.retired = true;
+                drop(state);
+                drop(retired);
+                // Settle briefly before pruning shared dynamic regexes and
+                // requesting allocator relief. Do not touch those caches on the
+                // index writer.
+                vel_regex::wake_idle_trim_soon(INDEX_BATCH_SETTLE);
+            } else if state.runtime.is_some() || state.retired {
+                drop(state);
+                vel_regex::wake_idle_trim_soon(INDEX_BATCH_SETTLE);
+            }
         }
     }
 }
@@ -85,12 +93,24 @@ impl SyntaxSet {
 impl IndexCache {
     fn trim(&self, pressure: bool) -> (bool, bool) {
         let mut state = self.0.lock().unwrap();
+        if !pressure && state.batches != 0 {
+            let pending = state.runtime.is_some() || state.retired;
+            return (pending, false);
+        }
         let retired = std::mem::take(&mut state.retired);
         let Some(leased) = state.runtime.as_ref().map(|r| Arc::strong_count(r) > 1) else {
             return (false, retired);
         };
-        if leased || (!pressure && state.batches != 0) {
-            return (true, retired);
+        if leased {
+            if retired {
+                state.retired = true;
+            }
+            let retry_soon = !pressure && state.batches == 0;
+            drop(state);
+            if retry_soon {
+                vel_regex::wake_idle_trim_soon(INDEX_BATCH_SETTLE);
+            }
+            return (true, false);
         }
         let old = state.runtime.take();
         drop(state);

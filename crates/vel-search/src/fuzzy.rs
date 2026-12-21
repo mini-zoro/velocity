@@ -12,25 +12,111 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Bit-packed UTF-8 byte boundary flags. Labels up to 128 bytes live inline without
+/// a separate heap allocation or pointer indirection during candidate scans.
+#[derive(Clone, Debug)]
+enum Boundaries {
+    Inline([u64; 2]),
+    Heap(Box<[u64]>),
+}
+
+impl Default for Boundaries {
+    fn default() -> Self {
+        Self::Inline([0; 2])
+    }
+}
+
+impl Boundaries {
+    fn reset(&mut self, len: usize) {
+        let words = len.div_ceil(64);
+        if words <= 2 {
+            *self = Self::Inline([0; 2]);
+        } else {
+            match self {
+                Self::Heap(buf) if buf.len() == words => buf.fill(0),
+                _ => *self = Self::Heap(vec![0; words].into_boxed_slice()),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn set(&mut self, index: usize) {
+        let words = match self {
+            Self::Inline(words) => &mut words[..],
+            Self::Heap(words) => &mut words[..],
+        };
+        words[index >> 6] |= 1 << (index & 63);
+    }
+
+    #[inline(always)]
+    fn get(&self, index: usize) -> bool {
+        let words = match self {
+            Self::Inline(words) => &words[..],
+            Self::Heap(words) => &words[..],
+        };
+        (words[index >> 6] >> (index & 63)) & 1 != 0
+    }
+
+    #[inline(always)]
+    fn slice(&self, start: usize) -> BoundarySlice<'_> {
+        let words = match self {
+            Self::Inline(words) => &words[..],
+            Self::Heap(words) => &words[..],
+        };
+        BoundarySlice {
+            words,
+            offset: start,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BoundarySlice<'a> {
+    words: &'a [u64],
+    offset: usize,
+}
+
+impl<'a> BoundarySlice<'a> {
+    const EMPTY: Self = Self {
+        words: &[],
+        offset: 0,
+    };
+
+    #[inline(always)]
+    fn get(self, index: usize) -> bool {
+        let bit = self.offset + index;
+        (self.words[bit >> 6] >> (bit & 63)) & 1 != 0
+    }
+
+    #[inline(always)]
+    fn sub(self, start: usize) -> Self {
+        Self {
+            words: self.words,
+            offset: self.offset + start,
+        }
+    }
+}
+
 /// Prepared candidate; normalization and character masks are paid once at indexing time.
 #[derive(Clone, Debug)]
 pub struct Candidate {
     /// User-facing caption/path.
     pub label: String,
+    /// Folded text, or empty when `label` is already lowercase ASCII.
     lower: String,
-    name: usize,
-    stem_end: usize,
-    ascii: bool,
-    basename_key: usize,
-    prefix_key: usize,
-    label_name: usize,
+    directory: Option<Arc<AsciiDirectory>>,
+    boundaries: Boundaries,
     mask: u64,
     basename_mask: u64,
     directory_mask: u64,
-    directory: Option<Arc<AsciiDirectory>>,
-    boundaries: Vec<bool>,
     /// Monotonic use counter. Zero means never opened.
     pub recent: u64,
+    name: u32,
+    stem_end: u32,
+    label_name: u32,
+    basename_key: u32,
+    prefix_key: u32,
+    ascii: bool,
 }
 fn mask(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0, |m, &b| m | mask_bit(b))
@@ -42,10 +128,10 @@ fn mask_bit(byte: u8) -> u64 {
         _ => 36 + byte % 28,
     }
 }
-fn spelling_key(bytes: &[u8]) -> usize {
+fn spelling_key(bytes: &[u8]) -> u32 {
     bytes.iter().fold(0x811c9dc5_u32, |hash, &byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x01000193)
-    }) as usize
+    })
 }
 
 fn ascii_boundary(bytes: &[u8], at: usize) -> bool {
@@ -56,62 +142,136 @@ fn ascii_boundary(bytes: &[u8], at: usize) -> bool {
 impl Candidate {
     /// Prepares a path or command caption.
     pub fn new(label: impl Into<String>) -> Self {
+        let mut label = label.into();
+        label.shrink_to_fit();
         let mut item = Self {
-            label: String::new(),
+            label,
             lower: String::new(),
-            name: 0,
-            stem_end: 0,
-            ascii: true,
-            basename_key: 0,
-            prefix_key: 0,
-            label_name: 0,
+            directory: None,
+            boundaries: Boundaries::default(),
             mask: 0,
             basename_mask: 0,
             directory_mask: 0,
-            directory: None,
-            boundaries: Vec::new(),
             recent: 0,
+            name: 0,
+            stem_end: 0,
+            label_name: 0,
+            basename_key: 0,
+            prefix_key: 0,
+            ascii: true,
         };
-        item.prepare(&label.into());
+        item.prepare_in_place();
         item
     }
-    fn prepare(&mut self, label: &str) {
-        self.prepare_alignment(label);
-        self.basename_key = spelling_key(&label.as_bytes()[self.label_name..]);
-        self.prefix_key = spelling_key(&label.as_bytes()[..self.label_name]);
-        self.basename_mask = mask(&self.lower.as_bytes()[self.name..]);
-        self.directory_mask = mask(&self.lower.as_bytes()[..self.name]);
+
+    #[inline(always)]
+    fn lower(&self) -> &str {
+        if self.lower.is_empty() {
+            &self.label
+        } else {
+            &self.lower
+        }
+    }
+
+    #[inline(always)]
+    fn name(&self) -> usize {
+        self.name as usize
+    }
+
+    #[inline(always)]
+    fn stem_end(&self) -> usize {
+        self.stem_end as usize
+    }
+
+    #[inline(always)]
+    fn label_name(&self) -> usize {
+        self.label_name as usize
+    }
+
+    #[inline(always)]
+    fn basename_key(&self) -> usize {
+        self.basename_key as usize
+    }
+
+    #[inline(always)]
+    fn prefix_key(&self) -> usize {
+        self.prefix_key as usize
+    }
+
+    fn prepare_in_place(&mut self) {
+        self.refresh_alignment();
+        let label_name = self.label_name();
+        let name = self.name();
+        self.basename_key = spelling_key(&self.label.as_bytes()[label_name..]);
+        self.prefix_key = spelling_key(&self.label.as_bytes()[..label_name]);
+        let (basename_mask, directory_mask, lower_len) = {
+            let lower_bytes = self.lower().as_bytes();
+            (
+                mask(&lower_bytes[name..]),
+                mask(&lower_bytes[..name]),
+                lower_bytes.len(),
+            )
+        };
+        self.basename_mask = basename_mask;
+        self.directory_mask = directory_mask;
         self.mask = self.basename_mask | self.directory_mask;
-        self.directory = (self.ascii && self.name != 0 && self.lower.len() <= MAX_ALIGN)
+        self.directory = (self.ascii && name != 0 && lower_len <= MAX_ALIGN)
             .then(|| AsciiDirectory::prepare(self));
     }
 
     fn prepare_alignment(&mut self, label: &str) {
         self.label.clear();
         self.label.push_str(label);
+        self.refresh_alignment();
+    }
+
+    fn refresh_alignment(&mut self) {
         self.lower.clear();
-        self.ascii = label.is_ascii();
+        self.ascii = self.label.is_ascii();
         if self.ascii {
-            self.lower.push_str(label);
-            self.lower.make_ascii_lowercase();
+            if self.label.bytes().any(|b| b.is_ascii_uppercase()) {
+                self.lower.reserve_exact(self.label.len());
+                self.lower.push_str(&self.label);
+                self.lower.make_ascii_lowercase();
+            }
         } else {
             self.lower
-                .extend(label.chars().flat_map(char::to_lowercase));
+                .extend(self.label.chars().flat_map(char::to_lowercase));
         }
-        self.name = self.lower.rfind(['/', '\\']).map_or(0, |i| i + 1);
-        self.label_name = label.rfind(['/', '\\']).map_or(0, |i| i + 1);
-        self.stem_end = self.lower[self.name..]
-            .rfind('.')
-            .map_or(self.lower.len(), |p| self.name + p);
-        self.boundaries.clear();
-        self.boundaries.resize(self.lower.len(), false);
-        let mut offset = 0;
-        let mut previous = None::<char>;
-        for c in label.chars() {
-            self.boundaries[offset] = previous
-                .is_none_or(|p| !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()));
-            offset += c.to_lowercase().map(char::len_utf8).sum::<usize>();
-            previous = Some(c);
+        let label_name = self.label.rfind(['/', '\\']).map_or(0, |i| i + 1);
+        let (name, stem_end, lower_len) = {
+            let lower = self.lower();
+            let name = if self.ascii {
+                label_name
+            } else {
+                lower.rfind(['/', '\\']).map_or(0, |i| i + 1)
+            };
+            let stem_end = lower[name..].rfind('.').map_or(lower.len(), |p| name + p);
+            (name, stem_end, lower.len())
+        };
+        self.name = u32::try_from(name).expect("candidate name offset exceeds 4 GiB");
+        self.label_name = u32::try_from(label_name).expect("candidate label exceeds 4 GiB");
+        self.stem_end = u32::try_from(stem_end).expect("candidate stem exceeds 4 GiB");
+        self.boundaries.reset(lower_len);
+        if self.ascii {
+            let bytes = self.label.as_bytes();
+            for at in 0..bytes.len() {
+                if ascii_boundary(bytes, at) {
+                    self.boundaries.set(at);
+                }
+            }
+        } else {
+            let mut offset = 0;
+            let mut previous = None::<char>;
+            for c in self.label.chars() {
+                if previous
+                    .is_none_or(|p| !p.is_alphanumeric() || (p.is_lowercase() && c.is_uppercase()))
+                {
+                    self.boundaries.set(offset);
+                }
+                offset += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+                previous = Some(c);
+            }
         }
     }
 }
@@ -146,7 +306,7 @@ impl AsciiDirectory {
         thread_local! {
             static RECENT: RecentDirectories = RefCell::new(HashMap::new());
         }
-        let spelling = &item.label[..item.label_name];
+        let spelling = &item.label[..item.label_name()];
         RECENT.with_borrow_mut(|cache| {
             if let Some(pair) = cache.get(spelling).and_then(Weak::upgrade) {
                 return pair;
@@ -159,11 +319,9 @@ impl AsciiDirectory {
             let mut last_slash = None;
             let mut rows = [EndScore::EMPTY; 128];
             let mut seen = 0_u128;
-            for (at, (&byte, &boundary)) in item.lower.as_bytes()[..item.name]
-                .iter()
-                .zip(&item.boundaries)
-                .enumerate()
-            {
+            let boundaries = item.boundaries.slice(0);
+            for (at, &byte) in item.lower().as_bytes()[..item.name()].iter().enumerate() {
+                let boundary = boundaries.get(at);
                 let at = at as i32;
                 let bonus = if boundary || at == 0 { 32 } else { 0 };
                 if let Some(last) = last_slash {
@@ -205,8 +363,9 @@ impl AsciiDirectory {
         if item.basename_mask & mask_bit(byte) != 0 {
             // Only the true component start can immediately follow its slash.
             // For all later positions use the most favorable boundary bonus.
-            let start = item.lower.as_bytes().get(item.name) == Some(&byte);
-            let skipped = item.name - self.last_slash - 1 + usize::from(!start);
+            let name = item.name();
+            let start = item.lower().as_bytes().get(name) == Some(&byte);
+            let skipped = name - self.last_slash - 1 + usize::from(!start);
             let edge = if skipped == 0 {
                 58
             } else {
@@ -221,14 +380,14 @@ impl AsciiDirectory {
 fn best_alignment<T: Eq>(
     hay: &[T],
     needle: &[T],
-    boundaries: &[bool],
+    boundaries: BoundarySlice<'_>,
     start: usize,
     end: usize,
     mut positions: Option<&mut Vec<usize>>,
     refine: bool,
 ) -> Option<i32> {
     let hay = &hay[start..end];
-    let boundaries = &boundaries[start..end];
+    let boundaries = boundaries.sub(start);
     if needle.len() > hay.len() {
         return None;
     }
@@ -240,12 +399,13 @@ fn best_alignment<T: Eq>(
     }
     if let [ch] = needle {
         let first = hay.iter().position(|v| v == ch)?;
+        let first_boundary = boundaries.get(first);
         let mut best = first;
-        let mut score = 20 + i32::from(boundaries[first]) * 32 - first as i32 * 2;
-        if refine && !boundaries[first] {
+        let mut score = 20 + i32::from(first_boundary) * 32 - first as i32 * 2;
+        if refine && !first_boundary {
             // A boundary can beat the first occurrence only within 15 cells.
-            if let Some(next) =
-                (first + 1..(first + 16).min(hay.len())).find(|&i| boundaries[i] && hay[i] == *ch)
+            if let Some(next) = (first + 1..(first + 16).min(hay.len()))
+                .find(|&i| boundaries.get(i) && hay[i] == *ch)
             {
                 best = next;
                 score = 52 - next as i32 * 2;
@@ -283,11 +443,11 @@ fn best_alignment<T: Eq>(
         };
         greedy += 20
             + if i == 0 {
-                i32::from(boundaries[at]) * 32 - at as i32 * 2
+                i32::from(boundaries.get(at)) * 32 - at as i32 * 2
             } else if first == at {
                 38
             } else {
-                i32::from(boundaries[at]) * 32 - (at - first) as i32
+                i32::from(boundaries.get(at)) * 32 - (at - first) as i32
             };
         if fallback && let Some(out) = positions.as_deref_mut() {
             out.push(at + start);
@@ -317,7 +477,7 @@ fn best_alignment<T: Eq>(
             .map(|j| j + at)
         {
             at = j + 1;
-            let boundary = i32::from(j == 0 || boundaries[j]) * 32;
+            let boundary = i32::from(j == 0 || boundaries.get(j)) * 32;
             if i == 0 {
                 next.push((j, 20 + boundary - j as i32 * 2));
                 continue;
@@ -385,33 +545,39 @@ fn score_term(
     mut out: Option<&mut Vec<usize>>,
     refine: bool,
 ) -> Option<i64> {
-    let bytes = item.lower.as_bytes();
+    let lower = item.lower();
+    let bytes = lower.as_bytes();
+    let name_offset = item.name();
+    let stem_end = item.stem_end();
     let mut align = |start, end| {
         if item.ascii && term.is_ascii() {
             return best_alignment(
                 bytes,
                 term.as_bytes(),
-                &item.boundaries,
+                item.boundaries.slice(0),
                 start,
                 end,
                 out.as_deref_mut(),
                 refine,
             );
         }
-        let hay: Vec<_> = item.lower.char_indices().collect();
+        let hay: Vec<_> = lower.char_indices().collect();
         let needle: Vec<_> = term.chars().collect();
         let char_start = hay.partition_point(|&(byte, _)| byte < start);
         let char_end = hay.partition_point(|&(byte, _)| byte < end);
-        let boundaries: Vec<_> = hay
-            .iter()
-            .map(|(offset, _)| item.boundaries[*offset])
-            .collect();
+        let mut char_boundaries = Boundaries::default();
+        char_boundaries.reset(hay.len());
+        for (char_idx, &(offset, _)) in hay.iter().enumerate() {
+            if item.boundaries.get(offset) {
+                char_boundaries.set(char_idx);
+            }
+        }
         let chars: Vec<_> = hay.iter().map(|&(_, ch)| ch).collect();
         let mut positions = Vec::new();
         let score = best_alignment(
             &chars,
             &needle,
-            &boundaries,
+            char_boundaries.slice(0),
             char_start,
             char_end,
             out.is_some().then_some(&mut positions),
@@ -432,12 +598,12 @@ fn score_term(
         }
         Some(score)
     };
-    let score = align(item.name, item.stem_end)
+    let score = align(name_offset, stem_end)
         .map(|s| s + 700)
-        .or_else(|| align(item.name, bytes.len()).map(|s| s + 500))
+        .or_else(|| align(name_offset, bytes.len()).map(|s| s + 500))
         .or_else(|| path_tier.then(|| align(0, bytes.len())).flatten())?;
-    let name = &item.lower[item.name..];
-    let stem = &item.lower[item.name..item.stem_end];
+    let name = &lower[name_offset..];
+    let stem = &lower[name_offset..stem_end];
     let exact = if name == term {
         1000
     } else if stem == term {
@@ -463,7 +629,12 @@ struct Greedy {
     first_bonus: i32,
 }
 impl Greedy {
-    fn advance<const FOLD: bool>(&mut self, bytes: &[u8], boundaries: &[bool], needle: &[u8]) {
+    fn advance<const FOLD: bool>(
+        &mut self,
+        bytes: &[u8],
+        boundaries: BoundarySlice<'_>,
+        needle: &[u8],
+    ) {
         while let Some(&ch) = needle.get(self.matched) {
             let Some(gap) = bytes[self.end..].iter().position(|&byte| {
                 (if FOLD {
@@ -479,14 +650,14 @@ impl Greedy {
     }
 
     #[inline]
-    fn push<const FOLD: bool>(&mut self, bytes: &[u8], boundaries: &[bool], at: usize) {
+    fn push<const FOLD: bool>(&mut self, bytes: &[u8], boundaries: BoundarySlice<'_>, at: usize) {
         let gap = (at - self.end) as i32;
         let bonus = || {
             if at == 0
                 || if FOLD {
                     ascii_boundary(bytes, at)
                 } else {
-                    boundaries[at]
+                    boundaries.get(at)
                 }
             {
                 32
@@ -566,11 +737,12 @@ impl Bound {
 }
 
 fn coarse_basename(item: &Candidate, needle: &[u8]) -> Option<Bound> {
-    let name = &item.lower.as_bytes()[item.name..];
+    let name_offset = item.name();
+    let name = &item.lower().as_bytes()[name_offset..];
     if name.len() < needle.len() {
         return None;
     }
-    let stem_end = item.stem_end - item.name;
+    let stem_end = item.stem_end() - name_offset;
     if let [ch] = needle {
         let at = name.iter().position(|byte| byte == ch)?;
         let score = if at < stem_end { 700 } else { 500 } + 52 - 2 * at as i64;
@@ -583,7 +755,7 @@ fn coarse_basename(item: &Candidate, needle: &[u8]) -> Option<Bound> {
                 0
             };
             Bound::exact(score + 150 + exact)
-        } else if item.boundaries[item.name + at] {
+        } else if item.boundaries.get(name_offset + at) {
             Bound::exact(score)
         } else {
             Bound::new(score - 2, false)
@@ -603,7 +775,7 @@ fn coarse_basename(item: &Candidate, needle: &[u8]) -> Option<Bound> {
         ));
     }
     let mut matched = Greedy::default();
-    matched.advance::<false>(name, &item.boundaries[item.name..], needle);
+    matched.advance::<false>(name, item.boundaries.slice(name_offset), needle);
     if matched.matched != needle.len() {
         return None;
     }
@@ -634,17 +806,19 @@ fn coarse_path_end<'a>(
     term: usize,
     cache: &mut PrefixCache<'a>,
 ) -> Option<(Bound, usize)> {
-    if item.name == 0 {
+    let name_offset = item.name();
+    if name_offset == 0 {
         return None;
     }
-    let name = &item.lower[..item.name];
-    let spelling = &item.label[..item.label_name];
-    let slot = &mut cache[(item.prefix_key ^ term.wrapping_mul(101)) % 256];
+    let lower = item.lower();
+    let name = &lower[..name_offset];
+    let spelling = &item.label[..item.label_name()];
+    let slot = &mut cache[(item.prefix_key() ^ term.wrapping_mul(101)) % 256];
     let mut matched = match *slot {
         Some((prefix, key, state)) if key == term && prefix == spelling => state,
         _ => {
             let mut state = Greedy::default();
-            state.advance::<false>(name.as_bytes(), &item.boundaries[..item.name], needle);
+            state.advance::<false>(name.as_bytes(), item.boundaries.slice(0), needle);
             *slot = Some((spelling, term, state));
             state
         }
@@ -656,13 +830,14 @@ fn coarse_path_end<'a>(
         }
         // Resume at the first unscanned byte, but measure a gap from the last
         // hit, which can be in the prefix. This is exactly the uncached scan.
-        let bytes = item.lower.as_bytes();
+        let bytes = lower.as_bytes();
         let &ch = &needle[matched.matched];
-        let first = bytes[item.name..].iter().position(|&byte| byte == ch)? + item.name;
-        matched.push::<false>(bytes, &item.boundaries, first);
-        matched.advance::<false>(bytes, &item.boundaries, needle);
+        let first = bytes[name_offset..].iter().position(|&byte| byte == ch)? + name_offset;
+        let all_boundaries = item.boundaries.slice(0);
+        matched.push::<false>(bytes, all_boundaries, first);
+        matched.advance::<false>(bytes, all_boundaries, needle);
     }
-    (matched.matched == needle.len()).then(|| (matched.bound(item.lower.len()), matched.end))
+    (matched.matched == needle.len()).then(|| (matched.bound(lower.len()), matched.end))
 }
 
 #[derive(Debug)]
@@ -738,10 +913,16 @@ impl EndScore {
     }
 }
 
-fn pair_score<T: Eq>(bytes: &[T], boundaries: &[bool], first: &T, second: &T) -> Option<i32> {
+fn pair_score<T: Eq>(
+    bytes: &[T],
+    boundaries: BoundarySlice<'_>,
+    first: &T,
+    second: &T,
+) -> Option<i32> {
     let mut row = EndScore::EMPTY;
     let mut best = MISSING;
-    for (j, (byte, &boundary)) in bytes.iter().zip(boundaries).enumerate() {
+    for (j, byte) in bytes.iter().enumerate() {
+        let boundary = boundaries.get(j);
         let at = j as i32;
         let bonus = if boundary || at == 0 { 32 } else { 0 };
         if byte == second {
@@ -773,7 +954,13 @@ impl<const N: usize> AlignmentState<N> {
         }
     }
 
-    fn advance(&mut self, term: &AsciiTerm, bytes: &[u8], boundaries: &[bool], start: usize) {
+    fn advance(
+        &mut self,
+        term: &AsciiTerm,
+        bytes: &[u8],
+        boundaries: BoundarySlice<'_>,
+        start: usize,
+    ) {
         self.walk::<false>(term, bytes, boundaries, start);
     }
 
@@ -781,7 +968,7 @@ impl<const N: usize> AlignmentState<N> {
         &mut self,
         term: &AsciiTerm,
         bytes: &[u8],
-        boundaries: &[bool],
+        boundaries: BoundarySlice<'_>,
         start: usize,
     ) {
         let rows_usable = if start == 0 {
@@ -805,7 +992,7 @@ impl<const N: usize> AlignmentState<N> {
             let boundary = if FOLD {
                 ascii_boundary(bytes, offset)
             } else {
-                boundaries[offset]
+                boundaries.get(offset)
             };
             let bonus = if boundary || at == 0 { 32 } else { 0 };
             self.visit(term.len, rows, at, bonus);
@@ -870,7 +1057,7 @@ impl<'a, T> PathCache<'a, T> {
         if self.slots.is_empty() {
             self.slots.resize_with(4096, || None);
         }
-        let slot = &mut self.slots[(item.prefix_key ^ (item.prefix_key >> 13)) & 4095];
+        let slot = &mut self.slots[(item.prefix_key() ^ (item.prefix_key() >> 13)) & 4095];
         if !slot
             .as_ref()
             .is_some_and(|(key, _)| std::ptr::eq(*key, directory))
@@ -917,8 +1104,8 @@ impl<'a> ShortPathCache<'a> {
             // Compute outside the lock. Shards can duplicate a miss but
             // never block each other on an alignment.
             let mut state = AlignmentState::new();
-            let bytes = &item.lower.as_bytes()[..item.name];
-            state.advance(term, bytes, &item.boundaries[..item.name], 0);
+            let bytes = &item.lower().as_bytes()[..item.name()];
+            state.advance(term, bytes, item.boundaries.slice(0), 0);
             let matched = state.rows[..term.len]
                 .iter()
                 .rposition(|row| row.score != MISSING)
@@ -940,7 +1127,8 @@ impl<'a> ShortPathCache<'a> {
         if matched < term.first_suffix_row {
             return None;
         }
-        let name = &item.lower.as_bytes()[item.name..];
+        let name_offset = item.name();
+        let name = &item.lower().as_bytes()[name_offset..];
         let mut lower = state.complete;
         if let Some(tail) = term.tails.get(matched) {
             if item.basename_mask & tail != *tail {
@@ -965,7 +1153,7 @@ impl<'a> ShortPathCache<'a> {
             // that byte matches. Later starts can earn at most a boundary
             // bonus and incur at least one more skipped byte.
             let at_start = name.first() == Some(&needle[row]);
-            let at = item.name as i32 + i32::from(!at_start);
+            let at = name_offset as i32 + i32::from(!at_start);
             let score = state.rows[row - 1].extend(at, 32);
             if score != MISSING {
                 let score = score + 20 + 58 * (term.len - row - 1) as i32;
@@ -984,11 +1172,12 @@ impl<'a> ShortPathCache<'a> {
             rows: prefix.rows,
             complete: prefix.complete,
         };
+        let name_offset = item.name();
         state.advance(
             term,
-            &item.lower.as_bytes()[item.name..],
-            &item.boundaries[item.name..],
-            item.name,
+            &item.lower().as_bytes()[name_offset..],
+            item.boundaries.slice(name_offset),
+            name_offset,
         );
         (state.complete != MISSING).then_some(i64::from(state.complete))
     }
@@ -1050,8 +1239,9 @@ impl<'a> RefineCache<'a> {
         term_index: usize,
         cutoff: i64,
     ) -> Option<i64> {
-        let bytes = item.lower.as_bytes();
-        if item.name == 0 {
+        let bytes = item.lower().as_bytes();
+        let name_offset = item.name();
+        if name_offset == 0 {
             return None;
         }
         if bytes.len() > MAX_ALIGN || query.len > 64 {
@@ -1060,15 +1250,15 @@ impl<'a> RefineCache<'a> {
         if self.directories.is_empty() {
             self.directories.resize_with(256, || None);
         }
-        let slot = &mut self.directories[(item.prefix_key ^ term_index.wrapping_mul(101)) % 256];
-        let spelling = &item.label[..item.label_name];
+        let slot = &mut self.directories[(item.prefix_key() ^ term_index.wrapping_mul(101)) % 256];
+        let spelling = &item.label[..item.label_name()];
         if !slot
             .as_ref()
             .is_some_and(|entry| entry.spelling == spelling && entry.term == term_index)
         {
             let mut state = AlignmentState::new();
-            state.advance(query, &bytes[..item.name], &item.boundaries[..item.name], 0);
-            let upper = state.path_upper(query, item.name);
+            state.advance(query, &bytes[..name_offset], item.boundaries.slice(0), 0);
+            let upper = state.path_upper(query, name_offset);
             let matched = state.rows[..query.len]
                 .iter()
                 .rposition(|r| r.score != MISSING)
@@ -1099,9 +1289,9 @@ impl<'a> RefineCache<'a> {
         self.scratch.complete = entry.state.complete;
         self.scratch.advance(
             query,
-            &bytes[item.name..],
-            &item.boundaries[item.name..],
-            item.name,
+            &bytes[name_offset..],
+            item.boundaries.slice(name_offset),
+            name_offset,
         );
         (self.scratch.complete != MISSING).then_some(i64::from(self.scratch.complete))
     }
@@ -1273,13 +1463,13 @@ fn plain_name_alignment(bytes: &[u8], needle: &[u8], term: &AsciiTerm) -> Option
         return Some(next.map_or(20 - 2 * first as i64, |at| 52 - 2 * at as i64));
     }
     let mut state = AlignmentState::<64>::new();
-    state.walk::<true>(term, bytes, &[], 0);
+    state.walk::<true>(term, bytes, BoundarySlice::EMPTY, 0);
     (state.complete != MISSING).then_some(i64::from(state.complete))
 }
 
 fn plain_name_bound(bytes: &[u8], needle: &[u8]) -> Option<Bound> {
     let mut matched = Greedy::default();
-    matched.advance::<true>(bytes, &[], needle);
+    matched.advance::<true>(bytes, BoundarySlice::EMPTY, needle);
     (matched.matched == needle.len()).then(|| {
         let prefix = if matched.end == needle.len() { 150 } else { 0 };
         let exact = if bytes.len() == needle.len() { 1000 } else { 0 };
@@ -1306,7 +1496,7 @@ fn score_terms<'a>(
     Some(
         score
             - if matches {
-                length_penalty(item.lower.len())
+                length_penalty(item.lower().len())
             } else {
                 0
             },
@@ -1357,7 +1547,7 @@ impl Row {
     fn extend_witness(self, item: &Candidate, appended: Option<&[u8]>) -> Option<(Bound, usize)> {
         let bytes = appended?;
         let end = usize::from(self.path_end);
-        if end == 0 || !item.lower.as_bytes()[end..].starts_with(bytes) {
+        if end == 0 || !item.lower().as_bytes()[end..].starts_with(bytes) {
             return None;
         }
         // The old optimal alignment plus adjacent bytes attains the
@@ -1453,13 +1643,13 @@ fn scan_ascii_path<'a>(
             let floor = floor.load(Ordering::Relaxed);
             cutoff.max((floor >> 32, Reverse(!floor as u32 as usize)))
         });
-        let penalty = length_penalty(item.lower.len());
+        let penalty = length_penalty(item.lower().len());
         let bonus = if newest == 0 && recent.is_empty() {
             -penalty
         } else {
             recency(item, recent, i, newest) - penalty
         };
-        let bounded = item.ascii && item.lower.len() <= MAX_ALIGN;
+        let bounded = item.ascii && item.lower().len() <= MAX_ALIGN;
         let mut prior = row.extended_bound(source.appended);
         if slash_prefix
             && !slash_pair
@@ -1744,8 +1934,8 @@ impl Matcher {
                 // Repeated basenames are common in multi-root projects. The
                 // basename tiers only depend on that spelling, not the path.
                 let base = if item.basename_mask & required == required {
-                    let name = &item.label[item.label_name..];
-                    let slot = &mut basename_cache[item.basename_key % 256];
+                    let name = &item.label[item.label_name()..];
+                    let slot = &mut basename_cache[item.basename_key() % 256];
                     match *slot {
                         Some((label, base)) if label == name => base,
                         _ => {
@@ -1769,7 +1959,7 @@ impl Matcher {
                     }
                     if dominant < limit {
                         let m = needles[0].0.len() as i64;
-                        let n = (item.lower.len() - item.name) as i64;
+                        let n = (item.lower().len() - item.name()) as i64;
                         // Any matching basename earns at least 500 tier
                         // points and 20 per byte. Leading and interior
                         // skips together cost at most 2*(n-m). An entire
@@ -1809,16 +1999,16 @@ impl Matcher {
                         )
                     }
                 })
-                .map(|score| score.bonus(-length_penalty(item.lower.len())))
+                .map(|score| score.bonus(-length_penalty(item.lower().len())))
             };
             if let Some(mut score) = score {
                 let mut next = Row::new(i);
                 if path_query
                     && item.ascii
-                    && item.lower.len() <= MAX_ALIGN
+                    && item.lower().len() <= MAX_ALIGN
                     && needles[0].0.len() <= 64
                 {
-                    let penalty = length_penalty(item.lower.len());
+                    let penalty = length_penalty(item.lower().len());
                     score = score.bonus(penalty);
                     // Any alignment of the extension contains an alignment
                     // of the old query and gains at most 58 per appended byte.
@@ -1848,7 +2038,7 @@ impl Matcher {
                     &mut prefix_cache,
                 ) {
                     candidates.push(Row::new(index));
-                    matches.push((index, score.bonus(-length_penalty(item.lower.len()))));
+                    matches.push((index, score.bonus(-length_penalty(item.lower().len()))));
                 }
             }
             deferred.clear();
@@ -1884,7 +2074,7 @@ impl Matcher {
             if bound.is_exact() {
                 return Some(bound.upper());
             }
-            let bonus = recency(item, recent, index, newest) - length_penalty(item.lower.len());
+            let bonus = recency(item, recent, index, newest) - length_penalty(item.lower().len());
             if let [term] = terms.as_slice() {
                 return alignments
                     .score(
@@ -2319,9 +2509,9 @@ mod tests {
         for n in 0..1000 {
             let label = &items[next(items.len())];
             let text = if n % 5 < 3 {
-                &label.lower[label.name..]
+                &label.lower()[label.name()..]
             } else {
-                &label.lower
+                label.lower()
             };
             let letters: Vec<_> = text.chars().collect();
             let start = next(letters.len());
@@ -2446,6 +2636,34 @@ mod tests {
             }
             assert!(Instant::now() < until);
             thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn compact_candidate_omits_lowercase_ascii_copy_inlines_boundaries_and_handles_long_labels() {
+        let lower_ascii = Candidate::new("crates/vel-search/src/project.rs");
+        assert_eq!(lower_ascii.lower.capacity(), 0);
+        assert!(matches!(lower_ascii.boundaries, Boundaries::Inline(_)));
+        assert!(size_of::<Candidate>() <= 136);
+
+        let mixed_ascii = Candidate::new("crates/vel-search/src/MapReader.rs");
+        assert!(mixed_ascii.lower.capacity() > 0);
+        assert!(matches!(mixed_ascii.boundaries, Boundaries::Inline(_)));
+
+        let long_path = format!("{}/DeepTargetFile.rs", "nested_module/".repeat(12));
+        assert!(long_path.len() > 128);
+        let long_item = Candidate::new(long_path);
+        assert!(matches!(long_item.boundaries, Boundaries::Heap(_)));
+        let unicode_long = Candidate::new(format!("{}ÉditionSpéciale.rs", "dossier_é/".repeat(14)));
+
+        let items = [lower_ascii, mixed_ascii, long_item, unicode_long];
+        let mut matcher = Matcher::default();
+        for query in ["proj", "mr", "dtf", "nested/deep", "édsp", "dossier/éd"] {
+            assert_eq!(
+                matcher.rank(&items, query, 10),
+                full_dp(&items, query, 10),
+                "{query}"
+            );
         }
     }
 }

@@ -1,14 +1,95 @@
 use crate::{FileAnalysis, Index};
+use bincode::Options as _;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, Write},
+    io::{self, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
 const MAGIC: &[u8] = b"VELIDX06";
 const HEADER: u64 = 8;
+const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+const IO_BUFFER_BYTES: usize = 64 * 1024;
+
+fn bincode_options(limit: u64) -> impl bincode::Options {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(limit)
+}
+
+#[derive(Default)]
+struct HashCounter {
+    hasher: blake3::Hasher,
+    len: u64,
+}
+
+impl Write for HashCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.hasher.update(buf);
+        self.len += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ChunkWriter<'a> {
+    file: &'a mut File,
+    buf: &'a mut Vec<u8>,
+}
+
+impl ChunkWriter<'_> {
+    fn flush_buf(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.file.write_all(self.buf)?;
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+
+impl Write for ChunkWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() <= IO_BUFFER_BYTES.saturating_sub(self.buf.len()) {
+            self.buf.extend_from_slice(data);
+            return Ok(data.len());
+        }
+        self.flush_buf()?;
+        if data.len() >= IO_BUFFER_BYTES {
+            self.file.write_all(data)?;
+        } else {
+            self.buf.extend_from_slice(data);
+        }
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buf()
+    }
+}
+
+struct FrameReader<'a, R> {
+    inner: &'a mut R,
+    remaining: usize,
+    hasher: blake3::Hasher,
+}
+
+impl<R: Read> Read for FrameReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let limit = buf.len().min(self.remaining);
+        let read = self.inner.read(&mut buf[..limit])?;
+        self.remaining -= read;
+        self.hasher.update(&buf[..read]);
+        Ok(read)
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Stamp {
     pub(crate) len: u64,
@@ -48,6 +129,7 @@ pub(crate) struct Journal {
     end: u64,
     live: u64,
     frames: HashMap<PathBuf, (u64, u64)>,
+    scratch: Vec<u8>,
     failed: Option<String>,
 }
 impl Journal {
@@ -87,6 +169,7 @@ impl Journal {
         let mut frames = HashMap::new();
         let mut valid = HEADER;
         let mut live = HEADER;
+        let file_len = file.metadata().map_or(u64::MAX, |m| m.len());
         let mut magic = [0; 8];
         if file.read_exact(&mut magic).is_err() || magic != MAGIC {
             if writable {
@@ -95,6 +178,7 @@ impl Journal {
                 file.write_all(MAGIC)?;
             }
         } else {
+            let mut reader = BufReader::with_capacity(IO_BUFFER_BYTES, &mut file);
             loop {
                 if cancelled.load(Ordering::Acquire) {
                     return Err(io::Error::new(
@@ -103,28 +187,31 @@ impl Journal {
                     ));
                 }
                 let mut len = [0; 4];
-                if file.read_exact(&mut len).is_err() {
+                if reader.read_exact(&mut len).is_err() {
                     break;
                 }
                 let len = u32::from_le_bytes(len) as usize;
-                if len > 64 * 1024 * 1024 {
+                let size = 36 + len as u64;
+                if len > MAX_RECORD_BYTES || valid.saturating_add(size) > file_len {
                     break;
                 }
                 let mut checksum = [0; 32];
-                if file.read_exact(&mut checksum).is_err() {
+                if reader.read_exact(&mut checksum).is_err() {
                     break;
                 }
-                let mut bytes = vec![0; len];
-                if file.read_exact(&mut bytes).is_err()
-                    || blake3::hash(&bytes).as_bytes() != &checksum
-                {
-                    break;
-                }
-                let record: Record<PathBuf, FileAnalysis> = match bincode::deserialize(&bytes) {
-                    Ok(record) => record,
-                    Err(_) => break,
+                let mut frame = FrameReader {
+                    inner: &mut reader,
+                    remaining: len,
+                    hasher: blake3::Hasher::new(),
                 };
-                let size = 36 + len as u64;
+                let record: Record<PathBuf, FileAnalysis> =
+                    match bincode_options(len as u64).deserialize_from(&mut frame) {
+                        Ok(record) if frame.remaining == 0 => record,
+                        _ => break,
+                    };
+                if frame.hasher.finalize().as_bytes() != &checksum {
+                    break;
+                }
                 if let Some((_, size)) = frames.remove(&record.path) {
                     live -= size;
                 }
@@ -154,6 +241,7 @@ impl Journal {
                 end: valid,
                 live,
                 frames,
+                scratch: Vec::new(),
                 failed: None,
             },
             stamps,
@@ -172,21 +260,42 @@ impl Journal {
         if let Some(error) = &self.failed {
             return Err(io::Error::other(error.clone()));
         }
-        let bytes = bincode::serialize(&Record {
+        let record = Record {
             path: &path,
             stamp,
             analysis,
-        })
-        .map_err(io::Error::other)?;
-        let len: u32 = bytes.len().try_into().map_err(io::Error::other)?;
-        if bytes.len() > 64 * 1024 * 1024 {
-            return Err(io::Error::other("index cache record exceeds 64 MiB"));
+        };
+        let mut counter = HashCounter::default();
+        bincode_options(MAX_RECORD_BYTES as u64)
+            .serialize_into(&mut counter, &record)
+            .map_err(|error| match *error {
+                bincode::ErrorKind::SizeLimit => {
+                    io::Error::other("index cache record exceeds 64 MiB")
+                }
+                other => io::Error::other(other),
+            })?;
+        let len: u32 = counter.len.try_into().map_err(io::Error::other)?;
+        let checksum = counter.hasher.finalize();
+        self.scratch.clear();
+        if self.scratch.capacity() < IO_BUFFER_BYTES {
+            self.scratch.reserve(IO_BUFFER_BYTES - self.scratch.len());
         }
         let written = (|| {
-            self.file.write_all(&len.to_le_bytes())?;
-            self.file.write_all(blake3::hash(&bytes).as_bytes())?;
-            self.file.write_all(&bytes)
+            let mut writer = ChunkWriter {
+                file: &mut self.file,
+                buf: &mut self.scratch,
+            };
+            writer.write_all(&len.to_le_bytes())?;
+            writer.write_all(checksum.as_bytes())?;
+            bincode_options(MAX_RECORD_BYTES as u64)
+                .serialize_into(&mut writer, &record)
+                .map_err(|error| match *error {
+                    bincode::ErrorKind::Io(io_error) => io_error,
+                    other => io::Error::other(other),
+                })?;
+            writer.flush_buf()
         })();
+        self.scratch.clear();
         if let Err(error) = &written {
             self.failed = Some(error.to_string());
         } else {
@@ -201,6 +310,9 @@ impl Journal {
             self.end += size;
         }
         written
+    }
+    pub(crate) fn release_scratch(&mut self) {
+        self.scratch = Vec::new();
     }
     pub(crate) fn compact(&mut self, cancelled: &AtomicBool) -> io::Result<()> {
         #[cfg(any(unix, windows))]
@@ -356,5 +468,118 @@ mod tests {
         drop(journal);
         let (_, stamps) = Journal::open(&journal_path, &mut index, &stop).unwrap();
         assert_eq!(stamps[&source].modified, 199);
+    }
+
+    #[test]
+    fn streaming_append_and_replay_round_trip_large_records_and_truncate_corrupt_tails() {
+        use crate::{IndexedSymbol, SymbolKind, WordStatistics};
+        let dir = tempfile::tempdir().unwrap();
+        let journal_path = dir.path().join("streaming.v6");
+        let stop = AtomicBool::new(false);
+        let mut index = Index::new();
+        let (mut journal, _) = Journal::open(&journal_path, &mut index, &stop).unwrap();
+
+        // Build an analysis payload larger than IO_BUFFER_BYTES (64 KiB) so both
+        // multi-chunk streaming serialization and streaming replay are exercised.
+        let mut text = String::new();
+        let mut symbols = Vec::new();
+        for i in 0..4_000u32 {
+            let name = format!("symbol_entry_{i:04}");
+            text.push_str(&format!("fn {name}(arg_{i}) {{ call_{i}!({name}); }}\n"));
+            symbols.push(IndexedSymbol {
+                name,
+                row: i,
+                column: 3,
+                range: i * 10..i * 10 + 8,
+                kind: SymbolKind::Function,
+                definition: true,
+                reference: i % 2 == 0,
+            });
+        }
+        let large_analysis = FileAnalysis {
+            symbols,
+            words: WordStatistics::from_text(&text),
+        };
+        let file_a = dir.path().join("large.rs");
+        let file_b = dir.path().join("small.rs");
+        let stamp_a = Stamp {
+            len: text.len() as u64,
+            modified: 42,
+        };
+        let stamp_b = Stamp {
+            len: 16,
+            modified: 99,
+        };
+        let small_analysis = FileAnalysis {
+            symbols: Vec::new(),
+            words: WordStatistics::from_text("alpha beta gamma!(delta)"),
+        };
+
+        // Verify wire compatibility with standard bincode::serialize.
+        let expected_wire = bincode::serialize(&Record {
+            path: &file_a,
+            stamp: Some(stamp_a),
+            analysis: Some(&large_analysis),
+        })
+        .unwrap();
+        assert!(expected_wire.len() > IO_BUFFER_BYTES * 2);
+
+        journal
+            .append(file_a.clone(), Some(stamp_a), Some(&large_analysis))
+            .unwrap();
+        assert!(journal.scratch.capacity() <= IO_BUFFER_BYTES);
+        journal
+            .append(file_b.clone(), Some(stamp_b), Some(&small_analysis))
+            .unwrap();
+        journal.release_scratch();
+        assert_eq!(journal.scratch.capacity(), 0);
+        journal.flush().unwrap();
+        let valid_bytes = std::fs::read(&journal_path).unwrap();
+        assert_eq!(
+            &valid_bytes[8 + 36..8 + 36 + expected_wire.len()],
+            expected_wire.as_slice()
+        );
+        drop(journal);
+
+        // 1. Corrupt checksum in a trailing frame is discarded and truncated on open.
+        let mut bad_checksum = valid_bytes.clone();
+        bad_checksum.extend_from_slice(&(12u32).to_le_bytes());
+        bad_checksum.extend_from_slice(&[0xAB; 32]);
+        bad_checksum.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        std::fs::write(&journal_path, &bad_checksum).unwrap();
+        let mut replayed = Index::new();
+        let (journal, stamps) = Journal::open(&journal_path, &mut replayed, &stop).unwrap();
+        drop(journal);
+        assert_eq!(
+            std::fs::metadata(&journal_path).unwrap().len(),
+            valid_bytes.len() as u64
+        );
+        assert_eq!(stamps.get(&file_a), Some(&stamp_a));
+        assert_eq!(stamps.get(&file_b), Some(&stamp_b));
+        assert_eq!(replayed.lookup_definition("symbol_entry_3999").len(), 1);
+        assert_eq!(replayed.word_count("alpha"), 1);
+        assert_eq!(replayed.sequence_count(&["alpha", "beta", "gamma"]), 1);
+
+        // 2. Truncated frame claiming a huge length within 64 MiB is rejected immediately.
+        let mut truncated_huge = valid_bytes.clone();
+        truncated_huge.extend_from_slice(&(32 * 1024 * 1024u32).to_le_bytes());
+        truncated_huge.extend_from_slice(&[0; 32]);
+        truncated_huge.extend_from_slice(&(50_000_000u64).to_le_bytes());
+        std::fs::write(&journal_path, &truncated_huge).unwrap();
+        let mut replayed_2 = Index::new();
+        let (mut journal, stamps_2) = Journal::open(&journal_path, &mut replayed_2, &stop).unwrap();
+        assert_eq!(stamps_2.len(), 2);
+        assert_eq!(
+            std::fs::metadata(&journal_path).unwrap().len(),
+            valid_bytes.len() as u64
+        );
+        // Appending a deletion after truncation remains replayable.
+        journal.append(file_b.clone(), None, None).unwrap();
+        drop(journal);
+        let mut replayed_3 = Index::new();
+        let (_, stamps_3) = Journal::open(&journal_path, &mut replayed_3, &stop).unwrap();
+        assert_eq!(stamps_3.len(), 1);
+        assert_eq!(replayed_3.word_count("alpha"), 0);
+        assert_eq!(replayed_3.lookup_definition("symbol_entry_0000").len(), 1);
     }
 }

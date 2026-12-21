@@ -330,7 +330,7 @@ pub struct IndexedSymbol {
     pub reference: bool,
 }
 /// Per-file word, sequence and punctuation counters, replaceable without stale contributions.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WordStatistics {
     /// Case-sensitive words and occurrence counts.
     pub words: BTreeMap<String, u32>,
@@ -339,6 +339,25 @@ pub struct WordStatistics {
     /// Word and directly trailing punctuation, e.g. ("println", "!(").
     pub trailing: BTreeMap<(String, String), u32>,
 }
+
+/// Reusable probe keys so `WordStatistics` can populate its owned maps directly
+/// without allocating temporary keys on map hits or holding a second borrowed map.
+#[derive(Debug, Default)]
+pub(crate) struct WordScratch {
+    seq2: Vec<String>,
+    seq3: Vec<String>,
+    trailing_key: (String, String),
+}
+
+impl WordScratch {
+    pub(crate) fn has_capacity(&self) -> bool {
+        self.seq2.capacity() != 0
+            || self.seq3.capacity() != 0
+            || self.trailing_key.0.capacity() != 0
+            || self.trailing_key.1.capacity() != 0
+    }
+}
+
 impl WordStatistics {
     /// Tokenizes UTF-8 words, retaining word sequences and trailing punctuation.
     pub fn from_text(text: &str) -> Self {
@@ -346,82 +365,165 @@ impl WordStatistics {
     }
 
     pub(crate) fn from_text_cancellable(text: &str, cancelled: &dyn Fn() -> bool) -> Option<Self> {
-        // Count with borrowed keys. Only distinct keys need an owned copy for
-        // FileAnalysis (which can outlive the source and is journaled).
-        let mut words = BTreeMap::<&str, u32>::new();
-        let mut sequences = BTreeMap::<[&str; 3], u32>::new();
-        let mut trailing = BTreeMap::<(&str, &str), u32>::new();
+        let mut scratch = WordScratch::default();
+        Self::from_text_cancellable_with_scratch(text, &mut scratch, cancelled)
+    }
+
+    pub(crate) fn from_text_cancellable_with_scratch(
+        text: &str,
+        scratch: &mut WordScratch,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Self> {
+        let mut out = Self::default();
         for line in text.lines() {
-            let mut check_at = 0;
-            let mut start = None;
-            let (mut previous, mut before_previous) = (None::<&str>, None::<&str>);
-            for (b, c) in line
-                .char_indices()
-                .chain(std::iter::once((line.len(), ' ')))
-            {
-                if b >= check_at {
-                    if cancelled() {
-                        return None;
-                    }
-                    check_at = b.saturating_add(4096);
-                }
-                if c.is_alphanumeric() || c == '_' {
-                    start.get_or_insert(b);
-                    continue;
-                }
-                let Some(a) = start.take() else {
-                    continue;
-                };
-                let word = &line[a..b];
-                *words.entry(word).or_default() += 1;
-                if let Some(previous) = previous {
-                    // Tokens cannot be empty; this sorts a bigram before its extensions.
-                    *sequences.entry([previous, word, ""]).or_default() += 1;
-                    if let Some(before) = before_previous {
-                        *sequences.entry([before, previous, word]).or_default() += 1;
-                    }
-                }
-                before_previous = previous;
-                previous = Some(word);
-                let end = line[b..]
-                    .char_indices()
-                    .find(|(_, c)| c.is_whitespace() || c.is_alphanumeric() || *c == '_')
-                    .map_or(line.len(), |(at, _)| b + at);
-                if end > b {
-                    *trailing.entry((word, &line[b..end])).or_default() += 1;
-                }
+            if !out.scan_line(line, scratch, cancelled) {
+                return None;
             }
         }
         if cancelled() {
             return None;
         }
-        Some(Self {
-            words: words
-                .into_iter()
-                .map(|(word, count)| (word.into(), count))
-                .collect(),
-            sequences: sequences
-                .into_iter()
-                .map(|(key, count)| {
-                    let len = if key[2].is_empty() { 2 } else { 3 };
-                    let key = key[..len].iter().map(|word| (*word).into()).collect();
-                    (key, count)
-                })
-                .collect(),
-            trailing: trailing
-                .into_iter()
-                .map(|((word, punct), count)| ((word.into(), punct.into()), count))
-                .collect(),
-        })
+        Some(out)
+    }
+
+    pub(crate) fn from_rope(text: &vel_text::Text) -> Self {
+        let mut out = Self::default();
+        let mut scratch = WordScratch::default();
+        let mut line_buf = String::new();
+        for line in text.lines() {
+            let mut chunks = line.chunks();
+            let borrowed = match (chunks.next(), chunks.next()) {
+                (None, _) => "",
+                (Some(single), None) => single,
+                (Some(first), Some(second)) => {
+                    line_buf.clear();
+                    line_buf.reserve(line.len_bytes());
+                    line_buf.push_str(first);
+                    line_buf.push_str(second);
+                    for rest in chunks {
+                        line_buf.push_str(rest);
+                    }
+                    line_buf.as_str()
+                }
+            };
+            let borrowed = borrowed.strip_suffix('\r').unwrap_or(borrowed);
+            let completed = out.scan_line(borrowed, &mut scratch, &|| false);
+            debug_assert!(completed);
+        }
+        out
+    }
+
+    fn scan_line(
+        &mut self,
+        line: &str,
+        scratch: &mut WordScratch,
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        let mut check_at = 0;
+        let mut start = None;
+        let (mut previous, mut before_previous) = (None::<&str>, None::<&str>);
+        for (b, c) in line
+            .char_indices()
+            .chain(std::iter::once((line.len(), ' ')))
+        {
+            if b >= check_at {
+                if cancelled() {
+                    return false;
+                }
+                check_at = b.saturating_add(4096);
+            }
+            if c.is_alphanumeric() || c == '_' {
+                start.get_or_insert(b);
+                continue;
+            }
+            let Some(a) = start.take() else {
+                continue;
+            };
+            let word = &line[a..b];
+            if let Some(count) = self.words.get_mut(word) {
+                *count += 1;
+            } else {
+                self.words.insert(word.to_owned(), 1);
+            }
+            if let Some(previous) = previous {
+                if scratch.seq2.len() != 2 {
+                    scratch.seq2.resize_with(2, String::new);
+                }
+                scratch.seq2[0].clear();
+                scratch.seq2[0].push_str(previous);
+                scratch.seq2[1].clear();
+                scratch.seq2[1].push_str(word);
+                if let Some(count) = self.sequences.get_mut(scratch.seq2.as_slice()) {
+                    *count += 1;
+                } else {
+                    self.sequences
+                        .insert(vec![previous.to_owned(), word.to_owned()], 1);
+                }
+                if let Some(before) = before_previous {
+                    if scratch.seq3.len() != 3 {
+                        scratch.seq3.resize_with(3, String::new);
+                    }
+                    scratch.seq3[0].clear();
+                    scratch.seq3[0].push_str(before);
+                    scratch.seq3[1].clear();
+                    scratch.seq3[1].push_str(previous);
+                    scratch.seq3[2].clear();
+                    scratch.seq3[2].push_str(word);
+                    if let Some(count) = self.sequences.get_mut(scratch.seq3.as_slice()) {
+                        *count += 1;
+                    } else {
+                        self.sequences.insert(
+                            vec![before.to_owned(), previous.to_owned(), word.to_owned()],
+                            1,
+                        );
+                    }
+                }
+            }
+            before_previous = previous;
+            previous = Some(word);
+            let end = line[b..]
+                .char_indices()
+                .find(|(_, c)| c.is_whitespace() || c.is_alphanumeric() || *c == '_')
+                .map_or(line.len(), |(at, _)| b + at);
+            if end > b {
+                let punct = &line[b..end];
+                scratch.trailing_key.0.clear();
+                scratch.trailing_key.0.push_str(word);
+                scratch.trailing_key.1.clear();
+                scratch.trailing_key.1.push_str(punct);
+                if let Some(count) = self.trailing.get_mut(&scratch.trailing_key) {
+                    *count += 1;
+                } else {
+                    self.trailing.insert((word.to_owned(), punct.to_owned()), 1);
+                }
+            }
+        }
+        true
     }
 }
 /// Analysis payload accepted by the in-memory index and stored in the journal.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileAnalysis {
     /// Definitions and references.
     pub symbols: Vec<IndexedSymbol>,
     /// Completion statistics.
     pub words: WordStatistics,
+}
+impl FileAnalysis {
+    /// Fast O(1) estimate of heap bytes retained by this payload while queued or serialized.
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        let symbols = self
+            .symbols
+            .capacity()
+            .saturating_mul(size_of::<IndexedSymbol>() + 24);
+        let words = self.words.words.len().saturating_mul(80);
+        let sequences = self.words.sequences.len().saturating_mul(176);
+        let trailing = self.words.trailing.len().saturating_mul(104);
+        symbols
+            .saturating_add(words)
+            .saturating_add(sequences)
+            .saturating_add(trailing) as u64
+    }
 }
 /// Owned query result. Coordinates are zero-based UTF-8; paths are absolute for project files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1183,5 +1285,48 @@ mod reclamation_tests {
         index.remove_file(Path::new("b"));
         assert_eq!(index.sequence_count(&sequence), 0);
         assert_eq!(index.sequence_count(&sequence[..2]), 1);
+    }
+
+    #[test]
+    fn owned_word_statistics_scratch_reuse_and_rope_scan_match_reference() {
+        let mut scratch = WordScratch::default();
+        assert!(!scratch.has_capacity());
+
+        let samples = [
+            "",
+            "single",
+            "fn café(arg_1) -> Result<u32, Error> {\r\n    println!(café);\r\n    println!(café);\r\n}\r\n",
+            "alpha beta gamma delta\nalpha beta gamma\rstandalone_cr!(ok) ::trail",
+        ];
+        for sample in samples {
+            let direct = WordStatistics::from_text(sample);
+            let reused =
+                WordStatistics::from_text_cancellable_with_scratch(sample, &mut scratch, &|| false)
+                    .unwrap();
+            assert_eq!(direct, reused);
+            assert_eq!(
+                direct,
+                WordStatistics::from_rope(&vel_text::Text::from(sample))
+            );
+        }
+
+        // Also exercise a multi-chunk rope so chunk-boundary line reassembly is covered.
+        let long = "let value_one = call!(value_two, value_three);\r\n".repeat(400);
+        let rope = vel_text::Text::from(long.as_str());
+        assert!(rope.chunks().count() > 1);
+        let from_str =
+            WordStatistics::from_text_cancellable_with_scratch(&long, &mut scratch, &|| false)
+                .unwrap();
+        assert_eq!(from_str, WordStatistics::from_rope(&rope));
+        assert!(scratch.has_capacity());
+        assert!(
+            WordStatistics::from_text_cancellable_with_scratch(&long, &mut scratch, &|| true)
+                .is_none()
+        );
+        let fa = FileAnalysis {
+            symbols: Vec::new(),
+            words: from_str,
+        };
+        assert!(fa.estimated_bytes() > 0);
     }
 }

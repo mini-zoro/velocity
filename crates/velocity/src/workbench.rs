@@ -1900,39 +1900,10 @@ impl Workspace {
     pub fn data_path(&self) -> Option<&Path> {
         self.data_dir.as_deref()
     }
+    #[cfg(test)]
     pub fn open_project(&mut self, path: PathBuf) -> Result<(), String> {
-        self.open_project_with_restore(path, true)
-    }
-    pub(crate) fn open_project_with_restore(
-        &mut self,
-        path: PathBuf,
-        restore: bool,
-    ) -> Result<(), String> {
         let path = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
-        let mut config = Self::new_with_window_overrides(
-            None,
-            self.data_dir.clone(),
-            Some(path.clone()),
-            self.watcher.is_some(),
-            Some(self.settings.layer(Layer::Window).clone()),
-        )?;
-        config.recent_files = self.recent_files.clone();
-        config.recent_folders = self.recent_folders.clone();
-        config.recent_projects = self.recent_projects.clone();
-        remember(&mut config.recent_projects, path.clone());
-        if restore {
-            let recovery = vel_session::load_project_workspace(&path, self.data_path());
-            config.messages.extend(recovery.messages);
-            if let Some(window) = recovery.session.windows.first() {
-                config.restore_window_from(
-                    window,
-                    &recovery.session.documents,
-                    recovery.source.as_deref(),
-                )?;
-            }
-        }
-        std::mem::swap(self, &mut config);
-        Ok(())
+        self.switch_project_to(Some(path), true)
     }
     pub fn save_project_as(&mut self, path: PathBuf) -> Result<(), String> {
         // Keep exclusion rules/unknown fields from the original shareable project.
@@ -1965,18 +1936,7 @@ impl Workspace {
         Ok(())
     }
     pub fn close_project(&mut self) -> Result<(), String> {
-        let mut empty = Self::new_with_window_overrides(
-            None,
-            self.data_dir.clone(),
-            None,
-            self.watcher.is_some(),
-            Some(self.settings.layer(Layer::Window).clone()),
-        )?;
-        empty.recent_files = self.recent_files.clone();
-        empty.recent_folders = self.recent_folders.clone();
-        empty.recent_projects = self.recent_projects.clone();
-        std::mem::swap(self, &mut empty);
-        Ok(())
+        self.switch_project_to(None, false)
     }
     pub fn open_additive(&mut self, location: FileLocation) -> Result<(), String> {
         let group = self.workbench.active;

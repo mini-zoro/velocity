@@ -14,7 +14,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock, RwLock,
+        Arc, Condvar, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -124,6 +124,7 @@ struct Task {
 struct Running {
     generation: u64,
     cancelled: Arc<AtomicBool>,
+    large: bool,
 }
 fn retire(running: &HashMap<PathBuf, Running>, path: &Path) {
     if let Some(task) = running.get(path) {
@@ -142,6 +143,7 @@ struct Completed {
     disk: bool,
     stamp: Option<Stamp>,
     analysis: Result<Option<AnalyzedFile>, Error>,
+    _permit: Option<budget::Permit>,
 }
 /// Project service. Construction returns immediately; cache replay, walking and parsing run on
 /// low-priority threads. All writes are serialized, stale tasks and unsaved versions are rejected.
@@ -803,9 +805,94 @@ struct ParseResources {
     completed: mpsc::Sender<Completed>,
     wake: mpsc::SyncSender<()>,
 }
+const IDLE_SCRATCH_TIMEOUT: Duration = Duration::from_millis(100);
+const RETAINED_SOURCE_CAP: usize = 256 * 1024;
+
+#[derive(Default)]
+struct WorkerScratch {
+    source: Vec<u8>,
+    words: crate::data::WordScratch,
+}
+
+impl WorkerScratch {
+    fn has_capacity(&self) -> bool {
+        self.source.capacity() != 0 || self.words.has_capacity()
+    }
+
+    fn finish_task(&mut self) {
+        self.source.clear();
+        if self.source.capacity() > RETAINED_SOURCE_CAP {
+            self.source = Vec::new();
+        }
+    }
+
+    fn clear_idle(&mut self) {
+        *self = Self::default();
+    }
+}
+
+struct TaskQueue<T> {
+    capacity: usize,
+    state: Mutex<(VecDeque<T>, bool)>,
+    available: Condvar,
+}
+
+impl<T> TaskQueue<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            state: Mutex::new((VecDeque::new(), false)),
+            available: Condvar::new(),
+        }
+    }
+
+    fn try_send(&self, item: T) -> Result<(), mpsc::TrySendError<T>> {
+        let mut state = self.state.lock().unwrap();
+        if state.1 {
+            return Err(mpsc::TrySendError::Disconnected(item));
+        }
+        if state.0.len() >= self.capacity {
+            return Err(mpsc::TrySendError::Full(item));
+        }
+        state.0.push_back(item);
+        self.available.notify_one();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.1 = true;
+        self.available.notify_all();
+    }
+
+    fn recv(&self, scratch: &mut WorkerScratch, idle_timeout: Duration) -> Option<T> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(item) = state.0.pop_front() {
+                return Some(item);
+            }
+            if state.1 {
+                return None;
+            }
+            if scratch.has_capacity() {
+                let (next_state, wait) = self.available.wait_timeout(state, idle_timeout).unwrap();
+                state = next_state;
+                if wait.timed_out() && state.0.is_empty() {
+                    drop(state);
+                    scratch.clear_idle();
+                    state = self.state.lock().unwrap();
+                }
+            } else {
+                state = self.available.wait(state).unwrap();
+            }
+        }
+    }
+}
+
 struct SharedPool {
     workers: usize,
-    tasks: mpsc::SyncSender<(Task, Arc<ParseResources>)>,
+    tasks: Arc<TaskQueue<(Task, Arc<ParseResources>)>>,
 }
 impl SharedPool {
     fn get() -> &'static Self {
@@ -814,37 +901,43 @@ impl SharedPool {
             let count = thread::available_parallelism()
                 .map_or(2, usize::from)
                 .clamp(1, 8);
-            let (tasks, receiver) = mpsc::sync_channel::<(Task, Arc<ParseResources>)>(count * 4);
-            let receiver = Arc::new(Mutex::new(receiver));
-            let budget = Arc::new(budget::Budget::new(budget::IN_FLIGHT_BYTES));
+            let tasks = Arc::new(TaskQueue::<(Task, Arc<ParseResources>)>::new(count * 4));
+            let budget = Arc::new(budget::Budget::new(
+                budget::IN_FLIGHT_BYTES,
+                budget::max_large_concurrency(count),
+            ));
             let mut workers = 0;
             for id in 0..count {
-                let receiver = receiver.clone();
+                let queue = tasks.clone();
                 let budget = budget.clone();
                 if thread::Builder::new()
                     .name(format!("velocity-index-parse-{id}"))
                     .spawn(move || {
                         priority();
-                        loop {
-                            let entry = receiver.lock().unwrap().recv();
-                            let Ok((mut task, resources)) = entry else {
-                                break;
-                            };
+                        let mut scratch = WorkerScratch::default();
+                        while let Some((mut task, resources)) =
+                            queue.recv(&mut scratch, IDLE_SCRATCH_TIMEOUT)
+                        {
                             if resources.cancelled.load(Ordering::Acquire) {
                                 continue;
                             }
                             let disk = task.overlay.is_none();
-                            let result = analyze_task(&mut task, &resources, &budget);
-                            let (stamp, analysis) = result.map_or_else(
-                                |error| (None, Err(error)),
-                                |(stamp, analysis)| (stamp, Ok(analysis)),
-                            );
+                            let result = analyze_task(&mut task, &resources, &budget, &mut scratch);
+                            scratch.finish_task();
+                            let (stamp, analysis, permit) = match result {
+                                Ok((stamp, Some((analyzed, permit)))) => {
+                                    (stamp, Ok(Some(analyzed)), Some(permit))
+                                }
+                                Ok((stamp, None)) => (stamp, Ok(None), None),
+                                Err(error) => (None, Err(error), None),
+                            };
                             let _ = resources.completed.send(Completed {
                                 path: task.path,
                                 generation: task.generation,
                                 disk,
                                 stamp,
                                 analysis,
+                                _permit: permit,
                             });
                             let _ = resources.wake.try_send(());
                         }
@@ -1532,13 +1625,42 @@ impl Coordinator {
             if !pending.is_empty() || !subtrees.is_empty() {
                 grammar_activity.get_or_insert_with(|| self.syntaxes.index_activity());
             }
-            let due: Vec<_> = pending
-                .iter()
-                .filter(|(_, (at, _, _))| *at <= Instant::now() || !flushes.is_empty())
-                .take(workers.saturating_sub(inflight))
-                .map(|(path, _)| path.clone())
-                .collect();
-            for path in due {
+            let is_known_large = |path: &Path, overlay: &Option<Text>| -> bool {
+                let len = overlay.as_ref().map_or_else(
+                    || {
+                        observed_files
+                            .get(path)
+                            .copied()
+                            .flatten()
+                            .or_else(|| stamps.get(path).copied())
+                            .map_or(0, |s| s.len)
+                    },
+                    |text| text.len_bytes() as u64,
+                );
+                len >= budget::LARGE_FILE_BYTES
+            };
+            let max_large = budget::max_large_concurrency(workers);
+            let mut scheduled_large = running.values().filter(|task| task.large).count();
+            let capacity = workers.saturating_sub(inflight);
+            let now = Instant::now();
+            let mut due = Vec::new();
+            if capacity > 0 {
+                for (path, (at, _, overlay)) in &pending {
+                    if *at > now && flushes.is_empty() {
+                        continue;
+                    }
+                    let large = is_known_large(path, overlay);
+                    if large && scheduled_large >= max_large {
+                        continue;
+                    }
+                    scheduled_large += usize::from(large);
+                    due.push((path.clone(), large));
+                    if due.len() == capacity {
+                        break;
+                    }
+                }
+            }
+            for (path, large) in due {
                 let (_, generation, overlay) = pending.remove(&path).unwrap();
                 let task_path = path.clone();
                 let analysis = prepared.remove(&path);
@@ -1560,6 +1682,7 @@ impl Coordinator {
                             Running {
                                 generation,
                                 cancelled,
+                                large,
                             },
                         );
                     }
@@ -1578,6 +1701,7 @@ impl Coordinator {
                     }
                 }
             }
+            let running_large = running.values().filter(|task| task.large).count();
             let active = !pending.is_empty() || inflight > 0 || !subtrees.is_empty();
             if !active {
                 grammar_activity = None;
@@ -1592,6 +1716,7 @@ impl Coordinator {
                 if let Err(e) = journal.compact(&self.cancelled) {
                     self.log(format!("compact: {e}"));
                 }
+                journal.release_scratch();
                 #[cfg(all(test, unix))]
                 self.idle_counters.stats.store(
                     crate::store::STAT_READS.with(std::cell::Cell::get),
@@ -1607,7 +1732,13 @@ impl Coordinator {
             let deadline = if pool_full {
                 Some(Instant::now() + Duration::from_millis(5))
             } else if inflight < workers {
-                pending.values().map(|(at, _, _)| *at).min()
+                pending
+                    .iter()
+                    .filter(|(path, (_, _, overlay))| {
+                        running_large < max_large || !is_known_large(path, overlay)
+                    })
+                    .map(|(_, (at, _, _))| *at)
+                    .min()
             } else {
                 None
             };
@@ -1645,11 +1776,14 @@ struct IdleCounters {
     stats: std::sync::atomic::AtomicU64,
 }
 
+type AnalysisOutcome = (Option<Stamp>, Option<(AnalyzedFile, budget::Permit)>);
+
 fn analyze_task(
     task: &mut Task,
     resources: &ParseResources,
-    budget: &budget::Budget,
-) -> Result<(Option<Stamp>, Option<AnalyzedFile>), Error> {
+    budget: &Arc<budget::Budget>,
+    scratch: &mut WorkerScratch,
+) -> Result<AnalysisOutcome, Error> {
     let options = &resources.options;
     let stopped =
         || resources.cancelled.load(Ordering::Acquire) || task.cancelled.load(Ordering::Acquire);
@@ -1669,7 +1803,11 @@ fn analyze_task(
     if bytes > options.max_file_size {
         return Ok((stamp, None));
     }
-    let _permit = budget.acquire(bytes, stopped).ok_or(Error::Cancelled)?;
+    let large = bytes >= budget::LARGE_FILE_BYTES;
+    let estimated = budget::estimate_parse_bytes(bytes, task.prepared.is_some());
+    let mut permit = budget
+        .acquire(estimated, large, stopped)
+        .ok_or(Error::Cancelled)?;
     let polls = Cell::new(0u32);
     let cancelled = || {
         if stopped() {
@@ -1684,7 +1822,16 @@ fn analyze_task(
         })
     };
     let mut flags = TextFlags::default();
-    let source = if let Some(text) = &task.overlay {
+    let mut prepared_first_line = String::new();
+    scratch.source.clear();
+    if let Some(text) = &task.overlay {
+        let needs_flat = task.prepared.is_none();
+        if needs_flat {
+            let len = text.len_bytes();
+            if scratch.source.capacity() < len {
+                scratch.source.reserve(len - scratch.source.len());
+            }
+        }
         for chunk in text.chunks() {
             if cancelled() {
                 return Err(Error::Cancelled);
@@ -1692,50 +1839,64 @@ fn analyze_task(
             if !flags.inspect(chunk.as_bytes(), options) {
                 return Ok((stamp, None));
             }
+            if needs_flat {
+                scratch.source.extend_from_slice(chunk.as_bytes());
+            }
         }
-        // A prepared overlay still needs the same file/line filtering as a disk
-        // task, but flattening occurs only after admission.
-        text.to_string()
+        if !needs_flat {
+            prepared_first_line = text.line(0).to_string();
+        }
     } else {
         let len = usize::try_from(bytes)
             .map_err(|_| Error::Analysis("file length does not fit in memory".into()))?;
         let mut file = vel_fileio::regular::read(&task.path).map_err(Error::Analysis)?;
-        // Never grow this allocation past the admitted size, even if the file
-        // grows while we read. The stamp check on publication retries changes.
-        let mut source = vec![0; len];
+        // Reuse the worker's buffer without growing past the admitted size,
+        // even if the file grows while we read. The stamp check retries changes.
+        if scratch.source.capacity() < len {
+            scratch.source.reserve(len - scratch.source.len());
+        }
+        scratch.source.resize(len, 0);
         let mut used = 0;
         while used < len {
             if cancelled() {
                 return Err(Error::Cancelled);
             }
             let end = used.saturating_add(64 * 1024).min(len);
-            let n = match file.read(&mut source[used..end]) {
+            let n = match file.read(&mut scratch.source[used..end]) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.into()),
             };
-            if !flags.inspect(&source[used..used + n], options) {
+            if !flags.inspect(&scratch.source[used..used + n], options) {
                 return Ok((stamp, None));
             }
             used += n;
         }
-        source.truncate(used);
-        match String::from_utf8(source) {
-            Ok(text) => text,
+        scratch.source.truncate(used);
+    }
+    let source = if task.overlay.is_some() && task.prepared.is_some() {
+        None
+    } else {
+        match std::str::from_utf8(&scratch.source) {
+            Ok(text) => Some(text),
             Err(_) => return Ok((stamp, None)),
         }
     };
+    let first_line = source.map_or_else(
+        || {
+            prepared_first_line
+                .strip_suffix('\r')
+                .unwrap_or(&prepared_first_line)
+        },
+        |text| text.lines().next().unwrap_or(""),
+    );
     let skipped_symbols = flags.skips_symbols(options);
     let runtime =
         (!skipped_symbols && task.prepared.is_none()).then(|| resources.syntaxes.index_runtime());
     let syntaxes = runtime.as_deref().unwrap_or(&resources.syntaxes);
-    let syntax = vel_highlight::detect_syntax(
-        syntaxes,
-        &task.path.to_string_lossy(),
-        source.lines().next().unwrap_or(""),
-        None,
-    );
+    let syntax =
+        vel_highlight::detect_syntax(syntaxes, &task.path.to_string_lossy(), first_line, None);
     if options.index_skip_unknown_extensions && syntax.is_none() {
         return Ok((stamp, None));
     }
@@ -1746,22 +1907,29 @@ fn analyze_task(
         prepared
     } else {
         analyze_source(
-            &source,
+            source.expect("unprepared task flattens UTF-8 source"),
             syntaxes,
             syntax.filter(|_| !skipped_symbols),
             &resources.metadata,
+            &mut scratch.words,
             cancelled,
         )?
     };
     if cancelled() {
         return Err(Error::Cancelled);
     }
+    drop(runtime);
+    scratch.finish_task();
+    permit.retain(budget::estimate_retained_bytes(&analysis));
     Ok((
         stamp,
-        Some(AnalyzedFile {
-            analysis,
-            skipped_symbols,
-        }),
+        Some((
+            AnalyzedFile {
+                analysis,
+                skipped_symbols,
+            },
+            permit,
+        )),
     ))
 }
 
@@ -1834,6 +2002,42 @@ mod task_tests {
         assert!(flags.inspect(b"d", &options));
         assert!(flags.skips_symbols(&options));
         assert!(!flags.inspect(b"null\0byte", &options));
+    }
+
+    #[test]
+    fn worker_scratch_reuses_normal_buffers_drops_oversized_and_releases_when_idle() {
+        let queue = Arc::new(TaskQueue::<u32>::new(4));
+        let mut scratch = WorkerScratch::default();
+        scratch.source.reserve(64 * 1024);
+        let retained_cap = scratch.source.capacity();
+        let _ = crate::WordStatistics::from_text_cancellable_with_scratch(
+            "alpha beta gamma!(delta)",
+            &mut scratch.words,
+            &|| false,
+        );
+        assert!(scratch.has_capacity());
+        scratch.finish_task();
+        assert_eq!(scratch.source.capacity(), retained_cap);
+
+        // Oversized per-file buffer is released immediately at task end.
+        scratch.source.reserve(RETAINED_SOURCE_CAP + 1024);
+        scratch.finish_task();
+        assert_eq!(scratch.source.capacity(), 0);
+        assert!(scratch.words.has_capacity());
+
+        // Immediate tasks keep scratch warm; an idle gap releases all scratch allocations.
+        queue.try_send(1).unwrap();
+        assert_eq!(queue.recv(&mut scratch, Duration::from_millis(20)), Some(1));
+        assert!(scratch.words.has_capacity());
+
+        let q2 = queue.clone();
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(45));
+            q2.close();
+        });
+        assert_eq!(queue.recv(&mut scratch, Duration::from_millis(15)), None);
+        closer.join().unwrap();
+        assert!(!scratch.has_capacity());
     }
 }
 

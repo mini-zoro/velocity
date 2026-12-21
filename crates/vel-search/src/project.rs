@@ -739,51 +739,75 @@ pub struct Snapshot {
     /// Traversal/watch errors, available to the UI.
     pub errors: Vec<String>,
 }
-/// One traversal's results.
-#[derive(Default)]
-struct Walked {
-    files: Vec<PathBuf>,
-    directories: Vec<PathBuf>,
+struct WalkSink<'a> {
+    files: &'a mut Vec<PathBuf>,
+    directories: &'a mut BTreeSet<PathBuf>,
     /// Directories reached through a symbolic link; file events below them are not reported.
-    linked: Vec<PathBuf>,
-    errors: Vec<String>,
+    linked: &'a mut Vec<PathBuf>,
+    errors: &'a mut Vec<String>,
 }
-fn walk(folder: &Folder, start: &Path, stop: &AtomicBool) -> Walked {
-    let out = Mutex::new(Walked::default());
+
+fn walk_into(folder: &Folder, start: &Path, stop: &AtomicBool, sink: WalkSink<'_>) {
+    let out = Mutex::new(sink);
     folder.walker(start, None, true).build_parallel().run(|| {
         Box::new(|result| {
             if stop.load(Ordering::Relaxed) {
                 return WalkState::Quit;
             }
-            let mut out = out.lock().expect("walk");
             match result {
                 Ok(entry) if entry.file_type().is_some_and(|t| t.is_file()) => {
-                    out.files.push(entry.into_path())
+                    out.lock().expect("walk").files.push(entry.into_path());
                 }
                 Ok(entry) if entry.file_type().is_some_and(|t| t.is_dir()) => {
-                    if entry.path_is_symlink() && entry.path() != folder.path {
-                        out.linked.push(entry.path().into());
+                    let symlink = entry.path_is_symlink() && entry.path() != folder.path;
+                    let path = entry.into_path();
+                    let mut out = out.lock().expect("walk");
+                    if symlink {
+                        out.linked.push(path.clone());
                     }
-                    out.directories.push(entry.into_path());
+                    out.directories.insert(path);
                 }
-                Err(e) if out.errors.len() < 64 => out.errors.push(e.to_string()),
+                Err(e) => {
+                    let mut out = out.lock().expect("walk");
+                    if out.errors.len() < 64 {
+                        out.errors.push(e.to_string());
+                    }
+                }
                 _ => {}
             }
             WalkState::Continue
         })
     });
-    out.into_inner().expect("walk")
 }
+
+fn same_search_folder(a: &Folder, b: &Folder) -> bool {
+    a.path == b.path && a.rules == b.rules && a.follow_links == b.follow_links
+}
+
+fn unique_disjoint_roots(folders: &[Folder]) -> bool {
+    let mut roots: Vec<&Path> = folders.iter().map(|f| f.path.as_path()).collect();
+    roots.sort_unstable();
+    roots.windows(2).all(|pair| !pair[1].starts_with(pair[0]))
+}
+
+fn roots_disjoint(a: &[Folder], b: &[Folder]) -> bool {
+    let mut roots: Vec<&Path> = a.iter().chain(b.iter()).map(|f| f.path.as_path()).collect();
+    roots.sort_unstable();
+    roots.dedup();
+    roots.windows(2).all(|pair| !pair[1].starts_with(pair[0]))
+}
+
 /// Uses the project-relative label for a Goto candidate, including open files
 /// that the folder scan has not published yet.
 pub fn file_candidate(folders: &[Folder], path: &Path) -> crate::fuzzy::Candidate {
-    crate::fuzzy::Candidate::new(
-        folders
-            .iter()
-            .find_map(|folder| path.strip_prefix(&folder.path).ok())
-            .unwrap_or(path)
-            .to_string_lossy(),
-    )
+    let relative = folders
+        .iter()
+        .find_map(|folder| path.strip_prefix(&folder.path).ok())
+        .unwrap_or(path);
+    match relative.to_str() {
+        Some(text) => crate::fuzzy::Candidate::new(text),
+        None => crate::fuzzy::Candidate::new(relative.to_string_lossy().into_owned()),
+    }
 }
 /// Removes `root` and everything below it; descendants sort directly after their ancestor.
 fn remove_below(set: &mut BTreeSet<PathBuf>, root: &Path) {
@@ -798,6 +822,7 @@ fn remove_below(set: &mut BTreeSet<PathBuf>, root: &Path) {
 }
 /// The searchable file set, kept current from file events instead of re-walking the project.
 /// The sorted lists are shared with published snapshots and copied only when they change.
+#[derive(Default)]
 struct Tree {
     folders: Vec<Folder>,
     /// Canonical spelling of each root: macOS reports events below `/private/var` for `/var`.
@@ -809,6 +834,10 @@ struct Tree {
     errors: Vec<String>,
 }
 impl Tree {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     fn scan(folders: &[Folder], stop: &AtomicBool) -> Self {
         let mut tree = Self {
             canonical: folders
@@ -827,29 +856,135 @@ impl Tree {
             if stop.load(Ordering::Relaxed) {
                 return tree;
             }
-            files.append(&mut tree.absorb(walk(folder, &folder.path, stop)));
+            walk_into(
+                folder,
+                &folder.path,
+                stop,
+                WalkSink {
+                    files: &mut files,
+                    directories: &mut tree.directories,
+                    linked: &mut tree.linked,
+                    errors: &mut tree.errors,
+                },
+            );
         }
         if stop.load(Ordering::Relaxed) {
             return tree;
         }
         files.sort();
         files.dedup();
-        tree.candidates = Arc::new(files.iter().map(|p| file_candidate(folders, p)).collect());
+        files.shrink_to_fit();
+        let mut candidates = Vec::with_capacity(files.len());
+        for path in &files {
+            candidates.push(file_candidate(folders, path));
+        }
+        tree.candidates = Arc::new(candidates);
         tree.files = Arc::new(files);
         tree
     }
-    /// Records directories and errors, returning the files.
-    fn absorb(&mut self, walked: Walked) -> Vec<PathBuf> {
-        self.directories.extend(walked.directories);
-        self.linked.extend(walked.linked);
-        self.errors.extend(
-            walked
-                .errors
-                .into_iter()
-                .take(64usize.saturating_sub(self.errors.len())),
-        );
-        walked.files
+
+    /// Incrementally adds, removes, or updates changed folders without re-walking unchanged roots.
+    /// Falls back to a clean full scan when roots overlap.
+    fn update_folders(&mut self, folders: &[Folder], stop: &AtomicBool) -> bool {
+        if folders.is_empty() {
+            let had_files = !self.files.is_empty() || !self.folders.is_empty();
+            self.clear();
+            return had_files;
+        }
+        if !unique_disjoint_roots(&self.folders)
+            || !unique_disjoint_roots(folders)
+            || !roots_disjoint(&self.folders, folders)
+        {
+            self.clear();
+            *self = Self::scan(folders, stop);
+            return true;
+        }
+        let canonical: Vec<Option<PathBuf>> = folders
+            .iter()
+            .map(|f| {
+                self.folders
+                    .iter()
+                    .zip(&self.canonical)
+                    .find(|(old, _)| old.path == f.path)
+                    .map_or_else(|| std::fs::canonicalize(&f.path).ok(), |(_, c)| c.clone())
+            })
+            .collect();
+        let removed: Vec<PathBuf> = self
+            .folders
+            .iter()
+            .filter(|old| !folders.iter().any(|new| same_search_folder(old, new)))
+            .map(|old| old.path.clone())
+            .collect();
+        let added: Vec<Folder> = folders
+            .iter()
+            .filter(|new| !self.folders.iter().any(|old| same_search_folder(old, new)))
+            .cloned()
+            .collect();
+        self.folders = folders.to_vec();
+        self.canonical = canonical;
+        if removed.is_empty() && added.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for root in &removed {
+            remove_below(&mut self.directories, root);
+            self.linked.retain(|l| !l.starts_with(root));
+            let start = self.files.partition_point(|p| p.as_path() < root.as_path());
+            let end = start
+                + self.files[start..]
+                    .iter()
+                    .take_while(|p| p.starts_with(root))
+                    .count();
+            if start < end {
+                Arc::make_mut(&mut self.candidates).drain(start..end);
+                Arc::make_mut(&mut self.files).drain(start..end);
+                changed = true;
+            }
+        }
+        for folder in &added {
+            if stop.load(Ordering::Relaxed) {
+                return changed;
+            }
+            let mut fresh = Vec::new();
+            let before_errors = self.errors.len();
+            walk_into(
+                folder,
+                &folder.path,
+                stop,
+                WalkSink {
+                    files: &mut fresh,
+                    directories: &mut self.directories,
+                    linked: &mut self.linked,
+                    errors: &mut self.errors,
+                },
+            );
+            if self.errors.len() != before_errors {
+                changed = true;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return changed;
+            }
+            fresh.sort();
+            fresh.dedup();
+            if fresh.is_empty() {
+                continue;
+            }
+            let single = std::slice::from_ref(folder);
+            let mut candidates = Vec::with_capacity(fresh.len());
+            for path in &fresh {
+                candidates.push(file_candidate(single, path));
+            }
+            let at = self
+                .files
+                .partition_point(|p| p.as_path() < folder.path.as_path());
+            Arc::make_mut(&mut self.candidates).splice(at..at, candidates);
+            Arc::make_mut(&mut self.files).splice(at..at, fresh);
+            debug_assert!(self.files.windows(2).all(|pair| pair[0] < pair[1]));
+            changed = true;
+        }
+        changed
     }
+
     fn snapshot(&mut self) -> Snapshot {
         Snapshot {
             files: self.files.clone(),
@@ -904,25 +1039,30 @@ impl Tree {
             } else {
                 std::fs::symlink_metadata(path)
             };
-            let walked = match metadata {
+            match metadata {
                 Ok(m) if m.is_file() && folder.rules.allows(&folder.path, path, false, true) => {
-                    Walked {
-                        files: vec![path.into()],
-                        ..Walked::default()
-                    }
+                    fresh.push(path.into());
                 }
                 Ok(m) if m.is_dir() && folder.rules.allows(&folder.path, path, true, true) => {
-                    let mut walked = walk(folder, path, stop);
+                    walk_into(
+                        folder,
+                        path,
+                        stop,
+                        WalkSink {
+                            files: &mut fresh,
+                            directories: &mut self.directories,
+                            linked: &mut self.linked,
+                            errors: &mut self.errors,
+                        },
+                    );
                     if path != folder.path
                         && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink())
                     {
-                        walked.linked.push(path.into());
+                        self.linked.push(path.into());
                     }
-                    walked
                 }
                 _ => continue,
-            };
-            fresh.append(&mut self.absorb(walked));
+            }
         }
         fresh.sort();
         fresh.dedup();
@@ -963,6 +1103,7 @@ fn stamp(path: &Path) -> Option<SystemTime> {
 }
 /// What a file event means for the searchable file list.
 enum Change {
+    Folders,
     Rescan,
     Paths(Vec<PathBuf>),
 }
@@ -1017,6 +1158,8 @@ pub struct Index {
     latest: Arc<Mutex<Option<Snapshot>>>,
     directory_changes: Arc<Mutex<DirectoryChanges>>,
     expanded: Expanded,
+    pending_folders: Arc<Mutex<Option<Vec<Folder>>>>,
+    wake: mpsc::SyncSender<Change>,
     stop: Arc<AtomicBool>,
 }
 impl Index {
@@ -1024,21 +1167,33 @@ impl Index {
     pub fn new(folders: Vec<Folder>) -> Self {
         Self::start(folders, true)
     }
+
+    /// Incrementally updates the indexed folder list on the existing background worker.
+    pub fn set_folders(&self, folders: Vec<Folder>) {
+        *self.pending_folders.lock().expect("pending folders") = Some(folders);
+        let _ = self.wake.try_send(Change::Folders);
+    }
+
     // A constructor seam lets headless tests exercise unavailable-watcher polling
     // without depending on delivery from the host's native filesystem event service.
-    fn start(folders: Vec<Folder>, watch: bool) -> Self {
+    fn start(mut folders: Vec<Folder>, watch: bool) -> Self {
         let latest = Arc::new(Mutex::new(None));
         let published = latest.clone();
         let directory_changes = Arc::new(Mutex::new(DirectoryChanges::default()));
         let listings = directory_changes.clone();
         let expanded: Expanded = Arc::default();
         let directories = expanded.clone();
+        let pending_folders: Arc<Mutex<Option<Vec<Folder>>>> = Arc::default();
+        let next_folders = pending_folders.clone();
+        let (events, changed) = mpsc::sync_channel(256);
+        let wake = events.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
         thread::spawn(move || {
-            let (events, changed) = mpsc::sync_channel(256);
             let overflow = Arc::new(AtomicBool::new(false));
             let mut watch_errors = Vec::new();
+            let mut watched_roots = HashSet::new();
+            let mut watch_failed_roots = HashSet::new();
             let mut watcher = if watch {
                 let overflow = overflow.clone();
                 notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
@@ -1055,13 +1210,19 @@ impl Index {
             };
             if let Some(watcher) = &mut watcher {
                 for folder in &folders {
-                    if let Err(e) = watcher.watch(&folder.path, RecursiveMode::Recursive) {
-                        watch_errors.push(e.to_string());
+                    match watcher.watch(&folder.path, RecursiveMode::Recursive) {
+                        Ok(()) => {
+                            watched_roots.insert(folder.path.clone());
+                        }
+                        Err(e) => {
+                            watch_errors.push(e.to_string());
+                            watch_failed_roots.insert(folder.path.clone());
+                        }
                     }
                 }
             }
             // Without reliable events every directory is polled, as before.
-            let poll_everything = watcher.is_none() || !watch_errors.is_empty();
+            let mut poll_everything = watcher.is_none() || !watch_failed_roots.is_empty();
             let mut tree = Tree::scan(&folders, &cancelled);
             tree.errors.append(&mut watch_errors);
             let mut stamps = tree.polled(poll_everything);
@@ -1074,26 +1235,47 @@ impl Index {
             while !cancelled.load(Ordering::Acquire) {
                 let mut rescan = overflow.swap(false, Ordering::AcqRel);
                 let mut paths = Vec::new();
+                let fs_event = std::cell::Cell::new(false);
                 let mut take = |change: Change| match change {
-                    Change::Rescan => rescan = true,
+                    Change::Folders => {}
+                    Change::Rescan => {
+                        rescan = true;
+                        fs_event.set(true);
+                    }
                     Change::Paths(mut p)
                         if p.len() <= INCREMENTAL_LIMIT.saturating_sub(paths.len()) =>
                     {
-                        paths.append(&mut p)
+                        paths.append(&mut p);
+                        fs_event.set(true);
                     }
-                    Change::Paths(_) => rescan = true,
+                    Change::Paths(_) => {
+                        rescan = true;
+                        fs_event.set(true);
+                    }
                 };
                 match changed.recv_timeout(Duration::from_millis(100)) {
                     Ok(first) => {
                         take(first);
-                        // Coalesce a burst: wait for a short quiet period, at most 250 ms.
-                        let start = Instant::now();
-                        while !cancelled.load(Ordering::Relaxed)
-                            && start.elapsed() < Duration::from_millis(250)
+                        while let Ok(queued) = changed.try_recv() {
+                            take(queued);
+                        }
+                        // Coalesce filesystem bursts: wait for a short quiet period, at most 250 ms.
+                        // Explicit folder updates bypass the quiet delay so UI actions publish promptly.
+                        if fs_event.get() && next_folders.lock().expect("pending folders").is_none()
                         {
-                            match changed.recv_timeout(Duration::from_millis(50)) {
-                                Ok(next) => take(next),
-                                Err(_) => break,
+                            let start = Instant::now();
+                            while !cancelled.load(Ordering::Relaxed)
+                                && start.elapsed() < Duration::from_millis(250)
+                            {
+                                match changed.recv_timeout(Duration::from_millis(50)) {
+                                    Ok(next) => {
+                                        take(next);
+                                        if next_folders.lock().expect("pending folders").is_some() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
                             }
                         }
                     }
@@ -1105,6 +1287,7 @@ impl Index {
                 if cancelled.load(Ordering::Relaxed) {
                     return;
                 }
+                let updated_folders = next_folders.lock().expect("pending folders").take();
                 paths = paths.iter().filter_map(|path| tree.resolve(path)).collect();
                 let expanded = directories.lock().expect("expanded directories").clone();
                 directory_stamps.retain(|path, _| expanded.contains(path));
@@ -1142,23 +1325,81 @@ impl Index {
                     }
                 }
                 ticks = ticks.wrapping_add(1);
-                if ticks.is_multiple_of(20) && stamps.iter().any(|(p, old)| stamp(p) != *old) {
+                if updated_folders.is_none()
+                    && ticks.is_multiple_of(20)
+                    && stamps.iter().any(|(p, old)| stamp(p) != *old)
+                {
                     rescan = true;
                 }
-                let publish = if rescan {
-                    tree = Tree::scan(&folders, &cancelled);
-                    true
-                } else if paths.is_empty() {
-                    false
-                } else {
-                    match tree.apply(paths, &cancelled) {
-                        Some(changed) => changed,
-                        None => {
-                            tree = Tree::scan(&folders, &cancelled);
-                            true
+
+                let mut folder_watch_errors = Vec::new();
+                if let Some(ref desired) = updated_folders {
+                    let desired_roots: HashSet<PathBuf> =
+                        desired.iter().map(|f| f.path.clone()).collect();
+                    if let Some(watcher) = &mut watcher {
+                        for old_root in watched_roots
+                            .difference(&desired_roots)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                        {
+                            let _ = watcher.unwatch(&old_root);
+                            watched_roots.remove(&old_root);
+                        }
+                        watch_failed_roots.retain(|root| desired_roots.contains(root));
+                        for root in &desired_roots {
+                            if !watched_roots.contains(root) && !watch_failed_roots.contains(root) {
+                                match watcher.watch(root, RecursiveMode::Recursive) {
+                                    Ok(()) => {
+                                        watched_roots.insert(root.clone());
+                                    }
+                                    Err(e) => {
+                                        folder_watch_errors.push(e.to_string());
+                                        watch_failed_roots.insert(root.clone());
+                                    }
+                                }
+                            }
                         }
                     }
+                    poll_everything = watcher.is_none() || !watch_failed_roots.is_empty();
+                }
+
+                let mut publish = if rescan {
+                    if let Some(desired) = updated_folders {
+                        folders = desired;
+                    }
+                    stamps = Vec::new();
+                    tree.clear();
+                    tree = Tree::scan(&folders, &cancelled);
+                    true
+                } else {
+                    let mut changed_tree = false;
+                    if !paths.is_empty() {
+                        match tree.apply(paths, &cancelled) {
+                            Some(applied) => changed_tree |= applied,
+                            None => {
+                                rescan = true;
+                            }
+                        }
+                    }
+                    if rescan {
+                        if let Some(desired) = updated_folders {
+                            folders = desired;
+                        }
+                        stamps = Vec::new();
+                        tree.clear();
+                        tree = Tree::scan(&folders, &cancelled);
+                        true
+                    } else if let Some(desired) = updated_folders {
+                        folders = desired;
+                        changed_tree | tree.update_folders(&folders, &cancelled)
+                    } else {
+                        changed_tree
+                    }
                 };
+                if !folder_watch_errors.is_empty() {
+                    tree.errors.append(&mut folder_watch_errors);
+                    publish = true;
+                }
                 if publish {
                     stamps = tree.polled(poll_everything);
                     if cancelled.load(Ordering::Acquire) {
@@ -1172,6 +1413,8 @@ impl Index {
             latest,
             directory_changes,
             expanded,
+            pending_folders,
+            wake,
             stop,
         }
     }
@@ -1194,6 +1437,7 @@ impl Index {
 impl Drop for Index {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        let _ = self.wake.try_send(Change::Folders);
     }
 }
 
@@ -1660,6 +1904,101 @@ mod incremental_tests {
         // Touching an unchanged file, or a path outside the project, publishes nothing new.
         assert_eq!(tree.apply(vec![root.join("src/a.rs")], &stop), Some(false));
         assert_eq!(tree.apply(vec![dir.path().join("elsewhere")], &stop), None);
+    }
+
+    #[test]
+    fn incremental_folder_add_remove_rule_change_and_overlap_fallback_match_full_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_a = dir.path().join("alpha");
+        let root_b = dir.path().join("beta");
+        let root_c = dir.path().join("alpha/nested");
+        for p in [
+            root_a.join("src/one.rs"),
+            root_a.join("nested/two.rs"),
+            root_b.join("lib/three.rs"),
+            root_b.join("lib/ignored.tmp"),
+            root_b.join("extra.rs"),
+        ] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+        let stop = AtomicBool::new(false);
+        let fa = folder(&root_a);
+        let fb = folder(&root_b);
+        let mut fb_strict = folder(&root_b);
+        fb_strict.rules = Rules::new(&["*.tmp".into(), "extra.rs".into()], &[], &[]).unwrap();
+        let fc_overlapping = folder(&root_c);
+
+        let mut tree = Tree::scan(std::slice::from_ref(&fa), &stop);
+        let check = |tree: &Tree, folders: &[Folder]| {
+            let full = Tree::scan(folders, &stop);
+            assert_eq!(tree.files, full.files);
+            assert_eq!(tree.directories, full.directories);
+            let actual: Vec<_> = tree.candidates.iter().map(|c| c.label.clone()).collect();
+            let expected: Vec<_> = full.candidates.iter().map(|c| c.label.clone()).collect();
+            assert_eq!(actual, expected);
+        };
+
+        // 1. Disjoint folder addition does not re-walk kept folders and matches full scan.
+        // Prove `root_a` is NOT re-walked by creating an unreported file in `root_a` first.
+        let unreported_a = root_a.join("src/unwalked.rs");
+        std::fs::write(&unreported_a, "x").unwrap();
+        assert!(tree.update_folders(&[fa.clone(), fb.clone()], &stop));
+        assert!(
+            !tree.files.contains(&unreported_a),
+            "adding folder B must not re-walk unchanged folder A"
+        );
+        std::fs::remove_file(&unreported_a).unwrap();
+        check(&tree, &[fa.clone(), fb.clone()]);
+
+        // 2. Caption-only change does no work.
+        let mut fa_renamed = fa.clone();
+        fa_renamed.name = "Renamed".into();
+        assert!(!tree.update_folders(&[fa_renamed, fb.clone()], &stop));
+
+        // 3. Rule change on folder B updates only folder B.
+        assert!(tree.update_folders(&[fa.clone(), fb_strict.clone()], &stop));
+        check(&tree, &[fa.clone(), fb_strict.clone()]);
+
+        // 4. Overlapping root falls back cleanly to full scan.
+        assert!(tree.update_folders(
+            &[fc_overlapping.clone(), fa.clone(), fb_strict.clone()],
+            &stop
+        ));
+        check(
+            &tree,
+            &[fc_overlapping.clone(), fa.clone(), fb_strict.clone()],
+        );
+
+        // 5. Removing folders down to one disjoint root and via Index::set_folders works end-to-end.
+        assert!(tree.update_folders(std::slice::from_ref(&fb), &stop));
+        check(&tree, std::slice::from_ref(&fb));
+
+        let index = Index::start(vec![fa.clone()], false);
+        let wait = |want: &dyn Fn(&Snapshot) -> bool| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(20) {
+                if let Some(snapshot) = index.poll()
+                    && want(&snapshot)
+                {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            false
+        };
+        assert!(wait(&|s| s.files.len() == 2));
+        index.set_folders(vec![fa.clone(), fb.clone()]);
+        assert!(wait(&|s| s.files.len() == 4));
+        // Polling continues to track newly added folders after set_folders.
+        std::fs::write(root_b.join("lib/polled_new.rs"), "x").unwrap();
+        assert!(wait(&|s| {
+            s.files.iter().any(|p| p.ends_with("lib/polled_new.rs"))
+        }));
+        index.set_folders(vec![fa]);
+        assert!(wait(&|s| {
+            s.files.len() == 2 && s.files.iter().all(|p| p.starts_with(&root_a))
+        }));
     }
     #[test]
     fn index_follows_creations_and_removals_on_disk() {

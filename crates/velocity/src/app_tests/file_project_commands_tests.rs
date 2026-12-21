@@ -322,3 +322,34 @@ fn block_command_and_report_a_bug_menu() {
         format!("{}/issues", env!("CARGO_PKG_REPOSITORY"))
     );
 }
+
+#[test]
+fn project_switch_prunes_parked_sheet_views_without_prior_tab_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let f1 = write(dir.path(), "one.txt", "first document\n");
+    let f2 = write(dir.path(), "two.txt", "second document\n");
+    let project = write(dir.path(), "next.sublime-project", "{}");
+    let broken = write(dir.path(), "broken.sublime-project", "{ invalid");
+    let mut a = app();
+    a.workspace
+        .open(crate::cli::FileLocation::path_only(f1))
+        .unwrap();
+    a.sync_active_view();
+    let first_sheet = a.workspace.tabs[a.workspace.active].sheet;
+    a.workspace
+        .open(crate::cli::FileLocation::path_only(f2))
+        .unwrap();
+    a.sync_active_view();
+    assert_eq!(a.workspace.closed_sheet_generation, 0);
+    assert!(a.sheet_views.contains_key(&first_sheet));
+
+    // A failed switch preserves both tabs and parked views.
+    assert!(a.switch_to_project(None, broken).is_err());
+    assert_eq!(a.workspace.tabs.len(), 2);
+    assert!(a.sheet_views.contains_key(&first_sheet));
+
+    // A valid switch immediately releases parked views and clears stale view_buffer.
+    a.switch_to_project(None, project).unwrap();
+    assert!(a.sheet_views.is_empty());
+    assert!(a.view_buffer.is_none());
+}
