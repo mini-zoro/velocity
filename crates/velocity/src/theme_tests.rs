@@ -532,3 +532,148 @@ fn build_errors_use_html_annotations_without_phantom_rows_and_escape_markup() {
             .any(|r| r.rect.width == 2.)
     );
 }
+
+fn paint_panels(workspace: &Workspace) -> Scene {
+    let mut panels = Panels::new(workspace, false);
+    panels.layout(Size {
+        width: 900.,
+        height: 600.,
+    });
+    let mut scene = Scene::default();
+    panels.paint(workspace, &mut scene);
+    scene
+}
+
+#[test]
+fn theme_pack_textures_stay_compressed_until_the_selected_theme_paints_them() {
+    // An unselected pack costs no decoded RGBA.
+    let baseline_profile = tempfile::tempdir().unwrap();
+    let baseline = Workspace::new(
+        Text::new(),
+        Some(baseline_profile.path().into()),
+        None,
+        false,
+    )
+    .unwrap();
+    paint_panels(&baseline);
+    let baseline_textures = baseline.themes.ui.borrow().decoded_texture_count();
+
+    let profile = tempfile::tempdir().unwrap();
+    let pack = profile.path().join("Themes/Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    for (name, bytes) in [
+        (
+            "bg.png",
+            &include_bytes!("../resources/Packages/Theme - Velocity/close.png")[..],
+        ),
+        (
+            "bg@2x.png",
+            &include_bytes!("../resources/Packages/Theme - Velocity/close@2x.png")[..],
+        ),
+    ] {
+        std::fs::write(pack.join(name), bytes).unwrap();
+    }
+    std::fs::write(
+        pack.join("Pack.velocity-theme"),
+        r##"{"name":"Pack","appearance":"dark","ui":{"rules":[{"class":"status_bar","layer0.texture":"Themes/Pack/bg.png","layer0.tint":"#ffffff","layer0.opacity":1.0}]}}"##,
+    )
+    .unwrap();
+    let unselected = Workspace::new(Text::new(), Some(profile.path().into()), None, false).unwrap();
+    paint_panels(&unselected);
+    assert_eq!(
+        unselected.themes.ui.borrow().decoded_texture_count(),
+        baseline_textures,
+        "an unselected pack's images are not decoded"
+    );
+    let unselected_names = unselected.themes.ui.borrow().decoded_texture_names();
+    assert!(
+        unselected_names
+            .iter()
+            .all(|name| !name.starts_with("Themes/Pack/")),
+        "an unselected pack's images stay compressed: {unselected_names:?}"
+    );
+
+    // Selecting the pack decodes its painted texture on demand.
+    let prefs = profile
+        .path()
+        .join("Packages/User/Preferences.sublime-settings");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(&prefs, r#"{"theme":"Pack.velocity-theme"}"#).unwrap();
+    let selected = Workspace::new(Text::new(), Some(profile.path().into()), None, false).unwrap();
+    let scene = paint_panels(&selected);
+    assert!(
+        scene
+            .layers
+            .iter()
+            .flat_map(|l| &l.surfaces)
+            .any(|s| matches!(s, Surface::Image(_))),
+        "the selected theme paints its texture"
+    );
+    let names = selected.themes.ui.borrow().decoded_texture_names();
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| name.starts_with("Themes/Pack/"))
+            .collect::<Vec<_>>(),
+        vec!["Themes/Pack/bg.png"],
+        "only the painted density variant of the selected theme's texture decodes"
+    );
+}
+
+#[test]
+fn resource_reload_keeps_the_shared_theme_handle_and_releases_old_textures() {
+    let profile = tempfile::tempdir().unwrap();
+    let user = profile.path().join("Packages/User");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("retina@2x.png"),
+        include_bytes!("../resources/Packages/Theme - Velocity/close@2x.png"),
+    )
+    .unwrap();
+    let theme_path = user.join("Velocity.sublime-theme");
+    std::fs::write(
+        &theme_path,
+        r##"{"rules":[{"class":"status_bar","layer0.texture":"User/retina.png","layer0.tint":"#ffffff","layer0.opacity":1.0}]}"##,
+    )
+    .unwrap();
+    let mut w = Workspace::new(Text::new(), Some(profile.path().into()), None, false).unwrap();
+    let shared = w.themes.ui.clone();
+    assert!(std::rc::Rc::ptr_eq(&w.editor().theme, &shared));
+    w.themes.ui.borrow_mut().density = 2.;
+    let scene = paint_panels(&w);
+    assert!(
+        scene
+            .layers
+            .iter()
+            .flat_map(|l| &l.surfaces)
+            .any(|s| matches!(s, Surface::Image(_)))
+    );
+    let names = shared.borrow().decoded_texture_names();
+    assert!(
+        names.iter().any(|name| name == "User/retina.png"),
+        "the painted texture decoded: {names:?}"
+    );
+    let strong = std::rc::Rc::strong_count(&shared);
+
+    std::fs::write(
+        &theme_path,
+        r##"{"rules":[{"class":"status_bar","layer0.tint":"#654321"}]}"##,
+    )
+    .unwrap();
+    w.wait_resources();
+    assert!(
+        std::rc::Rc::ptr_eq(&shared, &w.themes.ui),
+        "reload keeps the shared ThemeUi handle so editors follow the new theme"
+    );
+    assert!(std::rc::Rc::ptr_eq(&w.editor().theme, &shared));
+    assert_eq!(
+        std::rc::Rc::strong_count(&shared),
+        strong,
+        "reload does not keep a second theme generation alive"
+    );
+    assert_eq!(
+        shared.borrow().decoded_texture_count(),
+        0,
+        "reload releases the previous theme's decoded textures"
+    );
+}

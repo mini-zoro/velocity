@@ -102,6 +102,36 @@ struct Texture {
     image: Arc<Image>,
     density: f32,
 }
+/// One density slot of a theme texture. Decoding is deferred until the active theme
+/// actually paints the resource, so packs that are not selected stay compressed.
+#[derive(Clone, Debug, Default)]
+enum TextureSlot {
+    #[default]
+    Unloaded,
+    /// The resource has no readable variant at this density; do not retry every frame.
+    Missing,
+    Ready(Texture),
+}
+fn decoded_texture(image: DecodedTexture) -> Texture {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    image.resource.hash(&mut hash);
+    image.rgba.hash(&mut hash);
+    Texture {
+        density: f32::from(image.scale),
+        image: Arc::new(Image {
+            logical_size: image.logical_size(),
+            id: hash.finish(),
+            width: image.width,
+            height: image.height,
+            rgba: image.rgba.into(),
+        }),
+    }
+}
+fn store_texture(variants: &mut [TextureSlot; 3], texture: Texture) {
+    let index = (texture.density.round() as usize).saturating_sub(1).min(2);
+    variants[index] = TextureSlot::Ready(texture);
+}
 #[derive(Clone, Copy, Debug)]
 struct Motion {
     from: Color,
@@ -339,7 +369,7 @@ const SWEEP_EVERY: u64 = 120;
 /// Painted frames a widget may go unstyled before its entries are dropped.
 const SWEEP_AGE: u64 = 240;
 /// One UI-thread resolver. Call `begin_frame` before painting, and request another frame only
-/// while `animating` is true. Resource loading and decoding happen before `insert_texture`.
+/// while `animating` is true. Theme textures decode on first paint at the current density.
 #[derive(Debug)]
 pub struct ThemeUi {
     resolver: Resolver,
@@ -352,7 +382,7 @@ pub struct ThemeUi {
     pub revision: u64,
     /// Minihtml metrics; native fonts are explicitly enabled by the application at window startup.
     pub metrics: std::rc::Rc<crate::minihtml::Metrics>,
-    textures: fnv::FnvHashMap<String, [Option<Texture>; 3]>,
+    textures: std::cell::RefCell<fnv::FnvHashMap<String, [TextureSlot; 3]>>,
     /// Target backing density; decoded variants are selected without frame-path I/O.
     pub density: f32,
     accessibility: vel_platform::accessibility::Preferences,
@@ -380,7 +410,7 @@ pub struct PreparedUi {
     scheme_color: Color,
     accent_color: Color,
     palette: Palette,
-    textures: fnv::FnvHashMap<String, [Option<Texture>; 3]>,
+    textures: fnv::FnvHashMap<String, [TextureSlot; 3]>,
     setting_keys: Option<Vec<String>>,
     revision: u64,
 }
@@ -456,7 +486,7 @@ impl ThemeUi {
             scheme_color: self.scheme_color,
             accent_color: self.accent_color,
             palette: self.palette,
-            textures: self.textures,
+            textures: self.textures.into_inner(),
             setting_keys: self.setting_keys,
             revision: self.revision,
         }
@@ -469,11 +499,30 @@ impl ThemeUi {
             scheme_color: prepared.scheme_color,
             accent_color: prepared.accent_color,
             palette: prepared.palette,
-            textures: prepared.textures,
+            textures: std::cell::RefCell::new(prepared.textures),
             setting_keys: prepared.setting_keys,
             revision: prepared.revision,
             ..Self::default()
         }
+    }
+    /// Applies worker-prepared paint data in place, keeping this UI's metrics, density and
+    /// caches. A resource reload keeps the shared handle, so editors that cloned it follow
+    /// the new theme and the previous theme's decoded textures are released.
+    pub fn adopt_prepared(&mut self, prepared: PreparedUi) {
+        self.resolver = prepared.resolver;
+        self.unconditional = prepared.unconditional;
+        self.scheme_color = prepared.scheme_color;
+        self.accent_color = prepared.accent_color;
+        self.palette = prepared.palette;
+        self.textures = std::cell::RefCell::new(prepared.textures);
+        self.setting_keys = prepared.setting_keys;
+        self.revision += 1;
+        self.settings.clear();
+        self.states.clear();
+        self.prepared.clear();
+        self.widgets.clear();
+        self.fitted.borrow_mut().clear();
+        self.active = false;
     }
     /// Replaces the compiled theme and palette, invalidating cached styles/transitions.
     pub fn replace(&mut self, theme: Arc<Theme>, palette: Palette) {
@@ -487,6 +536,7 @@ impl ThemeUi {
             .unwrap_or(Color::rgb(131, 197, 232));
         self.palette = palette;
         self.revision += 1;
+        self.textures.borrow_mut().clear();
         self.states.clear();
         self.prepared.clear();
         self.widgets.clear();
@@ -596,23 +646,39 @@ impl ThemeUi {
     }
     /// Retains a decoded density variant under its original, unsuffixed resource name.
     pub fn insert_texture(&mut self, name: String, image: DecodedTexture) {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        image.resource.hash(&mut hash);
-        image.rgba.hash(&mut hash);
-        let texture = Texture {
-            density: f32::from(image.scale),
-            image: Arc::new(Image {
-                logical_size: image.logical_size(),
-                id: hash.finish(),
-                width: image.width,
-                height: image.height,
-                rgba: image.rgba.into(),
-            }),
-        };
-        self.textures
+        let texture = decoded_texture(image);
+        let mut textures = self.textures.borrow_mut();
+        let variants = textures
             .entry(name.trim_start_matches("Packages/").into())
-            .or_default()[image.scale.saturating_sub(1).min(2) as usize] = Some(texture);
+            .or_default();
+        store_texture(variants, texture);
+    }
+    /// Number of distinct decoded texture images currently resident, for diagnostics.
+    pub fn decoded_texture_count(&self) -> usize {
+        let textures = self.textures.borrow();
+        let mut seen = std::collections::HashSet::new();
+        textures
+            .values()
+            .flat_map(|variants| variants.iter())
+            .filter_map(|slot| match slot {
+                TextureSlot::Ready(texture) => Some(Arc::as_ptr(&texture.image) as usize),
+                _ => None,
+            })
+            .filter(|pointer| seen.insert(*pointer))
+            .count()
+    }
+    /// Resource names that currently hold a decoded texture, for diagnostics and tests.
+    pub fn decoded_texture_names(&self) -> Vec<String> {
+        self.textures
+            .borrow()
+            .iter()
+            .filter(|(_, variants)| {
+                variants
+                    .iter()
+                    .any(|slot| matches!(slot, TextureSlot::Ready(_)))
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
     }
     /// Resolves changed widget inputs; unchanged paths/settings reuse paint data while
     /// transitions and texture sequences continue sampling the current frame clock.
@@ -829,14 +895,69 @@ impl ThemeUi {
         self.active |= active;
         style
     }
-    fn texture(&self, resource: &str) -> Option<&Texture> {
-        let variants = self
-            .textures
-            .get(resource.trim_start_matches("Packages/"))?;
+    /// Decodes a resource at the requested density from the shared image bytes. A missing
+    /// or unreadable resource is remembered so painting does not retry it every frame.
+    fn decode_texture(&self, name: &str, index: usize) -> Option<Texture> {
+        let decoded = vel_theme::load_texture(
+            name,
+            (index + 1) as f32,
+            Default::default(),
+            true,
+            false,
+            |path| {
+                Ok(self
+                    .metrics
+                    .image_resource(&format!("Packages/{path}"))
+                    .map(|bytes| bytes.to_vec()))
+            },
+        );
+        let mut textures = self.textures.borrow_mut();
+        let variants = textures.entry(name.to_owned()).or_default();
+        match decoded {
+            Ok(image) => {
+                let texture = decoded_texture(image);
+                store_texture(variants, texture.clone());
+                // A fallback density answered this request; remember it so the requested
+                // slot does not decode again on the next frame.
+                if matches!(variants[index], TextureSlot::Unloaded) {
+                    variants[index] = TextureSlot::Ready(texture.clone());
+                }
+                Some(texture)
+            }
+            Err(_) => {
+                if matches!(variants[index], TextureSlot::Unloaded) {
+                    variants[index] = TextureSlot::Missing;
+                }
+                None
+            }
+        }
+    }
+    fn texture(&self, resource: &str) -> Option<Texture> {
+        let name = resource.trim_start_matches("Packages/");
         let index = (self.density.ceil().clamp(1., 3.) as usize) - 1;
-        variants[index]
-            .as_ref()
-            .or_else(|| variants.iter().rev().flatten().next())
+        {
+            let textures = self.textures.borrow();
+            if let Some(slot) = textures.get(name).map(|variants| &variants[index]) {
+                match slot {
+                    TextureSlot::Ready(texture) => return Some(texture.clone()),
+                    TextureSlot::Unloaded => {}
+                    TextureSlot::Missing => {}
+                }
+            }
+        }
+        if let Some(texture) = self.decode_texture(name, index) {
+            return Some(texture);
+        }
+        // Fall back to a variant already decoded at another density.
+        let textures = self.textures.borrow();
+        textures
+            .get(name)?
+            .iter()
+            .rev()
+            .find_map(|slot| match slot {
+                TextureSlot::Ready(texture) => Some(texture.clone()),
+                _ => None,
+            })
     }
     /// Paints theme layers in order, including nine-slice textures and shadows.
     pub fn surface(&self, layer: &mut Layer, style: &Style, rect: Rect, clip: Rect) {
@@ -2388,5 +2509,78 @@ mod accessibility_tests {
         ui.set_accessibility_preferences(Default::default());
         ui.request_animation();
         assert!(ui.animating());
+    }
+
+    /// Pack images decode only when the active theme paints them, at the density the
+    /// display requests; changing density decodes that variant on demand.
+    #[test]
+    fn theme_textures_decode_lazily_at_the_painted_density() {
+        let palette = Palette::default();
+        let source = r##"{"rules":[{"class":"status_bar","layer0.texture":"User/dot.png","layer0.tint":"#ffffff","layer0.opacity":1.0}]}"##;
+        let mut theme = ThemeUi::new(
+            Arc::new(Theme::parse(source, &palette).unwrap()),
+            palette.clone(),
+        );
+        let mut resources = std::collections::BTreeMap::new();
+        resources.insert(
+            "Packages/User/dot.png".into(),
+            Arc::from(
+                &include_bytes!("../../velocity/resources/Packages/Theme - Velocity/dot.png")[..],
+            ),
+        );
+        resources.insert(
+            "Packages/User/dot@2x.png".into(),
+            Arc::from(
+                &include_bytes!(
+                    "../../velocity/resources/Packages/Theme - Velocity/dot@2x.png"
+                )[..],
+            ),
+        );
+        theme.metrics.set_image_resources(resources);
+        assert_eq!(
+            theme.decoded_texture_count(),
+            0,
+            "nothing decodes before it is painted"
+        );
+        let settings = Settings::default();
+        let elements = [
+            vel_theme::Element::new("window", &[]),
+            vel_theme::Element::new("status_bar", &[]),
+        ];
+        let path = ElementPath(&elements);
+        let rect = Rect {
+            x: 0.,
+            y: 0.,
+            width: 120.,
+            height: 24.,
+        };
+        let paint = |theme: &mut ThemeUi| {
+            let style = theme.style(1, &path, &settings);
+            let mut layer = Layer::default();
+            theme.surface(&mut layer, &style, rect, rect);
+            layer
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface, Surface::Image(_)))
+        };
+        assert!(paint(&mut theme));
+        assert_eq!(
+            theme.decoded_texture_count(),
+            1,
+            "only the displayed 1x variant decodes"
+        );
+        theme.density = 2.;
+        assert!(paint(&mut theme));
+        assert_eq!(
+            theme.decoded_texture_count(),
+            2,
+            "the 2x variant decodes on demand"
+        );
+        theme.replace(Arc::new(Theme::parse(source, &palette).unwrap()), palette);
+        assert_eq!(
+            theme.decoded_texture_count(),
+            0,
+            "a replacement theme releases the previous textures"
+        );
     }
 }

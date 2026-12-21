@@ -4650,7 +4650,7 @@ impl Workspace {
                     self.ignored_user_keymaps = config.ignored_user_keymaps;
                     self.resource_reports.append(&mut config.resource_reports);
                     self.settings_diagnostics = Some(config.settings_diagnostics);
-                    self.themes = crate::theme_ui::Themes::publish(config.themes);
+                    self.themes.republish(config.themes);
                     let chrome = self.chrome_dark_for(&config.settings);
                     if let Err(e) = self.themes.select(&config.settings, chrome) {
                         self.messages.push(e);
