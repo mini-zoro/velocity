@@ -16,4 +16,4 @@ vel-config = { path = "../vel-config" }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSLocale", "NSString"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Globalization"] }
+windows-sys = { version = "=0.101.0", features = ["Win32_Globalization"] }

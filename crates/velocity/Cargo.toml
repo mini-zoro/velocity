@@ -73,7 +73,7 @@ regex-automata = "=0.4.18"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = [
+windows-sys = { version = "=0.101.0", features = [
     "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console",
     "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Pipes", "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
