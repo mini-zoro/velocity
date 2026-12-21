@@ -28,6 +28,8 @@ const LARGE_IDLE_PERIODS: u8 = 12;
 static BACKENDS: LazyLock<Mutex<Vec<Weak<Shared>>>> = LazyLock::new(Mutex::default);
 /// The background trimmer, when the process enabled one.
 static TRIMMER: OnceLock<Thread> = OnceLock::new();
+/// Optional expedited deadline for non-aging extra cache trims (e.g. end of an index batch).
+static EXPEDITE_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Limits shared by all contexts in one backend (normally one syntax set).
 #[derive(Debug, Clone)]
@@ -102,6 +104,17 @@ impl Shared {
         match self.pool.try_lock() {
             Ok(mut pool) => pool.trim_idle(),
             Err(TryLockError::Poisoned(error)) => error.into_inner().trim_idle(),
+            Err(TryLockError::WouldBlock) => IdleTrim {
+                pending: true,
+                freed_bytes: 0,
+            },
+        }
+    }
+
+    fn reap_dropped(&self) -> IdleTrim {
+        match self.pool.try_lock() {
+            Ok(mut pool) => pool.reap_dropped(),
+            Err(TryLockError::Poisoned(error)) => error.into_inner().reap_dropped(),
             Err(TryLockError::WouldBlock) => IdleTrim {
                 pending: true,
                 freed_bytes: 0,
@@ -189,6 +202,35 @@ impl Pool {
         self.armed = pending;
         IdleTrim {
             pending,
+            freed_bytes: freed,
+        }
+    }
+
+    /// Reclaims machines whose owning context matcher was dropped while the pool
+    /// lock was contended, without advancing `idle_periods` on live machines.
+    fn reap_dropped(&mut self) -> IdleTrim {
+        let mut freed = 0;
+        self.machines.retain(|_, resident| {
+            let Some(machine) = &resident.machine else {
+                return false;
+            };
+            if resident.owner.strong_count() == 0 {
+                freed += machine.bytes();
+                self.stats.idle_evictions += 1;
+                return false;
+            }
+            true
+        });
+        if self.machines.capacity() > 4 * self.machines.len().max(16) {
+            self.machines.shrink_to_fit();
+        }
+        self.prune_sets();
+        self.stats.resident_bytes = self.stats.resident_bytes.saturating_sub(freed);
+        if self.machines.is_empty() {
+            self.armed = false;
+        }
+        IdleTrim {
+            pending: self.armed,
             freed_bytes: freed,
         }
     }
@@ -446,6 +488,16 @@ pub fn trim_idle_machines() -> IdleTrim {
     total
 }
 
+fn reap_dropped_machines() -> IdleTrim {
+    let mut total = IdleTrim::default();
+    for backend in live_backends() {
+        let pass = backend.reap_dropped();
+        total.pending |= pass.pending;
+        total.freed_bytes += pass.freed_bytes;
+    }
+    total
+}
+
 /// Evicts compiled candidate machines regardless of size or last use. Takes
 /// each pool's lock so an in-progress query finishes before its machine leaves.
 pub fn trim_pressure_machines() {
@@ -482,15 +534,55 @@ pub fn enable_idle_trim_with(period: Duration, after: fn(), extra: fn() -> (bool
             .name("regex-idle-trim".into())
             .spawn(move || {
                 loop {
-                    std::thread::park();
+                    if EXPEDITE_DEADLINE
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_none()
+                    {
+                        std::thread::park();
+                    }
+                    let mut next_period = Instant::now() + period;
                     loop {
-                        std::thread::sleep(period);
+                        let now = Instant::now();
+                        let expedite = *EXPEDITE_DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
+                        let target = match expedite {
+                            Some(due) if due < next_period => due,
+                            _ => next_period,
+                        };
+                        if target > now {
+                            std::thread::park_timeout(target - now);
+                            continue;
+                        }
+                        let now = Instant::now();
+                        let full_period_due = now >= next_period;
+                        let expedited_due = {
+                            let mut slot =
+                                EXPEDITE_DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_some_and(|due| now >= due) {
+                                *slot = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if !full_period_due && !expedited_due {
+                            continue;
+                        }
                         let (pending, freed) = extra();
-                        let pass = trim_idle_machines();
+                        let pass = if full_period_due {
+                            next_period = Instant::now() + period;
+                            trim_idle_machines()
+                        } else {
+                            reap_dropped_machines()
+                        };
                         if freed || pass.freed_bytes != 0 {
                             after();
                         }
-                        if !pending && !pass.pending {
+                        let more_expedited = EXPEDITE_DEADLINE
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some();
+                        if !pending && !pass.pending && !more_expedited {
                             break;
                         }
                     }
@@ -509,6 +601,16 @@ pub fn wake_idle_trim() {
     if let Some(trimmer) = TRIMMER.get() {
         trimmer.unpark();
     }
+}
+
+/// Schedules an expedited `extra` + orphaned-machine trim pass after `settle`,
+/// coalescing overlapping completions without advancing live machine idle ages.
+pub fn wake_idle_trim_soon(settle: Duration) {
+    let due = Instant::now() + settle;
+    let mut deadline = EXPEDITE_DEADLINE.lock().unwrap_or_else(|e| e.into_inner());
+    *deadline = Some(deadline.map_or(due, |prev| prev.max(due)));
+    drop(deadline);
+    wake_idle_trim();
 }
 impl MultiDfa {
     /// Creates an independent bounded pool; clones share its machines and limits.
