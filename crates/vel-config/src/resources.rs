@@ -1,20 +1,72 @@
 //! Package resources with zip/loose overrides and deterministic User-last order.
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 const MAX_LOOSE_DEPTH: usize = 32;
 const MAX_LOOSE_ENTRIES: usize = 50_000;
+/// Backing bytes of a package resource. Image files from archives and loose folders are
+/// shared with UI consumers instead of being copied into a second map.
+#[derive(Clone, Debug)]
+pub enum ResourceBytes {
+    /// Shipped embedded data, borrowed from the binary.
+    Static(&'static [u8]),
+    /// Non-image resource data owned by the resource map.
+    Owned(Vec<u8>),
+    /// Image resource data shared by reference.
+    Shared(Arc<[u8]>),
+}
+impl ResourceBytes {
+    fn from_file(path: &str, bytes: Vec<u8>) -> Self {
+        if is_image_path(path) {
+            Self::Shared(Arc::from(bytes))
+        } else {
+            Self::Owned(bytes)
+        }
+    }
+    /// Returns the payload as a shared buffer, cloning the Arc when it is already shared.
+    pub fn shared(&self) -> Arc<[u8]> {
+        match self {
+            Self::Shared(bytes) => Arc::clone(bytes),
+            Self::Static(bytes) => Arc::from(*bytes),
+            Self::Owned(bytes) => Arc::from(bytes.as_slice()),
+        }
+    }
+}
+impl std::ops::Deref for ResourceBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Static(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+impl AsRef<[u8]> for ResourceBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+impl From<Vec<u8>> for ResourceBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Owned(bytes)
+    }
+}
+fn is_image_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| matches!(ext, "png" | "jpg" | "jpeg" | "gif"))
+}
 /// Effective resource content and provenance.
 #[derive(Clone, Debug)]
 pub struct Resource {
     /// `Packages/<package>/<relative path>`.
     pub path: String,
     /// UTF-8 data (validated by `text`).
-    pub bytes: Cow<'static, [u8]>,
+    pub bytes: ResourceBytes,
     /// Archive or loose file on disk.
     pub origin: PathBuf,
     tier: Tier,
@@ -68,7 +120,7 @@ impl Resources {
             path.into(),
             Resource {
                 path: path.into(),
-                bytes: Cow::Borrowed(bytes),
+                bytes: ResourceBytes::Static(bytes),
                 origin,
                 tier: Tier::Shipped,
             },
@@ -83,7 +135,7 @@ impl Resources {
             path.into(),
             Resource {
                 path: path.into(),
-                bytes: bytes.into(),
+                bytes: ResourceBytes::from_file(path, bytes),
                 origin,
                 tier,
             },
@@ -937,7 +989,7 @@ pub fn read_one(data: &Path, path: &str) -> Result<Option<Resource>, String> {
     };
     Ok(Some(Resource {
         path: path.into(),
-        bytes: bytes.into(),
+        bytes: ResourceBytes::from_file(path, bytes),
         origin,
         tier: Tier::Loose,
     }))
@@ -1017,6 +1069,27 @@ fn themes_directory_loads_files_folders_and_zip_packs_with_loose_precedence() {
     );
     // Matching returns all three .velocity-theme entries.
     assert_eq!(resources.matching(".velocity-theme").len(), 3);
+}
+
+#[cfg(test)]
+#[test]
+fn image_resources_share_their_stored_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let user = root.path().join("Packages/User");
+    fs::create_dir_all(&user).unwrap();
+    fs::write(user.join("icon.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    fs::write(user.join("Fixture.sublime-settings"), b"{}").unwrap();
+    let mut resources = Resources::default();
+    resources.load(root.path()).unwrap();
+    let icon = resources.get("Packages/User/icon.png").unwrap();
+    assert!(
+        Arc::ptr_eq(&icon.bytes.shared(), &icon.bytes.shared()),
+        "image bytes are shared instead of copied for each consumer"
+    );
+    let settings = resources
+        .get("Packages/User/Fixture.sublime-settings")
+        .unwrap();
+    assert_eq!(&*settings.bytes, b"{}");
 }
 
 fn read_limited(reader: &mut impl Read, bytes: &mut Vec<u8>) -> Result<(), String> {

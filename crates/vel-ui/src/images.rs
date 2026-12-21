@@ -176,6 +176,10 @@ impl Images {
         before
     }
 
+    /// Raw bytes of an installed package image, shared without copying.
+    pub fn resource(&self, path: &str) -> Option<Arc<[u8]>> {
+        self.resources.borrow().get(path).cloned()
+    }
     pub fn set_resources(&self, resources: BTreeMap<String, Arc<[u8]>>) {
         *self.resources.borrow_mut() = Arc::new(resources);
         self.resource_epoch.set(self.resource_epoch.get() + 1);
