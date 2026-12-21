@@ -43,6 +43,10 @@ impl Metrics {
         }
         self.images.trim_inactive()
     }
+    /// Raw bytes of a package image, shared with the minihtml image store.
+    pub fn image_resource(&self, path: &str) -> Option<std::sync::Arc<[u8]>> {
+        self.images.resource(path)
+    }
     /// Installs package image bytes; decoding is asynchronous and never runs in painting.
     pub fn set_image_resources(
         &self,

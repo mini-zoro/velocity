@@ -107,7 +107,7 @@ impl Themes {
         let images = [".png", ".jpg", ".jpeg", ".gif"]
             .into_iter()
             .flat_map(|suffix| resources.matching(suffix))
-            .map(|r| (r.path.clone(), Arc::from(r.bytes.as_ref())))
+            .map(|r| (r.path.clone(), r.bytes.shared()))
             .collect();
         let ui = Rc::try_unwrap(themes.ui)
             .expect("worker theme has a single owner")
@@ -156,6 +156,29 @@ impl Themes {
     pub fn initial_dark(&self) -> bool {
         self.initial_dark
     }
+    /// Applies newly prepared configuration to this instance, keeping the shared
+    /// `ThemeUi` handle and its metrics. Editors that cloned the handle observe the new
+    /// theme, and the previous theme's decoded textures are released.
+    pub fn republish(&mut self, prepared: Prepared) {
+        self.ui.borrow_mut().adopt_prepared(prepared.ui);
+        self.ui
+            .borrow()
+            .metrics
+            .set_image_resources(prepared.images);
+        self.sources = prepared.sources;
+        self.compiled = prepared.compiled;
+        self.unconditional = prepared.unconditional;
+        self.guards = prepared.guards;
+        self.palettes = prepared.palettes;
+        self.paired_schemes = prepared.paired_schemes;
+        self.unified_file_icons = prepared.unified_file_icons;
+        self.unified_errors = prepared.unified_errors;
+        self.mappings = prepared.mappings;
+        self.icon_paths = prepared.icon_paths;
+        self.icons = prepared.icons;
+        self.selected = prepared.selected;
+        self.initial_dark = prepared.initial_dark;
+    }
     pub fn load(
         resources: &Resources,
         schemes: &BTreeMap<String, Arc<vel_color_scheme::ColorScheme>>,
@@ -198,7 +221,6 @@ impl Themes {
             }
         }
         let mut icon_paths = BTreeMap::new();
-        let mut texture_names = std::collections::BTreeSet::new();
         for r in resources.matching(".png") {
             let relative = r.path.trim_start_matches("Packages/");
             let relative = relative
@@ -208,7 +230,6 @@ impl Themes {
             if let Some(name) = relative.rsplit('/').next() {
                 icon_paths.insert(name.trim_end_matches(".png").into(), relative.clone());
             }
-            texture_names.insert(relative);
         }
         let mut ui = ThemeUi::default();
         let mut keys = Vec::new();
@@ -245,34 +266,6 @@ impl Themes {
         if literal_settings {
             ui.set_setting_keys(keys);
         }
-
-        // Decode off the frame path. Density variants remain in resource storage for later screens.
-        for name in texture_names {
-            for density in [1., 2., 3.] {
-                match vel_theme::load_texture(
-                    &name,
-                    density,
-                    Default::default(),
-                    true,
-                    false,
-                    |p| {
-                        Ok(resources
-                            .get(&format!("Packages/{p}"))
-                            .map(|r| r.bytes.to_vec()))
-                    },
-                ) {
-                    Ok(image) => ui.insert_texture(name.clone(), image),
-                    Err(e) => messages.push(e.to_string()),
-                }
-            }
-        }
-        let mut image_resources = BTreeMap::new();
-        for suffix in [".png", ".jpg", ".jpeg", ".gif"] {
-            for r in resources.matching(suffix) {
-                image_resources.insert(r.path.clone(), Arc::from(r.bytes.as_ref()));
-            }
-        }
-        ui.metrics.set_image_resources(image_resources);
         let mut palettes: BTreeMap<String, Palette> = schemes
             .iter()
             .map(|(name, scheme)| (name.clone(), Palette::from_scheme(scheme)))
