@@ -2880,6 +2880,21 @@ impl App {
             self.named_changed(window, false);
             return result;
         }
+        if !self.active_group_has_editor()
+            && self.panels.input().is_none()
+            && args["_context_sheet"].is_null()
+            && self.workspace.editor().registry.kind(name) == Some(vel_commands::Kind::TextCommand)
+        {
+            if matches!(
+                name,
+                "insert" | "insert_snippet" | "paste" | "paste_and_indent" | "paste_from_history"
+            ) {
+                self.workspace.new_file()?;
+                self.sync_active_view();
+            } else {
+                return Ok(());
+            }
+        }
         if let Some(window) = window {
             self.workspace.editor_mut().clipboard = window.clipboard_text().unwrap_or_default();
         }
@@ -4496,6 +4511,14 @@ impl App {
             } else if !reused {
                 self.view.restore_scroll_position(&tab.editor, position);
             }
+        } else if self.active_group_has_editor()
+            && let Some(bounds) = self.sheet_bounds.get(&current)
+        {
+            self.content = *bounds;
+            self.view.size = Size {
+                width: bounds.width,
+                height: bounds.height,
+            };
         }
         self.inactive_image_decodes.retain(|&sheet| {
             let Some(view) = self.sheet_views.get_mut(&sheet) else {
@@ -4889,11 +4912,14 @@ impl App {
         let mut theme_animating = false;
         let active = self.workspace.active;
         let focused = self.workspace.tabs[active].sheet;
-        let editor_caret = self.editor_caret_has_focus();
+        let active_group_has_focus = self.active_group_has_editor();
+        let editor_caret = active_group_has_focus && self.editor_caret_has_focus();
         let focused_tab = if self.workspace.tabs[active].goto_preview {
             self.workspace.workbench.groups[self.workspace.workbench.active].focused
-        } else {
+        } else if active_group_has_focus {
             Some(focused)
+        } else {
+            None
         };
         let mut scene = vel_render::scene::Scene {
             background: self.view.editor_background(self.workspace.editor()),
@@ -4919,7 +4945,8 @@ impl App {
         } else {
             0.
         };
-        let tab_width = f64::from(tabset_style.tab_width).max(72.);
+        let tab_max_width = f64::from(tabset_style.tab_width).max(16.);
+        let tab_min_width = f64::from(tabset_style.tab_min_width).clamp(16., tab_max_width);
         self.workspace.pane_minimum = (120., tab_height + 3. * self.view.line_height.max(16.));
         let minimum = self.pane_minimum_extent();
         bounds.width = bounds.width.max(minimum.0);
@@ -4936,6 +4963,46 @@ impl App {
             // The active group of an empty window shows its tabless input; a Goto preview
             // shows its tabless sheet (both via displayed_sheets).
             let visible = self.workspace.displayed_sheets(group_index);
+            if visible.is_empty() {
+                if group_index == self.workspace.workbench.active {
+                    self.content = group_bounds;
+                }
+                let top = if show_tabs { tab_height } else { 0. };
+                let editor_rect = Rect {
+                    x: group_bounds.x,
+                    y: group_bounds.y + top,
+                    width: group_bounds.width,
+                    height: (group_bounds.height - top).max(0.),
+                };
+                let mut empty_layer = SceneLayer::default();
+                {
+                    let focused_area = group_index == self.workspace.workbench.active
+                        && self.editor_caret_has_focus()
+                        && self.window_focused;
+                    let mut theme = self.workspace.themes.ui.borrow_mut();
+                    let path = [
+                        vel_theme::Element::new("window", &[]),
+                        vel_theme::Element::new("sheet_contents", &[]),
+                        vel_theme::Element::new(
+                            "text_area_control",
+                            if focused_area { &["focused"] } else { &[] },
+                        ),
+                    ];
+                    let style = theme.style(
+                        crate::panels::StyleId::EmptyPane.at(group_index as u64),
+                        &vel_theme::ElementPath(&path),
+                        &self.workspace.editor().settings,
+                    );
+                    theme.surface(&mut empty_layer, &style, editor_rect, group_bounds);
+                }
+                vel_ui::fill(
+                    &mut empty_layer,
+                    editor_rect,
+                    group_bounds,
+                    self.view.editor_background(self.workspace.editor()),
+                );
+                scene.layers.push(empty_layer);
+            }
             let count = visible.len().max(1);
             for (position, sheet) in visible.iter().enumerate() {
                 let Some(index) = self.workspace.sheet_index(*sheet) else {
@@ -4972,7 +5039,9 @@ impl App {
                     view.set_system_scroller_overlay(self.view.system_scroller_overlay);
                     view
                 } else {
-                    self.content = rect;
+                    if active_group_has_focus {
+                        self.content = rect;
+                    }
                     &mut self.view
                 };
                 view.mouse_preferences = self.mouse_preferences;
@@ -5114,22 +5183,34 @@ impl App {
                 );
                 theme.surface(&mut strip, &bar_style, bar, bar);
                 drop(theme);
-                let bar =
-                    self.paint_tab_buttons(&mut chrome, group_index, bar, tabs.len(), tab_width);
+                let bar = self.paint_tab_buttons(
+                    &mut chrome,
+                    group_index,
+                    bar,
+                    tabs.len(),
+                    tab_min_width,
+                );
                 // https://www.sublimetext.com/docs/themes.html#settings
-                let tab_width = if self
+                let tab_count = tabs.len();
+                let tab_width = if tab_count == 0 {
+                    tab_max_width
+                } else if self
                     .workspace
                     .editor()
                     .settings
                     .bool("enable_tab_scrolling", true)
                 {
-                    tab_width
+                    (bar.width / tab_count as f64).clamp(tab_min_width, tab_max_width)
                 } else {
-                    tab_width.min(bar.width / tabs.len().max(1) as f64)
+                    tab_max_width.min(bar.width / tab_count as f64)
                 };
-                let max_scroll = (tabs.len() as f64 * tab_width - bar.width).max(0.);
+                let raw_scroll = tab_count as f64 * tab_width - bar.width;
+                let max_scroll = if raw_scroll <= 1e-6 { 0. } else { raw_scroll };
                 self.tab_bars.push((group_index, bar, max_scroll));
                 let mut scroll = group.tab_scroll.clamp(0., max_scroll);
+                if preview.is_none() {
+                    self.workspace.workbench.groups[group_index].tab_scroll = scroll;
+                }
                 // When a group's focused sheet changes, scroll its tab into view once;
                 // later wheel or button scrolling is left alone.
                 if self.revealed_tabs.len() <= group_index {
@@ -5141,7 +5222,7 @@ impl App {
                     && let Some(position) = group.sheets.iter().position(|s| *s == target)
                 {
                     let left = position as f64 * tab_width;
-                    let wanted = scroll.min(left).max(left + tab_width - bar.width);
+                    let wanted = scroll.max(left + tab_width - bar.width).min(left);
                     scroll = wanted.clamp(0., max_scroll);
                     self.workspace.workbench.groups[group_index].tab_scroll = scroll;
                     self.revealed_tabs[group_index] = Some(target);
@@ -5635,6 +5716,12 @@ impl App {
             self.view.reveal(self.workspace.editor());
         }
     }
+    pub(super) fn active_group_has_editor(&self) -> bool {
+        !self
+            .workspace
+            .displayed_sheets(self.workspace.workbench.active)
+            .is_empty()
+    }
     fn editor_caret_has_focus(&self) -> bool {
         self.workspace.settings_page.is_none()
             && self.tab_rename.is_none()
@@ -5740,7 +5827,21 @@ impl App {
             if let Some(w) = window {
                 w.request_frame_at(Instant::now() + Duration::from_millis(8));
             }
-        } else if self.accessibility_focus.is_none() && !self.workspace.editor().read_only {
+        } else if self.accessibility_focus.is_none()
+            && (!self.active_group_has_editor() || !self.workspace.editor().read_only)
+        {
+            let has_text = !matches!(&event, TextInput::Discard)
+                && !matches!(&event, TextInput::Marked { text, .. } if text.is_empty());
+            if !self.active_group_has_editor() {
+                if !has_text {
+                    return;
+                }
+                if let Err(error) = self.workspace.new_file() {
+                    self.named_error(window, &error);
+                    return;
+                }
+                self.sync_active_view();
+            }
             if matches!(&event, TextInput::Insert { text, .. } | TextInput::Marked { text, .. } if !text.is_empty())
             {
                 self.note_editor_typing(window);
@@ -5748,11 +5849,9 @@ impl App {
             if let Some(w) = window {
                 self.input(w, event, Instant::now());
             } else {
-                let reveal = !matches!(&event, TextInput::Discard)
-                    && !matches!(&event, TextInput::Marked { text, .. } if text.is_empty());
                 self.workspace.editor_mut().text_input(event);
                 self.view.reset_caret_after_input(Instant::now());
-                self.changed_state(Instant::now(), reveal);
+                self.changed_state(Instant::now(), has_text);
             }
         }
     }

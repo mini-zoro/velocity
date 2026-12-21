@@ -36,6 +36,32 @@ impl App {
         }
         self.reconcile_ime_focus(w);
     }
+    fn focus_group_without_creating_tab(&mut self, w: Option<&WindowHandle>, group: usize) {
+        if group >= self.workspace.workbench.groups.len() {
+            return;
+        }
+        self.workspace.tabs[self.workspace.active].scroll =
+            (self.view.scroll_x, self.view.scroll_y);
+        self.workspace.tabs[self.workspace.active].scroll_line_height = self.view.line_height;
+        if self.workspace.workbench.active != group {
+            self.workspace.editor_mut().completion.hide();
+            self.workspace.editor_mut().cancel_composition();
+            self.workspace.editor_mut().keymap.cancel();
+        }
+        self.workspace.workbench.active = group;
+        if let Some(sheet) = self.workspace.workbench.groups[group].focused
+            && let Some(index) = self.workspace.sheet_index(sheet)
+        {
+            if index != self.workspace.active {
+                if let Err(e) = self.workspace.prepare_sheet(index) {
+                    self.named_error(w, &e);
+                    return;
+                }
+                self.workspace.active = index;
+            }
+            self.sync_active_view();
+        }
+    }
     fn end_mouse_gesture(&mut self) {
         self.view.end_pointer_gesture();
         self.drag_select = None;
@@ -181,23 +207,25 @@ impl App {
             self.pending_menu = None;
             self.panels.cancel_review_menu();
         }
-        let local = Point {
-            x: event.position.x - self.content.x,
-            y: event.position.y - self.content.y,
-        };
-        if event.kind == MouseKind::Move {
-            self.workspace.editor().html.borrow_mut().mouse_move(local);
-        }
-        if event.kind == MouseKind::Down {
-            let target = self.workspace.editor().html.borrow().navigate(local);
-            if let Some(popup) = &mut self.workspace.editor().html.borrow_mut().popup {
-                popup.mouse_action();
+        if self.active_group_has_editor() {
+            let local = Point {
+                x: event.position.x - self.content.x,
+                y: event.position.y - self.content.y,
+            };
+            if event.kind == MouseKind::Move {
+                self.workspace.editor().html.borrow_mut().mouse_move(local);
             }
-            if let Some(target) = target {
-                let action = crate::html_ui::invocation(target);
-                self.run_named(w, &action.command, &action.args);
-                self.named_changed(w, false);
-                return;
+            if event.kind == MouseKind::Down {
+                let target = self.workspace.editor().html.borrow().navigate(local);
+                if let Some(popup) = &mut self.workspace.editor().html.borrow_mut().popup {
+                    popup.mouse_action();
+                }
+                if let Some(target) = target {
+                    let action = crate::html_ui::invocation(target);
+                    self.run_named(w, &action.command, &action.args);
+                    self.named_changed(w, false);
+                    return;
+                }
             }
         }
 
@@ -251,7 +279,7 @@ impl App {
                 return;
             }
         }
-        if event.kind == MouseKind::Down {
+        if event.kind == MouseKind::Down && self.active_group_has_editor() {
             let point = Point {
                 x: event.position.x - self.content.x,
                 y: event.position.y - self.content.y,
@@ -280,7 +308,7 @@ impl App {
             self.panels.review_hover(&self.workspace, event.position);
             // Definition hover belongs to the text area; the panels, side bar and status
             // bar drawn over or beside it must not open popups for text they cover.
-            if vel_ui::contains(self.content, event.position) {
+            if self.active_group_has_editor() && vel_ui::contains(self.content, event.position) {
                 let byte = self.view.hit_test(
                     self.workspace.editor(),
                     Point {
@@ -292,16 +320,18 @@ impl App {
             } else {
                 self.panels.leave_hover(event.position);
             }
-            let _ = self.view.pointer(
-                self.workspace.editor_mut(),
-                Point {
-                    x: event.position.x - self.content.x,
-                    y: event.position.y - self.content.y,
-                },
-                false,
-                false,
-                false,
-            );
+            if self.active_group_has_editor() {
+                let _ = self.view.pointer(
+                    self.workspace.editor_mut(),
+                    Point {
+                        x: event.position.x - self.content.x,
+                        y: event.position.y - self.content.y,
+                    },
+                    false,
+                    false,
+                    false,
+                );
+            }
             self.panels.tree.pointer(event.position, None);
             if let Some(w) = w {
                 w.request_frame();
@@ -423,19 +453,19 @@ impl App {
             return;
         }
         if event.kind == MouseKind::Down
-            && event.button == 0
-            && event.click_count == 2
-            && let Some(&(group, _, _)) = self
-                .tab_bars
+            && let Some(&strip) = self
+                .tab_strips
                 .iter()
-                .find(|(_, bar, _)| vel_ui::contains(*bar, event.position))
+                .find(|strip| vel_ui::contains(strip.bounds, event.position))
         {
-            // A double click on the empty part of a tab bar opens a new file in that group.
-            self.workspace.tabs[self.workspace.active].scroll =
-                (self.view.scroll_x, self.view.scroll_y);
-            self.workspace.workbench.active = group;
-            self.run_named(w, "new_file", &json!({}));
-            self.named_changed(w, false);
+            if event.button == 0 {
+                self.focus_group_without_creating_tab(w, strip.group);
+                // A double click on the empty part of a tab bar opens a new file in that group.
+                if event.click_count == 2 && vel_ui::contains(strip.clip, event.position) {
+                    self.run_named(w, "new_file", &json!({}));
+                }
+                self.named_changed(w, false);
+            }
             return;
         }
         if event.kind == MouseKind::Down
@@ -444,13 +474,19 @@ impl App {
                 .iter()
                 .find(|(_, rect)| vel_ui::contains(**rect, event.position))
             && let Some(index) = self.workspace.sheet_index(sheet)
-            && index != self.workspace.active
+            && (index != self.workspace.active
+                || self.workspace.workbench.group_of(sheet)
+                    != Some(self.workspace.workbench.active))
         {
             self.workspace.tabs[self.workspace.active].scroll =
                 (self.view.scroll_x, self.view.scroll_y);
+            self.workspace.tabs[self.workspace.active].scroll_line_height = self.view.line_height;
+            self.workspace.editor_mut().completion.hide();
+            self.workspace.editor_mut().keymap.cancel();
             if let Some(group) = self.workspace.workbench.group_of(sheet) {
                 self.workspace.workbench.active = group;
                 self.workspace.workbench.groups[group].focused = Some(sheet);
+                self.workspace.workbench.groups[group].touch_focus();
             }
             if let Err(e) = self.workspace.prepare_sheet(index) {
                 self.named_error(w, &e);
@@ -459,8 +495,29 @@ impl App {
             self.workspace.active = index;
             self.sync_active_view();
         }
+        if event.kind == MouseKind::Down
+            && !self
+                .sheet_bounds
+                .values()
+                .any(|rect| vel_ui::contains(*rect, event.position))
+            && let Some(group) = self
+                .group_bounds
+                .iter()
+                .position(|rect| vel_ui::contains(*rect, event.position))
+        {
+            if event.button == 0 {
+                self.focus_group_without_creating_tab(w, group);
+                self.named_changed(w, false);
+            }
+            return;
+        }
         if event.kind == MouseKind::Up {
             self.drag_select = None;
+        }
+        if !captured
+            && (!self.active_group_has_editor() || !vel_ui::contains(self.content, event.position))
+        {
+            return;
         }
         if self.workspace.tabs[self.workspace.active].find_results
             && event.kind == MouseKind::Down
@@ -691,11 +748,21 @@ impl App {
         } else {
             self.view.line_height
         };
-        if let Some(group) = self.group_bounds.iter().position(|r| {
-            event.position.y >= r.y
-                && event.position.y < r.y + crate::view::TAB_HEIGHT
-                && vel_ui::contains(*r, event.position)
-        }) {
+        let strip_group = if !self.tab_strips.is_empty() {
+            self.tab_strips
+                .iter()
+                .find(|strip| vel_ui::contains(strip.bounds, event.position))
+                .map(|strip| strip.group)
+        } else if self.tabs_visible() {
+            self.group_bounds.iter().position(|r| {
+                event.position.y >= r.y
+                    && event.position.y < r.y + crate::view::TAB_HEIGHT
+                    && vel_ui::contains(*r, event.position)
+            })
+        } else {
+            None
+        };
+        if let Some(group) = strip_group {
             // https://docs.sublimetext.io/reference/settings.html#global-settings
             if !event.precise
                 && event.delta_y != 0.
@@ -745,23 +812,28 @@ impl App {
             self.named_changed(w, false);
             return;
         }
-        let local = Point {
-            x: event.position.x - self.content.x,
-            y: event.position.y - self.content.y,
-        };
-        if self.workspace.editor().html.borrow_mut().scroll(
-            local,
-            -event.delta_x * scale,
-            -event.delta_y * scale,
-        ) {
-            self.named_changed(w, false);
-            return;
+        if self.active_group_has_editor() && vel_ui::contains(self.content, event.position) {
+            let local = Point {
+                x: event.position.x - self.content.x,
+                y: event.position.y - self.content.y,
+            };
+            if self.workspace.editor().html.borrow_mut().scroll(
+                local,
+                -event.delta_x * scale,
+                -event.delta_y * scale,
+            ) {
+                self.named_changed(w, false);
+                return;
+            }
         }
         if self.panels.scroll(event.position, -event.delta_y * scale) {
             self.named_changed(w, false);
             return;
         }
-        if event.delta_y != 0. && vel_ui::contains(self.content, event.position) {
+        if event.delta_y != 0.
+            && self.active_group_has_editor()
+            && vel_ui::contains(self.content, event.position)
+        {
             let button = if event.delta_y > 0. {
                 vel_config::ui::SCROLL_UP
             } else {
@@ -776,26 +848,37 @@ impl App {
                 return;
             }
         }
-        if let Some((&sheet, _)) = self
-            .sheet_bounds
-            .iter()
-            .find(|(_, rect)| vel_ui::contains(**rect, event.position))
-            && sheet != self.workspace.tabs[self.workspace.active].sheet
-            && let Some(index) = self.workspace.sheet_index(sheet)
-        {
-            let active = self.workspace.active;
-            if self.workspace.prepare_sheet(index).is_ok()
-                && let Some(view) = self.sheet_views.get_mut(&sheet)
-            {
-                view.scroll(
-                    &self.workspace.tabs[index].editor,
-                    -event.delta_x * scale,
-                    -event.delta_y * scale,
-                );
-                self.workspace.tabs[index].scroll = (view.scroll_x, view.scroll_y);
+        if !self.group_bounds.is_empty() {
+            let Some((&sheet, _)) = self
+                .sheet_bounds
+                .iter()
+                .find(|(_, rect)| vel_ui::contains(**rect, event.position))
+            else {
+                return;
+            };
+            if sheet != self.workspace.tabs[self.workspace.active].sheet {
+                if let Some(index) = self.workspace.sheet_index(sheet) {
+                    let active = self.workspace.active;
+                    self.workspace.tabs[active].scroll = (self.view.scroll_x, self.view.scroll_y);
+                    self.workspace.tabs[active].scroll_line_height = self.view.line_height;
+                    if self.workspace.prepare_sheet(index).is_ok()
+                        && let Some(view) = self.sheet_views.get_mut(&sheet)
+                    {
+                        view.scroll(
+                            &self.workspace.tabs[index].editor,
+                            -event.delta_x * scale,
+                            -event.delta_y * scale,
+                        );
+                        self.workspace.tabs[index].scroll = (view.scroll_x, view.scroll_y);
+                        self.workspace.tabs[index].scroll_line_height = view.line_height;
+                    }
+                    let _ = self.workspace.prepare_sheet(active);
+                    self.named_changed(w, false);
+                }
+                return;
             }
-            let _ = self.workspace.prepare_sheet(active);
-            self.named_changed(w, false);
+        } else if !self.active_group_has_editor() || !vel_ui::contains(self.content, event.position)
+        {
             return;
         }
         let from = self.view.scroll_position();
@@ -822,9 +905,31 @@ impl App {
 
 impl App {
     fn point_over_scrollbar(&self, point: Point) -> bool {
-        self.view.hit_scrollbar(Point {
-            x: point.x - self.content.x,
-            y: point.y - self.content.y,
+        let active = self.workspace.tabs[self.workspace.active].sheet;
+        let (sheet, bounds) = if !self.group_bounds.is_empty() {
+            let Some((&sheet, &bounds)) = self
+                .sheet_bounds
+                .iter()
+                .find(|(_, bounds)| vel_ui::contains(**bounds, point))
+            else {
+                return false;
+            };
+            (sheet, bounds)
+        } else if self.active_group_has_editor() && vel_ui::contains(self.content, point) {
+            (active, self.content)
+        } else {
+            return false;
+        };
+        let view = if sheet == active {
+            &self.view
+        } else if let Some(view) = self.sheet_views.get(&sheet) {
+            view
+        } else {
+            return false;
+        };
+        view.hit_scrollbar(Point {
+            x: point.x - bounds.x,
+            y: point.y - bounds.y,
         })
     }
     pub(super) fn pointer_cursor(&self, point: Point) -> CursorShape {
@@ -875,14 +980,20 @@ impl App {
             };
         }
         let active = self.workspace.tabs[self.workspace.active].sheet;
-        let (sheet, bounds) = self
-            .sheet_bounds
-            .iter()
-            .find(|(_, bounds)| vel_ui::contains(**bounds, point))
-            .map_or((active, self.content), |(&sheet, &bounds)| (sheet, bounds));
-        if !vel_ui::contains(bounds, point) {
+        let (sheet, bounds) = if !self.group_bounds.is_empty() {
+            let Some((&sheet, &bounds)) = self
+                .sheet_bounds
+                .iter()
+                .find(|(_, bounds)| vel_ui::contains(**bounds, point))
+            else {
+                return Arrow;
+            };
+            (sheet, bounds)
+        } else if self.active_group_has_editor() && vel_ui::contains(self.content, point) {
+            (active, self.content)
+        } else {
             return Arrow;
-        }
+        };
         let Some(index) = self
             .workspace
             .sheet_index(sheet)

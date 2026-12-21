@@ -854,3 +854,226 @@ fn cursors_follow_text_fields_chrome_and_both_split_orientations() {
         assert_eq!(a.cursor_at(center(divider)), shape);
     }
 }
+
+#[test]
+fn clicking_empty_pane_or_inactive_tab_strip_focuses_group_without_leaking() {
+    let options = Options::default();
+    let now = Instant::now();
+    let text = (0..120)
+        .map(|i| format!("line {i:03} content in left pane\n"))
+        .collect::<String>();
+    let mut a = App::new(
+        options.clone(),
+        Clock::new(now, std::time::SystemTime::now()),
+        Reporter::for_options(&options, now).unwrap(),
+        Workspace::new(Text::from(text.as_str()), None, None, false).unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        Rc::new(RefCell::new(crate::session::Sessions::new(None))),
+    );
+    a.run_named(None, "set_layout", &json!({"preset": "columns2"}));
+    a.scene();
+    a.workspace.editor_mut().set_caret(5, false);
+    a.view.scroll(a.workspace.editor(), 0., 40.);
+    let left_scroll = a.view.scroll_y;
+    assert!(left_scroll > 0.);
+    let left_sheet = a.workspace.tabs[0].sheet;
+
+    let scene = a.scene();
+    let right_group = a.group_bounds[1];
+    let bg = a.view.editor_background(a.workspace.editor());
+    assert!(
+        scene.layers.iter().any(|layer| {
+            layer.rects.as_slice().iter().any(|r| {
+                r.color == bg
+                    && (r.rect.x - right_group.x).abs() < 0.5
+                    && r.rect.width >= right_group.width - 1.
+                    && r.rect.height >= right_group.height - a.view.tab_height - 1.
+            })
+        }),
+        "empty group must paint its editor background"
+    );
+    assert_eq!(a.cursor_at(center(right_group)), CursorShape::Arrow);
+
+    // Click in the empty right pane (well past left pane's right edge / minimap).
+    let empty_click = Point {
+        x: right_group.x + right_group.width - 25.,
+        y: right_group.y + right_group.height / 2.,
+    };
+    mouse(&mut a, MouseKind::Down, empty_click);
+    mouse(&mut a, MouseKind::Up, empty_click);
+    assert_eq!(a.workspace.workbench.active, 1);
+    assert_eq!(a.workspace.tabs.len(), 1);
+    assert!(a.workspace.workbench.groups[1].sheets.is_empty());
+    assert_eq!(a.workspace.tabs[0].editor.caret, 5);
+    assert_eq!(a.view.scroll_y, left_scroll);
+
+    // Session snapshot/restore preserves a focused empty group without inventing a tab.
+    let (window, documents) = a.workspace.snapshot().unwrap();
+    let mut restored = Workspace::new(Text::new(), None, None, true).unwrap();
+    restored.restore_window(&window, &documents).unwrap();
+    assert_eq!(restored.tabs.len(), 1);
+    assert_eq!(restored.workbench.active, 1);
+    assert!(restored.workbench.groups[1].sheets.is_empty());
+
+    // Typing while the empty right pane is active materializes a new sheet in group 1,
+    // leaving group 0 untouched.
+    a.handle_text_input(
+        None,
+        TextInput::Insert {
+            text: "right text".into(),
+            replacement: None,
+        },
+    );
+    assert_eq!(a.workspace.tabs.len(), 2);
+    assert_eq!(a.workspace.workbench.groups[1].sheets.len(), 1);
+    let right_sheet = a.workspace.workbench.groups[1].sheets[0];
+    assert_eq!(a.workspace.tabs[a.workspace.active].sheet, right_sheet);
+    assert_eq!(a.workspace.editor().text.to_string(), "right text");
+    assert_eq!(a.workspace.tabs[0].editor.text.to_string(), text);
+    assert_eq!(a.workspace.tabs[0].editor.caret, 5);
+
+    // Focus group 0 by clicking its editor, then single-click the empty area of group 1's tab bar.
+    a.scene();
+    let left_point = Point {
+        x: a.group_bounds[0].x + a.view.gutter(a.workspace.editor()) + 20.,
+        y: a.group_bounds[0].y + a.view.tab_height + a.view.line_height * 1.5,
+    };
+    mouse(&mut a, MouseKind::Down, left_point);
+    mouse(&mut a, MouseKind::Up, left_point);
+    assert_eq!(a.workspace.workbench.active, 0);
+    assert_eq!(a.workspace.tabs[a.workspace.active].sheet, left_sheet);
+
+    a.scene();
+    let (_, right_bar, _) = a.tab_bars[1];
+    let right_tab_rect = tab(&a, right_sheet);
+    let empty_strip_point = Point {
+        x: (right_tab_rect.x + right_tab_rect.width + 20.).min(right_bar.x + right_bar.width - 6.),
+        y: right_bar.y + right_bar.height / 2.,
+    };
+    let right_caret_before = a.workspace.tabs[1].editor.caret;
+    mouse(&mut a, MouseKind::Down, empty_strip_point);
+    mouse(&mut a, MouseKind::Up, empty_strip_point);
+    assert_eq!(a.workspace.workbench.active, 1);
+    assert_eq!(a.workspace.tabs[a.workspace.active].sheet, right_sheet);
+    assert_eq!(a.workspace.tabs.len(), 2);
+    assert_eq!(a.workspace.editor().caret, right_caret_before);
+
+    // Double-clicking the empty part of group 1's tab bar opens a new file in group 1.
+    for clicks in [1, 2] {
+        for kind in [MouseKind::Down, MouseKind::Up] {
+            a.handle_mouse_event(
+                None,
+                MouseEvent {
+                    button: 0,
+                    kind,
+                    position: empty_strip_point,
+                    click_count: clicks,
+                    modifiers: Modifiers::default(),
+                    timestamp: 0.,
+                },
+            );
+        }
+    }
+    assert_eq!(a.workspace.workbench.active, 1);
+    assert_eq!(a.workspace.tabs.len(), 3);
+    assert_eq!(a.workspace.workbench.groups[1].sheets.len(), 2);
+}
+
+#[test]
+fn scroll_wheel_targets_inactive_pane_on_both_axes_and_ignores_empty_pane() {
+    let options = Options::default();
+    let now = Instant::now();
+    let wide_long = (0..180)
+        .map(|i| format!("row {i:03} {}\n", "abcdefghij".repeat(25)))
+        .collect::<String>();
+    let mut a = App::new(
+        options.clone(),
+        Clock::new(now, std::time::SystemTime::now()),
+        Reporter::for_options(&options, now).unwrap(),
+        Workspace::new(Text::from(wide_long.as_str()), None, None, false).unwrap(),
+        Arc::new(AtomicBool::new(false)),
+        Rc::new(RefCell::new(crate::session::Sessions::new(None))),
+    );
+    a.run_named(
+        None,
+        "set_setting",
+        &json!({"setting": "word_wrap", "value": false}),
+    );
+    a.run_named(None, "set_layout", &json!({"preset": "columns2"}));
+    a.scene();
+
+    // Wheel/trackpad over the empty right pane must not scroll the active left editor.
+    let right_center = center(a.group_bounds[1]);
+    a.handle_scroll_event(
+        None,
+        ScrollEvent {
+            position: right_center,
+            delta_x: -4.,
+            delta_y: -4.,
+            precise: true,
+            phase: 0,
+            momentum_phase: 0,
+            modifiers: Modifiers::default(),
+            timestamp: 0.,
+        },
+    );
+    assert_eq!(a.view.scroll_x, 0.);
+    assert_eq!(a.view.scroll_y, 0.);
+
+    // Populate and focus group 1, making group 0 inactive.
+    a.workspace.workbench.active = 1;
+    a.workspace
+        .new_text_tab(Text::from(wide_long.as_str()))
+        .unwrap();
+    a.run_named(
+        None,
+        "set_setting",
+        &json!({"setting": "word_wrap", "value": false}),
+    );
+    a.sync_active_view();
+    a.scene();
+    assert_eq!(a.workspace.workbench.active, 1);
+
+    let left_sheet = a.workspace.tabs[0].sheet;
+    let left_center = center(a.group_bounds[0]);
+
+    // Vertical wheel over inactive left pane scrolls only left pane.
+    a.handle_scroll_event(
+        None,
+        ScrollEvent {
+            position: left_center,
+            delta_x: 0.,
+            delta_y: -40.,
+            precise: true,
+            phase: 0,
+            momentum_phase: 0,
+            modifiers: Modifiers::default(),
+            timestamp: 0.,
+        },
+    );
+    assert_eq!(a.workspace.workbench.active, 1);
+    assert_eq!(a.view.scroll_y, 0.);
+    assert_eq!(a.view.scroll_x, 0.);
+    assert!(a.sheet_views[&left_sheet].scroll_y > 0.);
+    assert_eq!(a.sheet_views[&left_sheet].scroll_x, 0.);
+
+    // Pure horizontal scroll (delta_x != 0, delta_y == 0) over inactive left pane scrolls left pane horizontally.
+    a.handle_scroll_event(
+        None,
+        ScrollEvent {
+            position: left_center,
+            delta_x: -50.,
+            delta_y: 0.,
+            precise: true,
+            phase: 0,
+            momentum_phase: 0,
+            modifiers: Modifiers::default(),
+            timestamp: 0.,
+        },
+    );
+    assert_eq!(a.view.scroll_x, 0.);
+    assert_eq!(a.view.scroll_y, 0.);
+    assert!(a.sheet_views[&left_sheet].scroll_x > 0.);
+    assert!(a.workspace.tabs[0].scroll.0 > 0.);
+    assert!(a.workspace.tabs[0].scroll.1 > 0.);
+}

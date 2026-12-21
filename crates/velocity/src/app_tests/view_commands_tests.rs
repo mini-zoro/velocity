@@ -234,6 +234,12 @@ fn tabs_fit_scroll_dirty_colors_buttons_and_live_hiding() {
     assert_eq!(label_color(&mut a), before);
     set(&mut a, "enable_tab_scrolling", json!(true));
     a.scene();
+    // 13 tabs shrink to ~88px (>= tab_min_width 72px) and fit without scrolling.
+    assert_eq!(a.tab_bars[0].2, 0.);
+    for _ in 0..6 {
+        named(&mut a, "new_file", json!({}));
+    }
+    a.scene();
     assert!(a.tab_bars[0].2 > 0.);
     for key_name in ["hide_new_tab_button", "hide_tab_scrolling_buttons"] {
         set(&mut a, key_name, json!(false));

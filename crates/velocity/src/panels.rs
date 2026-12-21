@@ -315,6 +315,7 @@ pub(crate) enum StyleId {
     SideGuide,
     BuildInput,
     UpdateBanner,
+    EmptyPane,
 }
 impl StyleId {
     pub(crate) const fn at(self, index: u64) -> u64 {

@@ -1839,7 +1839,27 @@ impl Workspace {
             self.workbench_action("toggle_distraction_free", &json!({}))?;
         }
         crate::session_restore::step("focus");
-        if let Err(error) = self.focus_current_group() {
+        let focus_result = if !self.empty
+            && self.workbench.groups[self.workbench.active]
+                .focused
+                .is_none()
+        {
+            if let Some(index) = self
+                .workbench
+                .groups
+                .iter()
+                .filter_map(|g| g.focused)
+                .find_map(|id| self.sheet_index(id))
+            {
+                self.active = index;
+                self.prepare_sheet(index)
+            } else {
+                Ok(())
+            }
+        } else {
+            self.focus_current_group()
+        };
+        if let Err(error) = focus_result {
             if error.contains(crate::restore_io::TIMEOUT) {
                 return Err(error);
             }

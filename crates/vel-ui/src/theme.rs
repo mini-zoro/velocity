@@ -49,6 +49,8 @@ pub struct StyleData {
     pub tab_height: f32,
     /// Requested tab width.
     pub tab_width: f32,
+    /// Minimum tab width before horizontal scrolling begins.
+    pub tab_min_width: f32,
     /// Pointer opacity threshold.
     pub hit_test_level: f32,
     layers: [PaintLayer; 4],
@@ -1586,6 +1588,7 @@ fn prepare_style(
         radius: style.number(&P::Radius).unwrap_or(0.) * scale,
         tab_height: style.number(&P::TabHeight).unwrap_or(32.) * scale,
         tab_width: style.number(&P::TabWidth).unwrap_or(180.) * scale,
+        tab_min_width: style.number(&P::TabMinWidth).unwrap_or(48.) * scale,
         hit_test_level: style.number(&P::HitTestLevel).unwrap_or(0.),
         layer_count: layers
             .iter()

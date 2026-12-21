@@ -10,7 +10,7 @@ impl App {
         group: usize,
         bar: Rect,
         count: usize,
-        width: f64,
+        min_width: f64,
     ) -> Rect {
         let settings = &self.workspace.editor().settings;
         let mut theme = self.workspace.themes.ui.borrow_mut();
@@ -53,27 +53,19 @@ impl App {
         let absent = &mut self.absent_tab_buttons.as_mut().unwrap().1;
         // Themes opt into drawing these controls through their content insets.
         // https://www.sublimetext.com/docs/themes.html#settings
-        for (slot, class, hide) in [
-            (
-                0,
-                "new_tab_button",
-                settings.bool("hide_new_tab_button", false),
-            ),
-            (
-                1,
-                "scroll_tabs_right_button",
-                settings.bool("hide_tab_scrolling_buttons", false)
-                    || !settings.bool("enable_tab_scrolling", true)
-                    || count as f64 * width <= bar.width,
-            ),
-            (
-                2,
-                "scroll_tabs_left_button",
-                settings.bool("hide_tab_scrolling_buttons", false)
-                    || !settings.bool("enable_tab_scrolling", true)
-                    || count as f64 * width <= bar.width,
-            ),
+        let mut available_without_scroll = (right - bar.x).max(1.);
+        for (slot, class) in [
+            (0, "new_tab_button"),
+            (1, "scroll_tabs_right_button"),
+            (2, "scroll_tabs_left_button"),
         ] {
+            let hide = if slot == 0 {
+                settings.bool("hide_new_tab_button", false)
+            } else {
+                settings.bool("hide_tab_scrolling_buttons", false)
+                    || !settings.bool("enable_tab_scrolling", true)
+                    || count as f64 * min_width <= available_without_scroll
+            };
             if hide || absent[slot as usize] {
                 continue;
             }
@@ -112,6 +104,9 @@ impl App {
                 height,
             };
             right = rect.x;
+            if slot == 0 {
+                available_without_scroll = (right - bar.x).max(1.);
+            }
             theme.icon_surface(layer, &style, rect, bar);
             self.tab_button_hits.push((group, class, rect));
         }
