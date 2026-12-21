@@ -399,7 +399,7 @@ fn cjk_brackets_and_minimap_use_measured_columns() {
             .rect;
         close(
             rect.x - v.minimap_geometry(&e).bounds.x,
-            (width / 8. + 1.) * 0.65,
+            (width / 8. + 1.) * MINIMAP_COLUMN,
         );
     }
 }

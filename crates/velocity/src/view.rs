@@ -125,6 +125,10 @@ impl Editor {
     }
 }
 pub const TAB_HEIGHT: f64 = 30.;
+/// Width of one minimap column in points, matching VS Code's default 1 px column at scale 1.
+const MINIMAP_COLUMN: f64 = 1.;
+/// Widest minimap in points, matching VS Code's default 120-column cap at scale 1.
+const MINIMAP_WIDTH: f64 = 120.;
 #[derive(Debug)]
 struct CachedUnit {
     bytes: Range<usize>,
@@ -1278,7 +1282,7 @@ impl View {
             return 0.;
         }
         if e.settings.bool("show_minimap", true) {
-            100f64.min(self.size.width / 4.)
+            MINIMAP_WIDTH.min(self.size.width / 4.)
         } else {
             0.
         }
@@ -4302,7 +4306,7 @@ impl View {
         let layout = e.layout.borrow();
         // Build 4142: https://www.sublimetext.com/download. Horizontal panning is opt-in.
         let horizontal = if e.settings.bool("minimap_horizontal_scrolling", false) {
-            self.scroll_x / self.cell * 0.65
+            self.scroll_x / self.cell * MINIMAP_COLUMN
         } else {
             0.
         };
@@ -4367,8 +4371,8 @@ impl View {
                         if to <= from {
                             continue;
                         }
-                        let a = wide.x(segment.indent + from - segment_column, 0.65);
-                        let b = wide.x(segment.indent + to - segment_column, 0.65);
+                        let a = wide.x(segment.indent + from - segment_column, MINIMAP_COLUMN);
+                        let b = wide.x(segment.indent + to - segment_column, MINIMAP_COLUMN);
                         let x = bounds.x + a - horizontal;
                         if x >= bounds.x + width {
                             break;
@@ -4401,9 +4405,9 @@ impl View {
                     fill(
                         layer,
                         Rect {
-                            x: bounds.x + segment.indent as f64 * 0.65 - horizontal,
+                            x: bounds.x + segment.indent as f64 * MINIMAP_COLUMN - horizontal,
                             y,
-                            width: (cells as f64 * 0.65).min(width + horizontal),
+                            width: (cells as f64 * MINIMAP_COLUMN).min(width + horizontal),
                             height: map.pitch.min(1.5),
                         },
                         bounds,
@@ -5678,6 +5682,40 @@ mod view_geometry_tests {
     use super::*;
     use vel_config::{json, settings::Layer as SettingLayer};
     use vel_text::Text;
+    #[test]
+    fn minimap_width_matches_the_vscode_default_cap() {
+        let mut editor = Editor::new(Text::from("line\n"));
+        editor
+            .settings
+            .replace(SettingLayer::View, json!({"show_minimap":true}))
+            .unwrap();
+        editor.sync();
+        for (view_width, expected) in [(1200., 120.), (480., 120.), (400., 100.), (300., 75.)] {
+            let view = View::new(
+                Size {
+                    width: view_width,
+                    height: 300.,
+                },
+                8.,
+                12.,
+            );
+            assert_eq!(view.minimap_width(&editor), expected, "{view_width}");
+        }
+        editor
+            .settings
+            .replace(SettingLayer::View, json!({"show_minimap":false}))
+            .unwrap();
+        editor.sync();
+        let view = View::new(
+            Size {
+                width: 1200.,
+                height: 300.,
+            },
+            8.,
+            12.,
+        );
+        assert_eq!(view.minimap_width(&editor), 0.);
+    }
     #[test]
     fn minimap_viewport_default_and_borders_are_independent() {
         let mut editor = Editor::new(Text::from("line\n".repeat(50).as_str()));
