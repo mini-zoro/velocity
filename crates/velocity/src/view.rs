@@ -315,15 +315,36 @@ pub(crate) struct ScrollPosition {
     pub visual_row: f64,
 }
 impl View {
-    /// The editor's background as `scene` paints it: the document's colour scheme,
-    /// else the built-in one for the appearance.
-    #[cfg(target_os = "macos")]
+    /// The opaque colour behind the editor's layers: the document's colour scheme
+    /// background, composited over the theme's `text_area_control` background when the
+    /// scheme background is transparent, else the built-in one for the appearance.
     pub fn editor_background(&self, e: &Editor) -> Color {
         let language = e.language.borrow();
         let scheme = language
             .as_ref()
             .map_or_else(|| fallback_scheme(self.appearance), |l| &*l.scheme);
-        rgba(scheme.default_style().background)
+        composite_background(
+            rgba(scheme.default_style().background),
+            self.text_area_background(e),
+            rgba(fallback_scheme(self.appearance).default_style().background),
+        )
+    }
+
+    /// The theme's resolved `text_area_control` background: the layer the editor paints
+    /// beneath a transparent colour-scheme background.
+    fn text_area_background(&self, e: &Editor) -> Option<Color> {
+        let mut theme = e.theme.borrow_mut();
+        let path = [
+            vel_theme::Element::new("window", &[]),
+            vel_theme::Element::new("sheet_contents", &[]),
+            vel_theme::Element::new(
+                "text_area_control",
+                if self.focused { &["focused"] } else { &[] },
+            ),
+        ];
+        theme
+            .style(e.ui_id(0xE000), &vel_theme::ElementPath(&path), &e.settings)
+            .fill_color()
     }
 
     /// Ordinary row units and cached text used to construct CPU scenes.
@@ -2635,7 +2656,7 @@ impl View {
             ),
             ..Layer::default()
         };
-        {
+        let theme_background = {
             let mut theme = e.theme.borrow_mut();
             let path = [
                 vel_theme::Element::new("window", &[]),
@@ -2646,8 +2667,16 @@ impl View {
                 ),
             ];
             let style = theme.style(e.ui_id(0xE000), &vel_theme::ElementPath(&path), &e.settings);
-            theme.surface(&mut layer, &style, clip, all);
-        }
+            // The text-area background spans the editor up to the minimap, including a
+            // reserved (non-overlay) scrollbar gutter; text stays clipped to `clip`.
+            let background = Rect {
+                x: gutter,
+                width: (self.size.width - self.minimap_width(e) - gutter).max(0.),
+                ..clip
+            };
+            theme.surface(&mut layer, &style, background, all);
+            style.fill_color()
+        };
         let mut carets = Layer::default();
         // Each split paints its own scheme background before the shared scene is merged.
         fill(
@@ -3892,7 +3921,11 @@ impl View {
         self.profile_step(&mut phase, 5);
         let layers = vec![layer, carets, minimap];
         let mut scene = Scene {
-            background: rgba(default.background),
+            background: composite_background(
+                rgba(default.background),
+                theme_background,
+                rgba(fallback_scheme(self.appearance).default_style().background),
+            ),
             layers,
         };
         drop(annotations);
@@ -4541,6 +4574,32 @@ fn fallback_scheme(appearance: Appearance) -> &'static ColorScheme {
     } else {
         DARK.get_or_init(ColorScheme::velocity_dark)
     }
+}
+/// Composites a colour-scheme background over the theme background beneath it when the
+/// scheme background is transparent, so window backdrops and any area outside the
+/// theme's painted surface (a reserved scrollbar gutter, for instance) show the editor's
+/// background instead of the renderer's default backdrop.
+fn composite_background(background: Color, under: Option<Color>, fallback: Color) -> Color {
+    if background[3] >= 1. {
+        return background;
+    }
+    let mut base = fallback;
+    if let Some(theme) = under.filter(|c| c[3] > 0.) {
+        let a = theme[3];
+        base = [
+            theme[0] * a + base[0] * (1. - a),
+            theme[1] * a + base[1] * (1. - a),
+            theme[2] * a + base[2] * (1. - a),
+            1.,
+        ];
+    }
+    let a = background[3];
+    [
+        background[0] * a + base[0] * (1. - a),
+        background[1] * a + base[1] * (1. - a),
+        background[2] * a + base[2] * (1. - a),
+        1.,
+    ]
 }
 pub fn color(scheme: &ColorScheme, name: &str) -> Color {
     rgba(

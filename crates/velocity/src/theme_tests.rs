@@ -677,3 +677,79 @@ fn resource_reload_keeps_the_shared_theme_handle_and_releases_old_textures() {
         "reload releases the previous theme's decoded textures"
     );
 }
+
+#[test]
+fn transparent_scheme_background_keeps_the_scrollbar_gutter_themed() {
+    // Themes like the Kessoku pack make the colour-scheme background transparent so
+    // their `text_area_control` tint and artwork paint the editor. The reserved
+    // scrollbar gutter (non-overlay scrollbars) must show that background too, not
+    // the renderer's default backdrop.
+    let profile = tempfile::tempdir().unwrap();
+    let pack = profile.path().join("Themes/Kessoku");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(
+        pack.join("Kessoku.velocity-theme"),
+        r##"{
+            "name": "Kessoku",
+            "appearance": "light",
+            "variables": {"bg": "#fffdf0", "fg": "#2b1d08"},
+            "ui": {"rules": [
+                {"class": "text_area_control", "layer0.tint": "var(bg)", "layer0.opacity": 1.0}
+            ]},
+            "editor": {"globals": {"background": "color(var(bg) alpha(0.0))"}}
+        }"##,
+    )
+    .unwrap();
+    let prefs = profile
+        .path()
+        .join("Packages/User/Preferences.sublime-settings");
+    std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+    std::fs::write(
+        &prefs,
+        r#"{"theme":"Kessoku.velocity-theme","overlay_scroll_bars":"disabled"}"#,
+    )
+    .unwrap();
+    let text = Text::from("line of text for the scrollbar gutter\n".repeat(80));
+    let mut w = Workspace::new(text, Some(profile.path().into()), None, false).unwrap();
+    w.set_appearance(false).unwrap();
+    let mut v = view();
+    let scene = v.scene(w.editor());
+    let (track, _) = v.scrollbar_rects();
+    assert!(
+        track.width > 0. && track.height > 0.,
+        "content overflows so the scrollbar is painted"
+    );
+    let point = Point {
+        x: track.x + track.width / 2.,
+        y: track.y + track.height / 2.,
+    };
+    let themed = scene
+        .layers
+        .iter()
+        .flat_map(|l| &l.surfaces)
+        .any(|surface| match surface {
+            Surface::Fill(fill) => {
+                fill.color[3] >= 1.
+                    && (fill.color[0] - 1.).abs() < 0.01
+                    && (fill.color[1] - 253. / 255.).abs() < 0.01
+                    && (fill.color[2] - 240. / 255.).abs() < 0.01
+                    && vel_ui::contains(fill.rect, point)
+            }
+            _ => false,
+        });
+    assert!(
+        themed,
+        "the reserved scrollbar gutter shows the theme's text-area background"
+    );
+    // The editor background behind the window's layers is the theme background, not
+    // the renderer's near-black default.
+    let expected = [1., 253. / 255., 240. / 255., 1.];
+    let backdrop = v.editor_background(w.editor());
+    for (actual, expected) in backdrop.iter().zip(expected) {
+        assert!(
+            (actual - expected).abs() < 0.01,
+            "{backdrop:?} vs {expected:?}"
+        );
+    }
+    assert_ne!(backdrop, Scene::default().background);
+}
