@@ -734,7 +734,7 @@ fn narrow_group_tab_strip_shrinks_to_min_width_before_scrolling() {
     );
     let left_step = a.tab_strips[0].step;
     assert!(
-        left_step >= 72. && left_step < 140.,
+        (72. ..140.).contains(&left_step),
         "expected shrunk tab step in [72, 140), got {left_step}"
     );
     let expected_tab_width = (left_step - 1.).max(left_step * 0.5);

@@ -885,9 +885,9 @@ fn clicking_empty_pane_or_inactive_tab_strip_focuses_group_without_leaking() {
         scene.layers.iter().any(|layer| {
             layer.rects.as_slice().iter().any(|r| {
                 r.color == bg
-                    && (f64::from(r.rect.x) - right_group.x).abs() < 0.5
-                    && f64::from(r.rect.width) >= right_group.width - 1.
-                    && f64::from(r.rect.height) >= right_group.height - a.view.tab_height - 1.
+                    && (r.rect.x - right_group.x).abs() < 0.5
+                    && r.rect.width >= right_group.width - 1.
+                    && r.rect.height >= right_group.height - a.view.tab_height - 1.
             })
         }),
         "empty group must paint its editor background"
