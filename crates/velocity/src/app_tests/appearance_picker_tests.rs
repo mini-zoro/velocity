@@ -961,6 +961,10 @@ fn bundled_unified_themes_switch_chrome_and_editor_together() {
         ("Nord", true),
         ("Gruvbox Dark", true),
         ("Gruvbox Light", false),
+        ("Kessoku · Bocchi Pink (波奇粉)", true),
+        ("Kessoku · Ryo Blue (山田凉蓝)", true),
+        ("Kessoku · Nijika Gold (虹夏金)", false),
+        ("Kessoku · Kita Red (喜多红)", false),
     ] {
         assert!(rows.contains(&(name, "theme")), "missing {name}");
         if dark {
@@ -1135,4 +1139,59 @@ fn legacy_color_scheme_override_works_and_unified_theme_selection_replaces_it() 
         .value;
     assert_eq!(saved["theme"], "Tokyo Night.velocity-theme");
     assert_eq!(saved["color_scheme"], "auto");
+}
+
+#[test]
+fn bundled_kessoku_band_themes_stay_compressed_until_painted_and_release_on_switch() {
+    let dir = profile();
+    let mut a = app("fn fixture() {}", "Rust", Some(dir.path()));
+
+    // Default Velocity theme paints without decoding any Kessoku Band artwork.
+    a.scene();
+    let initial = a.workspace.themes.ui.borrow().decoded_texture_names();
+    assert!(
+        initial
+            .iter()
+            .all(|name| !name.starts_with("Theme - Kessoku Band/")),
+        "unselected Kessoku Band artwork should stay compressed: {initial:?}"
+    );
+
+    // Selecting Bocchi Pink decodes only Bocchi's painted artwork.
+    named(&mut a, "select_theme", json!({}));
+    choose(&mut a, "Kessoku · Bocchi Pink (波奇粉)", "theme");
+    assert_eq!(scheme(&a).name, "Kessoku · Bocchi Pink (波奇粉)");
+    a.scene();
+    let bocchi = a.workspace.themes.ui.borrow().decoded_texture_names();
+    assert!(
+        bocchi.iter().any(|name| name.contains("bocchi")),
+        "expected Bocchi artwork to decode on paint: {bocchi:?}"
+    );
+    assert!(
+        bocchi.iter().all(|name| !name.contains("kita")),
+        "unselected Kita artwork should not decode: {bocchi:?}"
+    );
+
+    // Switching to Kita Red releases Bocchi's decoded artwork and decodes Kita's on paint.
+    choose(&mut a, "Kessoku · Kita Red (喜多红)", "theme");
+    assert_eq!(scheme(&a).name, "Kessoku · Kita Red (喜多红)");
+    a.scene();
+    let kita = a.workspace.themes.ui.borrow().decoded_texture_names();
+    assert!(
+        kita.iter().all(|name| !name.contains("bocchi")),
+        "Bocchi artwork should release after switching themes: {kita:?}"
+    );
+    assert!(
+        kita.iter().any(|name| name.contains("kita")),
+        "expected Kita artwork to decode on paint: {kita:?}"
+    );
+
+    // Cancelling back to the default theme releases Kita's artwork too.
+    key(&mut a, "escape");
+    let restored = a.workspace.themes.ui.borrow().decoded_texture_names();
+    assert!(
+        restored
+            .iter()
+            .all(|name| !name.starts_with("Theme - Kessoku Band/")),
+        "Kessoku Band artwork should release when returning to default theme: {restored:?}"
+    );
 }

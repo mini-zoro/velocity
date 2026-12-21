@@ -11,6 +11,7 @@ use std::{
         mpsc,
     },
 };
+use vel_config::resources::ResourceBytes;
 use vel_minihtml::ImageSource;
 use vel_render::scene::Image;
 
@@ -117,7 +118,7 @@ impl Cache {
 
 #[derive(Debug)]
 pub(crate) struct Images {
-    resources: RefCell<Arc<BTreeMap<String, Arc<[u8]>>>>,
+    resources: RefCell<Arc<BTreeMap<String, ResourceBytes>>>,
     cache: RefCell<Cache>,
     resource_epoch: Cell<u64>,
     serial: Cell<u64>,
@@ -177,10 +178,10 @@ impl Images {
     }
 
     /// Raw bytes of an installed package image, shared without copying.
-    pub fn resource(&self, path: &str) -> Option<Arc<[u8]>> {
+    pub fn resource(&self, path: &str) -> Option<ResourceBytes> {
         self.resources.borrow().get(path).cloned()
     }
-    pub fn set_resources(&self, resources: BTreeMap<String, Arc<[u8]>>) {
+    pub fn set_resources(&self, resources: BTreeMap<String, ResourceBytes>) {
         *self.resources.borrow_mut() = Arc::new(resources);
         self.resource_epoch.set(self.resource_epoch.get() + 1);
         let cache = self.cache.take();
@@ -325,7 +326,7 @@ impl Images {
         });
     }
 }
-fn decode(source: &ImageSource, resources: &BTreeMap<String, Arc<[u8]>>) -> Option<Arc<Image>> {
+fn decode(source: &ImageSource, resources: &BTreeMap<String, ResourceBytes>) -> Option<Arc<Image>> {
     const LIMIT: usize = 32 * 1024 * 1024;
     let bytes = match source {
         ImageSource::Resource(url) => resources

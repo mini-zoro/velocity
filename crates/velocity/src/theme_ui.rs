@@ -1,6 +1,9 @@
 //! Application resource loading and shared UI-thread theme state.
 use std::{cell::RefCell, collections::BTreeMap, path::Path, rc::Rc, sync::Arc};
-use vel_config::{resources::Resources, settings::Settings};
+use vel_config::{
+    resources::{ResourceBytes, Resources},
+    settings::Settings,
+};
 use vel_theme::{Appearance, FileIcons, Palette, Theme};
 use vel_ui::theme::{SettingsGuard, ThemeUi};
 type Compiled = (Arc<Theme>, Option<Arc<Theme>>);
@@ -65,7 +68,7 @@ pub struct Prepared {
     icons: FileIcons,
     selected: Option<Selection>,
     initial_dark: bool,
-    images: BTreeMap<String, Arc<[u8]>>,
+    images: BTreeMap<String, ResourceBytes>,
 }
 impl Themes {
     pub fn prepare(
@@ -107,7 +110,7 @@ impl Themes {
         let images = [".png", ".jpg", ".jpeg", ".gif"]
             .into_iter()
             .flat_map(|suffix| resources.matching(suffix))
-            .map(|r| (r.path.clone(), r.bytes.shared()))
+            .map(|r| (r.path.clone(), r.bytes.clone()))
             .collect();
         let ui = Rc::try_unwrap(themes.ui)
             .expect("worker theme has a single owner")
@@ -650,14 +653,76 @@ fn settings_free_sources(sources: &[(String, String)]) -> (Option<Sources>, Vec<
 /// Inserts only original, redistributable Velocity resources; installed packages/User load later.
 pub fn bundled(resources: &mut Resources) {
     let origin = std::path::PathBuf::from("<embedded>");
-    for (name, bytes) in BUNDLED.iter().chain(PALETTE_MASKS) {
-        resources.insert(
+    for &(name, bytes) in BUNDLED.iter().chain(PALETTE_MASKS) {
+        resources.insert_embedded(
             &format!("Packages/Theme - Velocity/{name}"),
-            bytes.to_vec(),
+            bytes,
+            origin.clone(),
+        );
+    }
+    for &(name, bytes) in KESSOKU_BAND_THEMES.iter().chain(KESSOKU_BAND_TEXTURES) {
+        resources.insert_embedded(
+            &format!("Packages/Theme - Kessoku Band/{name}"),
+            bytes,
             origin.clone(),
         );
     }
 }
+
+macro_rules! kessoku_textures {
+    ($($id:literal),+ $(,)?) => {
+        &[$(
+            (concat!($id, ".png"),
+                include_bytes!(concat!("../resources/Packages/Theme - Kessoku Band/", $id, ".png"))),
+            (concat!($id, "@2x.png"),
+                include_bytes!(concat!("../resources/Packages/Theme - Kessoku Band/", $id, "@2x.png"))),
+            (concat!($id, "@3x.png"),
+                include_bytes!(concat!("../resources/Packages/Theme - Kessoku Band/", $id, "@3x.png"))),
+            (concat!($id, "-bg.png"),
+                include_bytes!(concat!("../resources/Packages/Theme - Kessoku Band/", $id, "-bg.png"))),
+            (concat!($id, "-bg@2x.png"),
+                include_bytes!(concat!("../resources/Packages/Theme - Kessoku Band/", $id, "-bg@2x.png"))),
+            (concat!($id, "-bg@3x.png"),
+                include_bytes!(concat!("../resources/Packages/Theme - Kessoku Band/", $id, "-bg@3x.png"))),
+            (concat!($id, "-dot.png"),
+                include_bytes!(concat!("../resources/Packages/Theme - Kessoku Band/", $id, "-dot.png"))),
+            (concat!($id, "-dot@2x.png"),
+                include_bytes!(concat!("../resources/Packages/Theme - Kessoku Band/", $id, "-dot@2x.png"))),
+            (concat!($id, "-dot@3x.png"),
+                include_bytes!(concat!("../resources/Packages/Theme - Kessoku Band/", $id, "-dot@3x.png"))),
+        )+]
+    };
+}
+
+const KESSOKU_BAND_THEMES: &[(&str, &[u8])] = &[
+    (
+        "Kessoku - Bocchi Pink.velocity-theme",
+        include_bytes!(
+            "../resources/Packages/Theme - Kessoku Band/Kessoku - Bocchi Pink.velocity-theme"
+        ),
+    ),
+    (
+        "Kessoku - Kita Red.velocity-theme",
+        include_bytes!(
+            "../resources/Packages/Theme - Kessoku Band/Kessoku - Kita Red.velocity-theme"
+        ),
+    ),
+    (
+        "Kessoku - Nijika Gold.velocity-theme",
+        include_bytes!(
+            "../resources/Packages/Theme - Kessoku Band/Kessoku - Nijika Gold.velocity-theme"
+        ),
+    ),
+    (
+        "Kessoku - Ryo Blue.velocity-theme",
+        include_bytes!(
+            "../resources/Packages/Theme - Kessoku Band/Kessoku - Ryo Blue.velocity-theme"
+        ),
+    ),
+];
+
+const KESSOKU_BAND_TEXTURES: &[(&str, &[u8])] =
+    kessoku_textures!["bocchi", "kita", "nijika", "ryo"];
 
 macro_rules! palette_masks {
     ($($id:literal),+ $(,)?) => {
@@ -1211,6 +1276,42 @@ mod tests {
                 format!("{stem}@3x.png"),
             ] {
                 assert!(names.contains(variant.as_str()), "{variant} is not bundled");
+            }
+        }
+        let kessoku_names: std::collections::BTreeSet<_> = KESSOKU_BAND_TEXTURES
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        let mut kessoku_referenced = std::collections::BTreeSet::new();
+        for (_name, bytes) in KESSOKU_BAND_THEMES {
+            let text = std::str::from_utf8(bytes).unwrap();
+            for piece in text.split("Theme - Kessoku Band/").skip(1) {
+                let texture = piece.split('"').next().unwrap();
+                kessoku_referenced.insert(texture.strip_suffix(".png").unwrap_or(texture));
+            }
+            for piece in text.split("Theme - Velocity/").skip(1) {
+                let texture = piece.split('"').next().unwrap();
+                let stem = texture.strip_suffix(".png").unwrap_or(texture);
+                for variant in [
+                    format!("{stem}.png"),
+                    format!("{stem}@2x.png"),
+                    format!("{stem}@3x.png"),
+                ] {
+                    assert!(names.contains(variant.as_str()), "{variant} is not bundled");
+                }
+            }
+        }
+        assert_eq!(kessoku_referenced.len(), 12);
+        for stem in kessoku_referenced {
+            for variant in [
+                format!("{stem}.png"),
+                format!("{stem}@2x.png"),
+                format!("{stem}@3x.png"),
+            ] {
+                assert!(
+                    kessoku_names.contains(variant.as_str()),
+                    "{variant} is not bundled"
+                );
             }
         }
     }

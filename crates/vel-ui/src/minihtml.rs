@@ -44,13 +44,13 @@ impl Metrics {
         self.images.trim_inactive()
     }
     /// Raw bytes of a package image, shared with the minihtml image store.
-    pub fn image_resource(&self, path: &str) -> Option<std::sync::Arc<[u8]>> {
+    pub fn image_resource(&self, path: &str) -> Option<vel_config::resources::ResourceBytes> {
         self.images.resource(path)
     }
     /// Installs package image bytes; decoding is asynchronous and never runs in painting.
     pub fn set_image_resources(
         &self,
-        resources: std::collections::BTreeMap<String, std::sync::Arc<[u8]>>,
+        resources: std::collections::BTreeMap<String, vel_config::resources::ResourceBytes>,
     ) {
         self.images.set_resources(resources);
     }

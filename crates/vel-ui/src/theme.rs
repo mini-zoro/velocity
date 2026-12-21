@@ -2524,17 +2524,15 @@ mod accessibility_tests {
         let mut resources = std::collections::BTreeMap::new();
         resources.insert(
             "Packages/User/dot.png".into(),
-            Arc::from(
-                &include_bytes!("../../velocity/resources/Packages/Theme - Velocity/dot.png")[..],
-            ),
+            vel_config::resources::ResourceBytes::Static(include_bytes!(
+                "../../velocity/resources/Packages/Theme - Velocity/dot.png"
+            )),
         );
         resources.insert(
             "Packages/User/dot@2x.png".into(),
-            Arc::from(
-                &include_bytes!(
-                    "../../velocity/resources/Packages/Theme - Velocity/dot@2x.png"
-                )[..],
-            ),
+            vel_config::resources::ResourceBytes::Static(include_bytes!(
+                "../../velocity/resources/Packages/Theme - Velocity/dot@2x.png"
+            )),
         );
         theme.metrics.set_image_resources(resources);
         assert_eq!(

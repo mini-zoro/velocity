@@ -1,0 +1,201 @@
+{
+  "name": "Kessoku · Ryo Blue (山田凉蓝)",
+  "author": "Kessoku Band Fan Theme Pack (Bocchi the Rock!)",
+  "appearance": "dark",
+  "variables": {
+    "bg": "#0a1124",
+    "surface": "#060b18",
+    "overlay": "#121f3e",
+    "inset": "#050914",
+    "fg": "#eef5ff",
+    "muted": "#8da4cc",
+    "accent": "#3b8bff",
+    "blue": "#4d9aff",
+    "teal": "#26e6ff",
+    "green": "#45f0c5",
+    "amber": "#ffd23f",
+    "violet": "#b392ff",
+    "rose": "#ff78a5",
+    "red": "#ff5c77",
+    "line": "#040711",
+    "editor_line": "#16264a",
+    "selection": "#1d3d7a",
+    "guide": "#18284a",
+    "border": "#2d4b82",
+    "shadow": "#000000b8",
+    "selected": "#163061",
+    "selected_focus": "#1e4285",
+    "focus": "#3b8bff",
+    "on_focus": "#060b18",
+    "ring": "color(var(focus) a(0.55))",
+    "card_line": "#3b8bff48",
+    "card_shadow": "#00000080",
+    "popup_shadow": "#000000b8",
+    "wash": "#ffffff",
+    "divider": "#233c6b",
+    "tab_rule": "#233c6b"
+  },
+  "ui": {
+    "rules": [
+      {
+        "class": "text_area_control",
+        "layer0.tint": "var(bg)",
+        "layer0.opacity": 1.0,
+        "layer1.texture": "Theme - Kessoku Band/ryo-bg.png",
+        "layer1.tint": "#ffffff",
+        "layer1.opacity": 0.16,
+        "layer1.inner_margin": [
+          0,
+          0,
+          340,
+          380
+        ],
+        "layer1.draw_center": false
+      },
+      {
+        "class": "minimap_control",
+        "layer0.tint": "var(bg)",
+        "layer0.opacity": 1.0
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected",
+          "file_dark"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "selected",
+          "file_light"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "tab_control",
+        "attributes": [
+          "dragging"
+        ],
+        "tint_index": -1,
+        "layer0.tint": "var(bg)"
+      },
+      {
+        "class": "sidebar_container",
+        "layer2.texture": "Theme - Kessoku Band/ryo.png",
+        "layer2.tint": "#ffffff",
+        "layer2.opacity": 0.2,
+        "layer2.inner_margin": [
+          0,
+          0,
+          128,
+          128
+        ],
+        "layer2.draw_center": false
+      },
+      {
+        "class": "tab_close_button",
+        "parents": [
+          {
+            "class": "tab_control",
+            "attributes": [
+              "dirty"
+            ]
+          }
+        ],
+        "layer1.texture": "Theme - Kessoku Band/ryo-dot.png",
+        "layer1.tint": "#ffffff",
+        "layer1.opacity": 1.0
+      },
+      {
+        "class": "tab_close_button",
+        "parents": [
+          {
+            "class": "tab_control",
+            "attributes": [
+              "dirty",
+              "hover"
+            ]
+          }
+        ],
+        "layer1.texture": "Theme - Velocity/close.png",
+        "layer1.tint": "var(fg)",
+        "layer1.opacity": 1.0
+      },
+      {
+        "class": "tab_close_button",
+        "attributes": [
+          "hover"
+        ],
+        "layer1.texture": "Theme - Velocity/close.png",
+        "layer1.tint": "var(fg)",
+        "layer1.opacity": 1.0
+      }
+    ]
+  },
+  "editor": {
+    "globals": {
+      "background": "color(var(bg) alpha(0.0))",
+      "gutter": "var(bg)",
+      "line_highlight": "color(var(editor_line) alpha(0.55))",
+      "selection": "color(var(selection) alpha(0.80))",
+      "inactive_selection": "color(var(selection) alpha(0.45))",
+      "caret": "var(accent)",
+      "accent": "var(accent)",
+      "brackets_foreground": "#ffd23f",
+      "find_highlight": "#ffd23f",
+      "find_highlight_foreground": "#060b18",
+      "bracket_contents_foreground": "#26e6ff",
+      "tags_foreground": "#4d9aff"
+    },
+    "rules": [
+      {
+        "name": "Ryo Keywords",
+        "scope": "keyword, storage",
+        "foreground": "#4d9aff"
+      },
+      {
+        "name": "Ryo Functions",
+        "scope": "entity.name.function, variable.function, support.function",
+        "foreground": "#ffd23f"
+      },
+      {
+        "name": "Ryo Types",
+        "scope": "entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait, entity.name.type, support.type, support.class",
+        "foreground": "#26e6ff"
+      },
+      {
+        "name": "Ryo Strings",
+        "scope": "string",
+        "foreground": "#45f0c5"
+      },
+      {
+        "name": "Ryo Constants & Numbers",
+        "scope": "constant, variable.other.constant",
+        "foreground": "#ffb733"
+      },
+      {
+        "name": "Ryo Parameters",
+        "scope": "variable.parameter, constant.language, variable.language",
+        "foreground": "#b392ff"
+      },
+      {
+        "name": "Ryo Tags & Headings",
+        "scope": "entity.name.tag, markup.heading",
+        "foreground": "#ffd23f",
+        "font_style": "bold"
+      }
+    ]
+  }
+}
