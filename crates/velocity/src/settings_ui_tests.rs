@@ -1777,3 +1777,23 @@ fn settings_ui_queued_conflict_does_not_overwrite_disk_and_retains_submitted_dra
     assert_eq!(app.text_input_state().text.to_string(), "11");
     assert_eq!(app.workspace.settings_write_count(), 1);
 }
+
+#[test]
+fn settings_window_follows_active_unified_theme_surfaces() {
+    let (_data, mut app, _) = app(r#"{"theme": "Catppuccin Mocha.velocity-theme"}"#);
+    let scene = painted(&mut app, 800.);
+    // Catppuccin Mocha overlay color is #2a2b3d.
+    let expected = [
+        0x2a as f32 / 255.,
+        0x2b as f32 / 255.,
+        0x3d as f32 / 255.,
+        1.,
+    ];
+    for i in 0..3 {
+        assert!(
+            (scene.background[i] - expected[i]).abs() < 0.01,
+            "expected Catppuccin Mocha settings bg {expected:?}, got {:?}",
+            scene.background
+        );
+    }
+}

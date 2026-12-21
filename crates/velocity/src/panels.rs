@@ -10112,13 +10112,12 @@ mod tests {
         assert_match_tiers(&save);
         let rust = rows("rust");
         assert!(rust[0].0.contains("Rust"));
-        for caption in ["偏好设置：自定主题…", "偏好设置：自定配色方案…"] {
-            let weak = rust
-                .iter()
-                .find(|(label, _)| label == caption)
-                .expect(caption);
-            assert!(weak.1.is_empty(), "{weak:?}");
-        }
+        let caption = "偏好设置：自定主题…";
+        let weak = rust
+            .iter()
+            .find(|(label, _)| label == caption)
+            .expect(caption);
+        assert!(weak.1.is_empty(), "{weak:?}");
         assert_match_tiers(&rust);
         // A direct hit on the shown caption keeps its precise highlight.
         let theme = rows("主题");

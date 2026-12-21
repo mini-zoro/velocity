@@ -1195,6 +1195,7 @@ struct SchemeLoad {
     schemes: BTreeMap<String, Arc<vel_color_scheme::ColorScheme>>,
     warnings: Vec<(String, String)>,
     errors: BTreeMap<String, String>,
+    unified: crate::theme_ui::UnifiedAssets,
 }
 
 fn load_keymap(resources: &Resources) -> KeymapLoad {
@@ -1371,10 +1372,80 @@ fn load_color_schemes(
             schemes.insert(name.to_owned(), Arc::new(scheme));
         }
     }
+    let mut unified = crate::theme_ui::UnifiedAssets::default();
+    let mut unified_layers: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for resource in resources.matching(".velocity-theme") {
+        let name = resource
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&resource.path)
+            .to_owned();
+        match resource.text() {
+            Ok(source) => unified_layers
+                .entry(name)
+                .or_default()
+                .push((resource.path.clone(), source.to_owned())),
+            Err(e) => {
+                unified.errors.insert(name, e.clone());
+                scheme_warnings.push((resource.path.clone(), e));
+            }
+        }
+    }
+    for (name, layers) in unified_layers {
+        let primary_path = layers
+            .first()
+            .map(|(p, _)| p.clone())
+            .unwrap_or_else(|| format!("Packages/Themes/{name}"));
+        let warning_path = layers
+            .iter()
+            .rev()
+            .find(|(p, _)| resources.get(p).is_some_and(|r| user_resource(r, data_dir)))
+            .map_or(&primary_path, |(p, _)| p)
+            .clone();
+        match vel_theme::unified::compile_layers(&name, layers.iter().map(|(_, s)| s.as_str())) {
+            Ok(compiled) => match vel_color_scheme::ColorScheme::parse(&compiled.scheme_json) {
+                Ok(scheme) => {
+                    scheme_warnings.extend(
+                        scheme
+                            .warnings()
+                            .iter()
+                            .map(|warning| (warning_path.clone(), warning.clone())),
+                    );
+                    schemes.insert(name.clone(), Arc::new(scheme));
+                    unified
+                        .theme_sources
+                        .push((primary_path.clone(), compiled.theme_json));
+                    unified.meta.insert(
+                        name,
+                        crate::theme_ui::UnifiedMeta {
+                            display_name: compiled.name,
+                            appearance: compiled.appearance,
+                            file_icons: compiled.file_icons,
+                            scheme_json: compiled.scheme_json,
+                        },
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    unified.errors.insert(name.clone(), msg.clone());
+                    scheme_errors.insert(name, msg.clone());
+                    scheme_warnings.push((warning_path, msg));
+                }
+            },
+            Err(e) => {
+                let msg = e.to_string();
+                unified.errors.insert(name.clone(), msg.clone());
+                scheme_errors.insert(name, msg.clone());
+                scheme_warnings.push((warning_path, msg));
+            }
+        }
+    }
     Ok(SchemeLoad {
         schemes,
         warnings: scheme_warnings,
         errors: scheme_errors,
+        unified,
     })
 }
 
@@ -1445,6 +1516,7 @@ fn user_resource(resource: &vel_config::resources::Resource, data: Option<&Path>
     data.is_some_and(|data| {
         resource.origin.starts_with(data.join("Packages"))
             || resource.origin.starts_with(data.join("Installed Packages"))
+            || resource.origin.starts_with(data.join("Themes"))
     })
 }
 fn warning_from_path(warning: &str, path: &str) -> bool {
@@ -1722,6 +1794,49 @@ impl Configuration {
                     "../resources/Packages/Color Scheme - One/One Light.sublime-color-scheme"
                 ),
             ),
+            (
+                "Theme - Catppuccin",
+                "Catppuccin Mocha.velocity-theme",
+                include_str!(
+                    "../resources/Packages/Theme - Catppuccin/Catppuccin Mocha.velocity-theme"
+                ),
+            ),
+            (
+                "Theme - Catppuccin",
+                "Catppuccin Latte.velocity-theme",
+                include_str!(
+                    "../resources/Packages/Theme - Catppuccin/Catppuccin Latte.velocity-theme"
+                ),
+            ),
+            (
+                "Theme - Tokyo Night",
+                "Tokyo Night.velocity-theme",
+                include_str!(
+                    "../resources/Packages/Theme - Tokyo Night/Tokyo Night.velocity-theme"
+                ),
+            ),
+            (
+                "Theme - Tokyo Night",
+                "Tokyo Night Light.velocity-theme",
+                include_str!(
+                    "../resources/Packages/Theme - Tokyo Night/Tokyo Night Light.velocity-theme"
+                ),
+            ),
+            (
+                "Theme - Nord",
+                "Nord.velocity-theme",
+                include_str!("../resources/Packages/Theme - Nord/Nord.velocity-theme"),
+            ),
+            (
+                "Theme - Gruvbox",
+                "Gruvbox Dark.velocity-theme",
+                include_str!("../resources/Packages/Theme - Gruvbox/Gruvbox Dark.velocity-theme"),
+            ),
+            (
+                "Theme - Gruvbox",
+                "Gruvbox Light.velocity-theme",
+                include_str!("../resources/Packages/Theme - Gruvbox/Gruvbox Light.velocity-theme"),
+            ),
         ] {
             resources.insert(
                 &format!("Packages/{package}/{name}"),
@@ -1754,6 +1869,7 @@ impl Configuration {
             // before reading them: sampling at the end can associate old
             // bytes with the stamp of a concurrent atomic replacement.
             let _ = std::fs::create_dir_all(data.join("Packages/User"));
+            let _ = std::fs::create_dir_all(data.join("Themes"));
             #[cfg(windows)]
             for name in ["Preferences.sublime-settings", platform_preferences] {
                 // A same-tick sibling rename may leave the directory stamp
@@ -2192,13 +2308,15 @@ impl Configuration {
         let schemes = scheme_load.schemes;
         let scheme_warnings = scheme_load.warnings;
         let scheme_errors = scheme_load.errors;
+        let unified = scheme_load.unified;
         phases.mark("color_schemes_ready");
-        let appearance = appearance::Catalog::load(&resources, &schemes, &scheme_errors);
+        let appearance = appearance::Catalog::load(&resources, &schemes, &scheme_errors, &unified);
         // Buffered so theme errors keep their place after the palette's messages.
         let mut theme_messages = Vec::new();
         let themes = crate::theme_ui::Themes::prepare(
             &resources,
             &schemes,
+            &unified,
             &settings,
             matches!(kind, ConfigKind::FirstFrame),
             &mut theme_messages,
@@ -4803,9 +4921,8 @@ impl Workspace {
             tab.indentation_initialized = true;
         }
         tab.editor.sync();
-        let settings = Value::Object(tab.editor.settings.effective());
-        let selected = vel_color_scheme::selected_scheme(&settings, dark);
-        let basename = selected.rsplit('/').next().unwrap_or(selected);
+        let selected = self.themes.resolved_scheme(&tab.editor.settings, dark);
+        let basename = selected.rsplit('/').next().unwrap_or(&selected);
         let scheme = self
             .schemes
             .get(basename)
@@ -4816,7 +4933,7 @@ impl Workspace {
             .cloned()
             .or_else(|| {
                 self.schemes
-                    .get(if self.dark {
+                    .get(if dark {
                         "Velocity Dark.sublime-color-scheme"
                     } else {
                         "Velocity Light.sublime-color-scheme"

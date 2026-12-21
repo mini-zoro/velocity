@@ -21,6 +21,18 @@ mod timing;
 pub mod typography;
 #[cfg(any(target_os = "macos", windows))]
 pub use gpu::{FrameTimes, Renderer};
+
+/// Starts creating the first window's GPU device, shader pipeline and pipeline
+/// cache on a worker thread so they overlap other startup work. The first
+/// [`Renderer`] on this process takes the result; if the worker fails the
+/// renderer builds the device synchronously as if this had not been called.
+/// Windows only; other platforms do nothing.
+pub fn prewarm_renderer(cache_dir: &std::path::Path) {
+    #[cfg(windows)]
+    gpu::prewarm(cache_dir);
+    #[cfg(not(windows))]
+    let _ = cache_dir;
+}
 #[cfg(not(any(target_os = "macos", windows)))]
 pub mod font {
     /// Portable glyph layout record for headless cache tests.

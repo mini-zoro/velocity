@@ -40,18 +40,7 @@ impl Panels {
             path: String::new(),
         }];
         for resource in resources {
-            let name = resource
-                .value
-                .rsplit('/')
-                .next()
-                .unwrap_or(&resource.value)
-                .trim_end_matches(if theme {
-                    ".sublime-theme"
-                } else if resource.value.ends_with(".tmTheme") {
-                    ".tmTheme"
-                } else {
-                    ".sublime-color-scheme"
-                });
+            let name = resource.display_name();
             rows.push(Row {
                 caption: name.into(),
                 key: root,

@@ -724,6 +724,21 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
                     "configuration",
                 ),
             );
+            // DX12 device, shader pipeline and pipeline cache creation takes
+            // several hundred milliseconds on a hybrid-GPU laptop because wgpu
+            // exposes every adapter before choosing one. Preparing it on a
+            // worker overlaps the configuration load and window setup; the
+            // first renderer takes the result in `GpuContext::for_surface`.
+            #[cfg(windows)]
+            vel_render::prewarm_renderer(&workspace_data.as_ref().map_or_else(
+                || std::env::temp_dir().join("velocity-renderer-cache"),
+                |data| data.join("Cache/Renderer"),
+            ));
+            // Creating the first window needs COM; entering the apartment here
+            // overlaps its one-time load with the configuration worker and the
+            // GPU prewarm already running.
+            #[cfg(windows)]
+            Platform::prepare_ui()?;
             // The startup workspace compiles the current appearance's theme, keyed by the
             // system accent. Reading both first lets on_start reuse the theme instead of
             // compiling again.

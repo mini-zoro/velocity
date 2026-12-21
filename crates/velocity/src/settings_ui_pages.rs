@@ -286,11 +286,16 @@ pub(crate) fn platform_text_for(text: &str, windows: bool) -> String {
 /// The display name of a color scheme or theme value: its file name without the extension.
 pub(super) fn resource_label(value: &str) -> String {
     let name = value.rsplit('/').next().unwrap_or(value);
-    [".sublime-color-scheme", ".sublime-theme", ".tmTheme"]
-        .into_iter()
-        .find_map(|suffix| name.strip_suffix(suffix))
-        .unwrap_or(name)
-        .to_owned()
+    [
+        ".velocity-theme",
+        ".sublime-color-scheme",
+        ".sublime-theme",
+        ".tmTheme",
+    ]
+    .into_iter()
+    .find_map(|suffix| name.strip_suffix(suffix))
+    .unwrap_or(name)
+    .to_owned()
 }
 
 /// Keys whose curated popup lists the installed themes (`Some(false)`) or color schemes.

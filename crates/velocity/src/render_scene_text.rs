@@ -284,8 +284,12 @@ pub(super) fn runs<'a>(name: &str, app: &App, root: &Path, scene: &'a Scene) -> 
         .iter()
         .chain(app.workspace.appearance.schemes.iter())
     {
+        labels.extend(words(resource.display_name()).map(str::to_owned));
         labels.extend(words(&resource.value).map(str::to_owned));
         labels.extend(words(&resource.path).map(str::to_owned));
+        for segment in resource.value.split('-').chain(resource.path.split('-')) {
+            labels.extend(words(segment).map(str::to_owned));
+        }
     }
     // Static fixture resources, query input, scope names, and command/setting keys
     // deliberately painted in development scenes. Keep this in step with fixtures.

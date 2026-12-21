@@ -68,15 +68,9 @@
           "items": [
             {"key": "theme", "label": "Theme"},
             {"key": "light_theme", "label": "Light theme", "indent": true, "enabled_when": {"theme": "auto"}},
-            {"key": "dark_theme", "label": "Dark theme", "indent": true, "enabled_when": {"theme": "auto"}}
-          ]
-        },
-        {
-          "title": "Color Scheme",
-          "items": [
-            {"key": "color_scheme", "label": "Color scheme"},
-            {"key": "light_color_scheme", "label": "Light color scheme", "indent": true, "enabled_when": {"color_scheme": "auto"}},
-            {"key": "dark_color_scheme", "label": "Dark color scheme", "indent": true, "enabled_when": {"color_scheme": "auto"}}
+            {"key": "dark_theme", "label": "Dark theme", "indent": true, "enabled_when": {"theme": "auto"}},
+            {"button": "Customize Theme…", "command": "customize_theme", "args": {}},
+            {"button": "Open Themes Folder", "command": "open_dir", "args": {"dir": "$themes"}}
           ]
         },
         {
@@ -302,13 +296,6 @@
         {
           "title": "Packages Folder",
           "items": [{"button": "Browse Packages", "command": "open_dir", "args": {"dir": "$packages"}}]
-        },
-        {
-          "title": "Customize",
-          "items": [
-            {"button": "Customize Color Scheme…", "command": "customize_color_scheme", "args": {}},
-            {"button": "Customize Theme…", "command": "customize_theme", "args": {}}
-          ]
         },
         {
           "title": "Disabled Packages",

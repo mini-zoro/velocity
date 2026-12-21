@@ -17,9 +17,30 @@ pub(crate) const KEYS: [&str; 6] = [
 pub(crate) struct Resource {
     pub path: String,
     pub value: String,
+    /// Optional explicit display label (e.g. from `.velocity-theme` `"name"`).
+    pub label: Option<String>,
     /// Dark or light when the resource declares it; pickers then offer only
     /// the matching per-mode choice. Unclassified resources keep both rows.
     pub appearance: Option<Appearance>,
+}
+impl Resource {
+    pub(crate) fn display_name(&self) -> &str {
+        if let Some(label) = &self.label {
+            return label.as_str();
+        }
+        let base = self.value.rsplit('/').next().unwrap_or(&self.value);
+        for suffix in [
+            ".velocity-theme",
+            ".sublime-theme",
+            ".sublime-color-scheme",
+            ".tmTheme",
+        ] {
+            if let Some(stripped) = base.strip_suffix(suffix) {
+                return stripped;
+            }
+        }
+        base
+    }
 }
 #[derive(Debug, Default)]
 pub(crate) struct Catalog {
@@ -34,6 +55,7 @@ impl Catalog {
         resources: &Resources,
         schemes: &BTreeMap<String, Arc<ColorScheme>>,
         errors: &BTreeMap<String, String>,
+        unified: &crate::theme_ui::UnifiedAssets,
     ) -> Self {
         let mut catalog = Self::default();
         // Public formats: https://www.sublimetext.com/docs/color_schemes.html
@@ -75,7 +97,34 @@ impl Catalog {
                 catalog.schemes.push(Resource {
                     path: resource.path.clone(),
                     value,
+                    label: None,
                     appearance: None,
+                });
+            }
+        }
+        for resource in resources.matching(".velocity-theme") {
+            let name = resource.path.rsplit('/').next().unwrap_or(&resource.path);
+            let compiled = unified
+                .errors
+                .get(name)
+                .map(|error| format!("{}: {error}", resource.path))
+                .map_or_else(
+                    || {
+                        schemes
+                            .get(name)
+                            .cloned()
+                            .ok_or_else(|| format!("Unable to load {}", resource.path))
+                    },
+                    Err,
+                );
+            catalog.compiled.insert(resource.path.clone(), compiled);
+            if !catalog.themes.iter().any(|r| r.value == name) {
+                let meta = unified.meta.get(name);
+                catalog.themes.push(Resource {
+                    path: resource.path.clone(),
+                    value: name.into(),
+                    label: meta.map(|m| m.display_name.clone()),
+                    appearance: meta.and_then(|m| m.appearance),
                 });
             }
         }
@@ -85,10 +134,28 @@ impl Catalog {
                 catalog.themes.push(Resource {
                     path: resource.path.clone(),
                     value: name.into(),
+                    label: None,
                     appearance: None,
                 });
             }
         }
+        catalog.themes.sort_by(|a, b| {
+            let rank = |value: &str| match value {
+                "Velocity.sublime-theme" => 0u8,
+                "Velocity Light.sublime-theme" => 1u8,
+                _ => 2u8,
+            };
+            (
+                rank(&a.value),
+                a.display_name().to_ascii_lowercase(),
+                &a.value,
+            )
+                .cmp(&(
+                    rank(&b.value),
+                    b.display_name().to_ascii_lowercase(),
+                    &b.value,
+                ))
+        });
         catalog
     }
     /// Compiles every listed theme once and records whether it paints a dark or
@@ -99,7 +166,9 @@ impl Catalog {
         settings: &vel_config::settings::Settings,
     ) {
         for resource in &mut self.themes {
-            resource.appearance = themes.appearance(&resource.value, settings);
+            if resource.appearance.is_none() {
+                resource.appearance = themes.appearance(&resource.value, settings);
+            }
         }
     }
     fn scheme(&self, value: &str) -> Option<Result<Arc<ColorScheme>, String>> {
@@ -121,7 +190,7 @@ struct Original {
 #[derive(Debug)]
 pub(crate) struct Preview {
     originals: Vec<Original>,
-    applied: Option<(&'static str, Value)>,
+    applied: Vec<(&'static str, Value)>,
     revision: u64,
 }
 #[derive(Debug)]
@@ -157,7 +226,7 @@ impl Workspace {
     pub(crate) fn begin_appearance_preview(&mut self) {
         self.cancel_appearance_preview();
         self.appearance_preview = Some(Preview {
-            applied: None,
+            applied: Vec::new(),
             revision: self.resource_revision,
             originals: self
                 .visible_appearance_indices()
@@ -169,30 +238,34 @@ impl Workspace {
     fn restore_appearance_values(&mut self, preview: &Preview) {
         // A resource publication already replaced the temporary User layers. It
         // owns the newly loaded values, so dismissal must not overwrite them.
-        if preview.revision != self.resource_revision {
+        if preview.revision != self.resource_revision || preview.applied.is_empty() {
             return;
         }
-        let Some((key, applied)) = &preview.applied else {
-            return;
-        };
         for original in &preview.originals {
             let Some(index) = self.sheet_index(original.sheet) else {
                 continue;
             };
             let tab = &mut self.tabs[index];
-            if tab.editor.settings.layer(Layer::User).get(*key) != Some(applied) {
-                continue;
-            }
             let mut values = tab.editor.settings.layer(Layer::User).clone();
-            let original = original
-                .values
-                .iter()
-                .find(|(k, _)| k == key)
-                .and_then(|(_, value)| value.clone());
-            if let Some(value) = original {
-                values.insert((*key).into(), value);
-            } else {
-                values.remove(*key);
+            let mut touched = false;
+            for (key, applied) in &preview.applied {
+                if values.get(*key) != Some(applied) {
+                    continue;
+                }
+                touched = true;
+                let restored = original
+                    .values
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .and_then(|(_, value)| value.clone());
+                if let Some(value) = restored {
+                    values.insert((*key).into(), value);
+                } else {
+                    values.remove(*key);
+                }
+            }
+            if !touched {
+                continue;
             }
             let ready = tab.language_settings_revision == tab.editor.settings.revision();
             tab.editor
@@ -234,13 +307,12 @@ impl Workspace {
     fn recolor_appearance_at(&mut self, index: usize) {
         let tab_settings = self.tabs[index].editor.settings.clone();
         let dark = self.chrome_dark_for(&tab_settings);
+        let selected = self.themes.resolved_scheme(&tab_settings, dark);
+        let name = selected.rsplit('/').next().unwrap_or(&selected);
         let tab = &mut self.tabs[index];
-        let values = Value::Object(tab.editor.settings.effective());
-        let selected = vel_color_scheme::selected_scheme(&values, dark);
-        let name = selected.rsplit('/').next().unwrap_or(selected);
         let scheme = self
             .appearance
-            .scheme(selected)
+            .scheme(&selected)
             .and_then(Result::ok)
             .or_else(|| self.schemes.get(name).cloned());
         if let Some(scheme) = scheme
@@ -257,7 +329,7 @@ impl Workspace {
         // Appearance-only changes do not reconfigure parsing, indentation or snippets.
         // set_appearance_value preserves any unrelated pending settings reconfiguration.
     }
-    pub(super) fn recolor_appearance(&mut self) -> Result<(), String> {
+    pub(crate) fn recolor_appearance(&mut self) -> Result<(), String> {
         for index in self.visible_appearance_indices() {
             self.recolor_appearance_at(index);
         }
@@ -309,12 +381,22 @@ impl Workspace {
             return Ok(());
         };
         self.restore_appearance_values(&preview);
-        for original in &preview.originals {
-            if let Some(index) = self.sheet_index(original.sheet) {
-                Self::set_appearance_value(&mut self.tabs[index], key, Value::String(value.into()));
+        let mut updates: Vec<(&'static str, Value)> = vec![(key, Value::String(value.into()))];
+        // When previewing a unified theme, temporarily let its paired color scheme show
+        // through if the User layer still carries a legacy explicit color_scheme value.
+        if key.ends_with("theme") {
+            for legacy in legacy_scheme_keys_to_clear(key, &self.settings) {
+                updates.push((legacy, Value::String("auto".into())));
             }
         }
-        preview.applied = Some((key, Value::String(value.into())));
+        for original in &preview.originals {
+            if let Some(index) = self.sheet_index(original.sheet) {
+                for (k, v) in &updates {
+                    Self::set_appearance_value(&mut self.tabs[index], k, v.clone());
+                }
+            }
+        }
+        preview.applied = updates;
         self.appearance_preview = Some(preview);
         self.recolor_appearance()
     }
@@ -351,6 +433,11 @@ impl Workspace {
             ));
         }
         changes.push((key, Value::String(value.into())));
+        if key.ends_with("theme") {
+            for legacy in legacy_scheme_keys_to_clear(key, &self.settings) {
+                changes.push((legacy, Value::String("auto".into())));
+            }
+        }
         let write_changes = changes.clone();
         #[cfg(test)]
         let writes = self.appearance_writes.clone();
@@ -530,4 +617,26 @@ impl Workspace {
         }
         changed
     }
+}
+
+/// Legacy `color_scheme` keys in the User layer that would shadow a newly chosen unified theme.
+fn legacy_scheme_keys_to_clear(
+    theme_key: &str,
+    settings: &vel_config::settings::Settings,
+) -> Vec<&'static str> {
+    let user = settings.layer(Layer::User);
+    let candidates: &[&'static str] = match theme_key {
+        "dark_theme" => &["color_scheme", "dark_color_scheme"],
+        "light_theme" => &["color_scheme", "light_color_scheme"],
+        _ => &["color_scheme", "dark_color_scheme", "light_color_scheme"],
+    };
+    candidates
+        .iter()
+        .copied()
+        .filter(|key| {
+            user.get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|v| v != "auto" && !v.is_empty())
+        })
+        .collect()
 }
