@@ -19,7 +19,7 @@ fn shipped_theme_compiled_colors_stay_identical() {
         let palette = Palette::from_scheme(&scheme);
         let theme = Theme::velocity(appearance, &palette);
         for (index, rule) in theme.rules.iter().enumerate() {
-            for (property, value) in &rule.values {
+            for (property, value) in rule.values.iter() {
                 let color = match value {
                     PropertyValue::Color(animated) => Some(animated.target),
                     PropertyValue::Text(modifier) if *property == Property::BackgroundModifier => {

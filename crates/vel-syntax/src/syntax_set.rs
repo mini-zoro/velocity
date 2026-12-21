@@ -89,21 +89,80 @@ pub struct SyntaxReference {
     pub version: u32,
     #[serde(skip)]
     lazy_contexts: ContextSlot,
-    #[serde(with = "shared_context_bytes")]
-    pub(crate) serialized_lazy_contexts: Arc<Vec<u8>>,
+    /// Compressed lazy contexts: borrowed from the embedded index or owned when built.
+    pub(crate) serialized_lazy_contexts: ContextBytes,
 }
 
-// Preserve the dump format and share the compressed bytes across parse runtimes.
-mod shared_context_bytes {
-    use serde::{Deserializer, Serializer};
-    use std::sync::Arc;
-
-    pub(super) fn serialize<S: Serializer>(value: &Arc<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(value)
+/// Compressed grammar contexts shared by parse runtimes. The embedded syntax index
+/// points into its static bytes instead of copying megabytes into the process heap.
+#[derive(Clone, Debug)]
+pub(crate) enum ContextBytes {
+    Static(&'static [u8]),
+    Owned(Arc<Vec<u8>>),
+}
+impl ContextBytes {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Static(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
     }
+}
+impl Serialize for ContextBytes {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(self.as_slice())
+    }
+}
+impl<'de> Deserialize<'de> for ContextBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        serde_bytes::deserialize(d).map(|bytes: Vec<u8>| Self::Owned(Arc::new(bytes)))
+    }
+}
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<Vec<u8>>, D::Error> {
-        serde_bytes::deserialize(d).map(Arc::new)
+/// Borrowed view of the embedded syntax index; context bodies point into the static bytes.
+#[derive(Deserialize)]
+struct EmbeddedSyntaxSet<'a> {
+    #[serde(borrow)]
+    syntaxes: Vec<EmbeddedSyntaxReference<'a>>,
+    path_syntaxes: Vec<(String, usize)>,
+    warnings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct EmbeddedSyntaxReference<'a> {
+    path: String,
+    name: String,
+    file_extensions: Vec<String>,
+    scope: Scope,
+    embeds_markup: bool,
+    first_line_match: Option<String>,
+    hidden: bool,
+    variables: HashMap<String, String>,
+    #[serde(default = "default_syntax_version")]
+    version: u32,
+    #[serde(borrow, deserialize_with = "borrow_context_bytes")]
+    serialized_lazy_contexts: &'a [u8],
+}
+
+fn borrow_context_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'de [u8], D::Error> {
+    serde_bytes::deserialize(d)
+}
+
+impl EmbeddedSyntaxReference<'static> {
+    fn into_reference(self) -> SyntaxReference {
+        SyntaxReference {
+            path: self.path,
+            name: self.name,
+            file_extensions: self.file_extensions,
+            scope: self.scope,
+            embeds_markup: self.embeds_markup,
+            first_line_match: self.first_line_match,
+            hidden: self.hidden,
+            variables: self.variables,
+            version: self.version,
+            lazy_contexts: ContextSlot::default(),
+            serialized_lazy_contexts: ContextBytes::Static(self.serialized_lazy_contexts),
+        }
     }
 }
 
@@ -234,6 +293,26 @@ impl Default for SyntaxSet {
 }
 
 impl SyntaxSet {
+    /// Decodes the embedded syntax index, borrowing its compressed context bodies from
+    /// `bytes` instead of copying them onto the heap.
+    pub fn deserialize_embedded(bytes: &'static [u8]) -> Result<Self, bincode::Error> {
+        let embedded: EmbeddedSyntaxSet<'static> = bincode::deserialize(bytes)?;
+        Ok(Self {
+            matcher_backend: default_backend(),
+            pattern_contexts: Arc::default(),
+            index_patterns: None,
+            index_cache: OnceLock::new(),
+            syntaxes: embedded
+                .syntaxes
+                .into_iter()
+                .map(EmbeddedSyntaxReference::into_reference)
+                .collect(),
+            path_syntaxes: embedded.path_syntaxes,
+            physical_paths: HashMap::new(),
+            warnings: embedded.warnings,
+            first_line_cache: OnceLock::new(),
+        })
+    }
     /// Rebinds absolute path aliases after deserializing a relocatable syntax index.
     pub fn bind_resource_paths<'a>(&mut self, resources: impl Iterator<Item = (&'a str, &'a str)>) {
         self.index_cache = OnceLock::new();
@@ -501,7 +580,7 @@ impl SyntaxSet {
                 ..
             } = syntax;
 
-            let lazy_contexts = LazyContexts::deserialize(&serialized_lazy_contexts[..]);
+            let lazy_contexts = LazyContexts::deserialize(serialized_lazy_contexts.as_slice());
             let mut builder_contexts = HashMap::with_capacity(lazy_contexts.context_ids.len());
             for (name, context_id) in lazy_contexts.context_ids {
                 if let Some(context) = context_map.remove(&context_id) {
@@ -653,7 +732,8 @@ impl SyntaxReference {
     }
 
     fn lazy_contexts(&self) -> &LazyContexts {
-        self.lazy_contexts.get(&self.serialized_lazy_contexts)
+        self.lazy_contexts
+            .get(self.serialized_lazy_contexts.as_slice())
     }
 }
 
@@ -899,7 +979,7 @@ impl SyntaxSetBuilder {
                 variables,
                 version,
                 lazy_contexts: ContextSlot::default(),
-                serialized_lazy_contexts: Arc::default(), // initialized in the last step
+                serialized_lazy_contexts: ContextBytes::Owned(Arc::default()), // initialized in the last step
             };
             syntaxes.push(syntax);
             all_context_ids.push(context_ids);
@@ -1059,7 +1139,8 @@ impl SyntaxSetBuilder {
                 contexts: all_contexts.remove(0),
             };
 
-            syntax.serialized_lazy_contexts = Arc::new(crate::dumps::dump_binary(&lazy_contexts));
+            syntax.serialized_lazy_contexts =
+                ContextBytes::Owned(Arc::new(crate::dumps::dump_binary(&lazy_contexts)));
         }
 
         SyntaxSet {
@@ -2066,5 +2147,46 @@ fn namespace_anonymous_contexts(syntax: &mut SyntaxDefinition, file: usize) {
             .remove(&old)
             .expect("collected context name");
         syntax.contexts.insert(new, context);
+    }
+}
+
+#[cfg(test)]
+mod embedded_bytes_tests {
+    use super::*;
+    use crate::SyntaxDefinition;
+
+    #[test]
+    fn embedded_index_borrows_context_bodies_and_decodes_them() {
+        let syntax = SyntaxDefinition::load_from_str(
+            "name: Fixture\nscope: source.fixture\ncontexts:\n  main:\n    - match: '\\b(foo)\\b'\n      scope: keyword.fixture\n",
+            true,
+            None,
+        )
+        .unwrap();
+        let mut builder = SyntaxSetBuilder::new();
+        builder.add(syntax);
+        let set = builder.build();
+        let serialized = bincode::serialize(&set).unwrap();
+        let leaked: &'static [u8] = Box::leak(serialized.into_boxed_slice());
+
+        let embedded = SyntaxSet::deserialize_embedded(leaked).unwrap();
+        let borrowed = embedded.find_syntax_by_name("Fixture").unwrap();
+        assert!(!borrowed.contexts_are_loaded());
+        let ContextBytes::Static(bytes) = &borrowed.serialized_lazy_contexts else {
+            panic!("embedded contexts must point into the static index");
+        };
+        let range = leaked.as_ptr_range();
+        assert!(range.contains(&bytes.as_ptr()));
+        assert!(!borrowed.context_ids().is_empty());
+        assert!(borrowed.contexts_are_loaded());
+
+        // Cached sets still decode into owned bytes with the same wire format.
+        let owned: SyntaxSet = bincode::deserialize(leaked).unwrap();
+        let owned_syntax = owned.find_syntax_by_name("Fixture").unwrap();
+        let ContextBytes::Owned(owned_bytes) = &owned_syntax.serialized_lazy_contexts else {
+            panic!("owned decode must own its bytes");
+        };
+        assert_eq!(owned_bytes.as_slice(), *bytes);
+        assert!(!owned_syntax.context_ids().is_empty());
     }
 }

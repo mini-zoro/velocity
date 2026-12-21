@@ -1350,7 +1350,7 @@ fn prepare_style(
             _ => None,
         };
         let sequence = match style.get(&P::Layer(i, L::Texture)) {
-            Some(V::Texture(t)) => Some(Arc::new(t.clone())),
+            Some(V::Texture(t)) => Some(Arc::new((**t).clone())),
             _ => None,
         };
         let mut layer = PaintLayer {

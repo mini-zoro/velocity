@@ -316,14 +316,40 @@ pub enum PropertyValue {
     /// Validated keyword.
     Keyword(Keyword),
     /// PNG/frame sequence.
-    Texture(Texture),
+    Texture(Box<Texture>),
     /// Unrecognized renderer extension.
-    Extension(Value),
+    Extension(Box<Value>),
+}
+/// Sparse property values kept in sorted identifier order. Rules and resolved styles
+/// usually hold only a few entries, where a B-tree node leaves most slots unused.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct PropertyMap(Vec<(Property, PropertyValue)>);
+impl PropertyMap {
+    pub(crate) fn insert(&mut self, property: Property, value: PropertyValue) {
+        match self.0.binary_search_by(|(key, _)| key.cmp(&property)) {
+            Ok(index) => self.0[index].1 = value,
+            Err(index) => self.0.insert(index, (property, value)),
+        }
+    }
+    pub(crate) fn remove(&mut self, property: &Property) {
+        if let Ok(index) = self.0.binary_search_by(|(key, _)| key.cmp(property)) {
+            self.0.remove(index);
+        }
+    }
+    pub(crate) fn get(&self, property: &Property) -> Option<&PropertyValue> {
+        self.0
+            .binary_search_by(|(key, _)| key.cmp(property))
+            .ok()
+            .map(|index| &self.0[index].1)
+    }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Property, &PropertyValue)> {
+        self.0.iter().map(|(property, value)| (property, value))
+    }
 }
 /// Sparse resolved style: absence means the widget's documented default.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ResolvedStyle {
-    pub(crate) values: BTreeMap<Property, PropertyValue>,
+    pub(crate) values: PropertyMap,
 }
 impl ResolvedStyle {
     /// Fetches a typed property without allocation (use an identifier, not `Property::named`).
@@ -496,14 +522,14 @@ pub(crate) fn parse_value(
         if frames.is_empty() || frame_time <= 0. {
             return Err(invalid("texture needs frames and positive frame_time"));
         }
-        return Ok(PropertyValue::Texture(Texture {
+        return Ok(PropertyValue::Texture(Box::new(Texture {
             keyframes: frames,
             looping,
             frame_time,
-        }));
+        })));
     }
     let Some(kind) = p.kind() else {
-        return Ok(PropertyValue::Extension(v));
+        return Ok(PropertyValue::Extension(Box::new(v)));
     };
     Ok(match kind {
         Kind::Color => {
