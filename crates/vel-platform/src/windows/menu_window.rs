@@ -1412,7 +1412,7 @@ fn measure(skin: &Skin, rows: &[Row]) -> (i32, i32) {
 
 /// The work area of the monitor the anchor landed on, which is what a popup and
 /// its shadow have to stay inside.
-fn work_area(owner: HWND, at: POINT) -> Rect {
+pub(super) fn work_area(owner: HWND, at: POINT) -> Rect {
     // SAFETY: Both calls only query the desktop; the monitor handle is checked
     // before use and the owner's rectangle is a valid fallback.
     let work = unsafe {
@@ -1437,17 +1437,17 @@ fn work_area(owner: HWND, at: POINT) -> Rect {
 /// follows `drag_image`'s proven upload path, but the surface belongs to the
 /// popup rather than to a thread-local singleton, because a menu has to keep its
 /// pixels between hover repaints.
-struct Surface {
-    dc: HDC,
+pub(super) struct Surface {
+    pub(super) dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
-    width: i32,
-    height: i32,
-    bits: *mut u8,
+    pub(super) width: i32,
+    pub(super) height: i32,
+    pub(super) bits: *mut u8,
 }
 
 impl Surface {
-    fn new(width: i32, height: i32) -> Option<Self> {
+    pub(super) fn new(width: i32, height: i32) -> Option<Self> {
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -1496,7 +1496,7 @@ impl Surface {
     }
 
     /// How many bytes the bitmap holds: four per pixel, with no row padding.
-    fn bytes(&self) -> usize {
+    pub(super) fn bytes(&self) -> usize {
         (self.width * self.height * 4) as usize
     }
 }
@@ -1630,7 +1630,7 @@ fn put(pixels: &mut [u8], width: i32, height: i32, x: i32, y: i32, pixel: [u8; 4
 /// Paints the shadow under the panel as nine slices of one cached corner: the
 /// four corners are that tile mirrored, the four straight edges are one profile,
 /// and the middle is a flat fill.
-fn paint_shadow(
+pub(super) fn paint_shadow(
     pixels: &mut [u8],
     width: i32,
     height: i32,
@@ -1729,7 +1729,7 @@ fn corner_coverage(
 
 /// Paints the panel's body, its border and its antialiased corners over the
 /// shadow, and returns the alpha each pixel of the panel's box wants.
-fn paint_panel(
+pub(super) fn paint_panel(
     pixels: &mut [u8],
     width: i32,
     panel: Rect,
@@ -1786,7 +1786,7 @@ fn paint_panel(
 /// corner — keeps at least one step of alpha. Raising alpha never changes what a
 /// pixel looks like: a premultiplied color at 1/255 composites at a quarter of one
 /// percent over the desktop.
-fn guard_alpha(pixels: &mut [u8], width: i32, panel: Rect, mask: &[u8], area: Rect) {
+pub(super) fn guard_alpha(pixels: &mut [u8], width: i32, panel: Rect, mask: &[u8], area: Rect) {
     let left = area.left.max(panel.left);
     let top = area.top.max(panel.top);
     let right = area.right.min(panel.right);
@@ -1807,7 +1807,13 @@ fn guard_alpha(pixels: &mut [u8], width: i32, panel: Rect, mask: &[u8], area: Re
 ///
 /// # Safety
 /// `dc` is a live DC whose origin is the popup window's top-left corner.
-unsafe fn clip_to_panel(dc: HDC, panel: Rect, radius: i32, inset: i32, paint: impl FnOnce()) {
+pub(super) unsafe fn clip_to_panel(
+    dc: HDC,
+    panel: Rect,
+    radius: i32,
+    inset: i32,
+    paint: impl FnOnce(),
+) {
     let inner = (radius - inset).max(0);
     // SAFETY: Both calls create their own GDI object from plain coordinates.
     let region = unsafe {
@@ -1836,7 +1842,7 @@ unsafe fn clip_to_panel(dc: HDC, panel: Rect, radius: i32, inset: i32, paint: im
 }
 
 /// Converts a view rectangle into the Win32 rectangle GDI and the upload take.
-fn window_rect(rect: Rect) -> RECT {
+pub(super) fn window_rect(rect: Rect) -> RECT {
     RECT {
         left: rect.left,
         top: rect.top,

@@ -21,6 +21,9 @@ pub(crate) struct MenuPalette {
     /// The hovered or open menu bar item. It is fainter than `selection`, since
     /// the bar only points at the menu and the row is the menu's own choice.
     pub(crate) bar_hot: Rgb,
+    /// The accent every highlight was washed from, which lets a dialog button
+    /// take an intermediate strength of the same wash.
+    pub(crate) accent: Rgb,
 }
 
 const DARK_BACKGROUND: Rgb = [0x20, 0x20, 0x20];
@@ -63,6 +66,7 @@ pub(crate) fn menu_palette(
         separator: mix(text, background, 0.18),
         selection: mix(accent, background, 0.30),
         bar_hot: mix(accent, background, 0.16),
+        accent,
     }
 }
 
@@ -274,6 +278,264 @@ pub(crate) fn popup_outset(dpi: u32) -> i32 {
     px(POPUP_SHADOW_BLUR_LOGICAL, dpi) + px(offset, dpi)
 }
 
+/// The self-drawn alert dialog is a `popup_control` panel like the menus, so it
+/// shares their radius, border and shadow, and lays its content out in logical
+/// pixels that scale with the display.
+const DIALOG_MIN_WIDTH_LOGICAL: i32 = 320;
+const DIALOG_MAX_WIDTH_LOGICAL: i32 = 560;
+const DIALOG_PADDING_LOGICAL: i32 = 20;
+const DIALOG_TITLE_GAP_LOGICAL: i32 = 6;
+const DIALOG_BUTTONS_GAP_LOGICAL: i32 = 20;
+const DIALOG_BUTTON_GAP_LOGICAL: i32 = 8;
+const DIALOG_BUTTON_PADDING_X_LOGICAL: i32 = 14;
+const DIALOG_BUTTON_PADDING_Y_LOGICAL: i32 = 7;
+const DIALOG_BUTTON_MIN_WIDTH_LOGICAL: i32 = 72;
+const DIALOG_BUTTON_MIN_HEIGHT_LOGICAL: i32 = 30;
+
+pub(crate) fn dialog_padding(dpi: u32) -> i32 {
+    px(DIALOG_PADDING_LOGICAL, dpi)
+}
+
+/// The panel width an alert takes: its widest single-line content plus the
+/// panel's padding, clamped to the dialog's own range and to the room the work
+/// area leaves (`available`, 0 when unbounded).
+pub(crate) fn dialog_width(dpi: u32, content: i32, available: i32) -> i32 {
+    let wanted = content.max(0) + 2 * dialog_padding(dpi);
+    let width = wanted.clamp(
+        px(DIALOG_MIN_WIDTH_LOGICAL, dpi),
+        px(DIALOG_MAX_WIDTH_LOGICAL, dpi),
+    );
+    if available > 0 {
+        width.min(available)
+    } else {
+        width
+    }
+}
+
+/// One button's box from the measured size of its caption.
+pub(crate) fn dialog_button_size(text: (i32, i32), dpi: u32) -> (i32, i32) {
+    (
+        (text.0 + 2 * px(DIALOG_BUTTON_PADDING_X_LOGICAL, dpi))
+            .max(px(DIALOG_BUTTON_MIN_WIDTH_LOGICAL, dpi)),
+        (text.1 + 2 * px(DIALOG_BUTTON_PADDING_Y_LOGICAL, dpi))
+            .max(px(DIALOG_BUTTON_MIN_HEIGHT_LOGICAL, dpi)),
+    )
+}
+
+/// Where every part of an alert sits inside its panel, in panel pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DialogLayout {
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) title: Inset,
+    pub(crate) detail: Inset,
+    pub(crate) buttons: Vec<Inset>,
+    /// The full height of the detail text; larger than the detail box means the
+    /// text scrolls inside it.
+    pub(crate) detail_content: i32,
+}
+
+impl DialogLayout {
+    /// The button under a point in panel coordinates.
+    pub(crate) fn button_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.buttons.iter().position(|button| {
+            x >= button.left && x < button.right && y >= button.top && y < button.bottom
+        })
+    }
+
+    /// Whether the detail text is taller than the box that shows it.
+    pub(crate) fn scrollable(&self) -> bool {
+        self.detail_content > self.detail.height()
+    }
+
+    /// How far the detail may scroll, which is zero when all of it fits.
+    pub(crate) fn scroll_range(&self) -> i32 {
+        (self.detail_content - self.detail.height()).max(0)
+    }
+}
+
+/// Lays an alert out in a panel `width` pixels wide. `title_height` and
+/// `detail_height` are the wrapped text heights measured at that width, and
+/// `button_sizes` are in display order, which is also left-to-right order.
+/// Buttons wrap into rows when they do not fit on one; a positive `max_height`
+/// caps the panel and lets the detail text scroll inside what room is left.
+pub(crate) fn dialog_layout(
+    dpi: u32,
+    width: i32,
+    title_height: i32,
+    detail_height: i32,
+    button_sizes: &[(i32, i32)],
+    max_height: i32,
+) -> DialogLayout {
+    let padding = dialog_padding(dpi);
+    let content = (width - 2 * padding).max(1);
+    let title_height = title_height.max(0);
+    let detail_height = detail_height.max(0);
+    let title = Inset {
+        left: padding,
+        top: padding,
+        right: width - padding,
+        bottom: padding + title_height,
+    };
+    let gap = px(DIALOG_BUTTON_GAP_LOGICAL, dpi);
+    let mut rows: Vec<Vec<(usize, i32)>> = Vec::new();
+    let mut row: Vec<(usize, i32)> = Vec::new();
+    let mut row_width = 0;
+    let mut button_height = 0;
+    for (index, &(w, h)) in button_sizes.iter().enumerate() {
+        let (w, h) = (w.max(1), h.max(1));
+        button_height = button_height.max(h);
+        if !row.is_empty() && row_width + gap + w > content {
+            rows.push(std::mem::take(&mut row));
+            row_width = 0;
+        }
+        row_width += if row.is_empty() { w } else { gap + w };
+        row.push((index, w));
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    let rows_height = if rows.is_empty() {
+        0
+    } else {
+        rows.len() as i32 * button_height + (rows.len() as i32 - 1) * gap
+    };
+    let buttons_gap = if rows.is_empty() {
+        0
+    } else if title_height > 0 || detail_height > 0 {
+        px(DIALOG_BUTTONS_GAP_LOGICAL, dpi)
+    } else {
+        0
+    };
+    let title_gap = if detail_height > 0 {
+        px(DIALOG_TITLE_GAP_LOGICAL, dpi)
+    } else {
+        0
+    };
+    let fixed = padding + title_height + title_gap + buttons_gap + rows_height + padding;
+    let mut detail_box = detail_height;
+    if max_height > 0 && fixed + detail_box > max_height {
+        detail_box = (max_height - fixed).clamp(0, detail_height);
+    }
+    let detail_top = title.bottom + title_gap;
+    let detail = Inset {
+        left: padding,
+        top: detail_top,
+        right: width - padding,
+        bottom: detail_top + detail_box,
+    };
+    let mut top = detail.bottom;
+    if rows.is_empty() {
+        // No buttons: the panel ends after its content.
+        top += 0;
+    } else if title_height > 0 || detail_height > 0 {
+        top += buttons_gap;
+    }
+    let mut buttons = vec![
+        Inset {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        button_sizes.len()
+    ];
+    for (row_index, buttons_in_row) in rows.iter().enumerate() {
+        let total = buttons_in_row.iter().map(|(_, w)| *w).sum::<i32>()
+            + gap * (buttons_in_row.len() as i32 - 1);
+        let mut x = width - padding - total;
+        let y = top + row_index as i32 * (button_height + gap);
+        for &(index, w) in buttons_in_row {
+            buttons[index] = Inset {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + button_height,
+            };
+            x += w + gap;
+        }
+    }
+    let height = top + rows_height + padding;
+    DialogLayout {
+        width,
+        height,
+        title,
+        detail,
+        buttons,
+        detail_content: detail_height,
+    }
+}
+
+/// The accent in a focus ring: the theme accent pulled toward the text color so
+/// it stays visible on every panel background.
+pub(crate) fn dialog_focus_color(palette: MenuPalette) -> Rgb {
+    mix(palette.accent, palette.text, 0.35)
+}
+
+/// The detail text, a little quieter than the heading.
+pub(crate) fn dialog_detail_color(palette: MenuPalette) -> Rgb {
+    mix(palette.text, palette.background, 0.88)
+}
+
+/// The scrollbar thumb inside a scrolled detail box.
+pub(crate) fn dialog_thumb_color(palette: MenuPalette) -> Rgb {
+    mix(palette.text, palette.background, 0.30)
+}
+
+const DARK_DANGER: Rgb = [0xf1, 0x6c, 0x68];
+const LIGHT_DANGER: Rgb = [0xb9, 0x3b, 0x38];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialogButtonRole {
+    /// The default action, index 0.
+    Default,
+    /// The action marked destructive by the caller.
+    Destructive,
+    Normal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DialogButtonState {
+    Rest,
+    Hover,
+    Pressed,
+}
+
+/// Fill and text color of a dialog button. The default button is the same wash
+/// of the accent that marks a selected menu row, stronger while hovered or held;
+/// the panel's text color is kept on every theme. Destructive buttons carry the
+/// diagnostic red, and secondary buttons a faint lift off the panel.
+pub(crate) fn dialog_button_colors(
+    palette: MenuPalette,
+    role: DialogButtonRole,
+    state: DialogButtonState,
+) -> (Rgb, Rgb) {
+    let step = match state {
+        DialogButtonState::Rest => 0,
+        DialogButtonState::Hover => 1,
+        DialogButtonState::Pressed => 2,
+    };
+    match role {
+        DialogButtonRole::Default => {
+            let wash = [0.30, 0.42, 0.54][step];
+            (mix(palette.accent, palette.background, wash), palette.text)
+        }
+        DialogButtonRole::Destructive => {
+            let danger = if luminance(palette.background) > 0.55 {
+                LIGHT_DANGER
+            } else {
+                DARK_DANGER
+            };
+            let wash = [0.12, 0.20, 0.30][step];
+            (mix(danger, palette.background, wash), danger)
+        }
+        DialogButtonRole::Normal => {
+            let wash = [0.08, 0.14, 0.22][step];
+            (mix(palette.text, palette.background, wash), palette.text)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,5 +722,114 @@ mod tests {
         assert_eq!(large.shadow_offset, (0, 9));
         assert_eq!(large.outset(), popup_outset(144));
         assert_eq!(popup_outset(96), 24);
+    }
+
+    #[test]
+    fn dialog_width_follows_its_content_between_its_bounds() {
+        // Short content keeps the minimum, long content takes the maximum, and
+        // the work area always wins.
+        assert_eq!(dialog_width(96, 60, 0), 320);
+        assert_eq!(dialog_width(96, 300, 0), 340);
+        assert_eq!(dialog_width(96, 900, 0), 560);
+        assert_eq!(dialog_width(96, 900, 400), 400);
+        // Everything scales with the display.
+        assert_eq!(dialog_width(144, 60, 0), 480);
+        assert_eq!(dialog_width(144, 450, 0), 510);
+        assert_eq!(dialog_width(144, 900, 0), 840);
+    }
+
+    #[test]
+    fn dialog_layout_places_heading_detail_and_buttons_inside_the_panel() {
+        let dpi = 96;
+        let width = dialog_width(dpi, 320, 0);
+        let buttons = vec![
+            dialog_button_size((60, 14), dpi),
+            dialog_button_size((30, 14), dpi),
+            dialog_button_size((100, 14), dpi),
+        ];
+        let layout = dialog_layout(dpi, width, 22, 60, &buttons, 0);
+        assert_eq!(width, 360);
+        assert_eq!(layout.title.left, 20);
+        assert_eq!(layout.title.top, 20);
+        assert_eq!(layout.title.height(), 22);
+        assert_eq!(layout.title.right, width - 20);
+        assert_eq!(layout.detail.top, layout.title.bottom + 6);
+        assert_eq!(layout.detail.height(), 60);
+        assert_eq!(layout.detail_content, 60);
+        assert!(!layout.scrollable());
+        assert_eq!(layout.buttons.len(), 3);
+        // Buttons sit on one row, right-aligned in display order, with the
+        // panel's bottom padding below them.
+        let row = &layout.buttons;
+        assert!(row.iter().all(|button| button.top == row[0].top));
+        assert_eq!(row[0].right - row[0].left, 88);
+        assert_eq!(row[1].right - row[1].left, 72);
+        assert_eq!(row[2].right - row[2].left, 128);
+        assert_eq!(row[1].left, row[0].right + 8);
+        assert_eq!(row[2].left, row[1].right + 8);
+        assert_eq!(row[2].right, width - 20);
+        assert_eq!(row[0].bottom, layout.height - 20);
+        assert_eq!(row[0].height(), 30);
+        // Hit-testing a button's center and its surrounding gap.
+        let center = |button: &Inset| {
+            (
+                (button.left + button.right) / 2,
+                (button.top + button.bottom) / 2,
+            )
+        };
+        let (x, y) = center(&layout.buttons[1]);
+        assert_eq!(layout.button_at(x, y), Some(1));
+        assert_eq!(layout.button_at(layout.buttons[0].left - 1, y), None);
+        assert_eq!(layout.button_at(x, layout.buttons[0].bottom), None);
+    }
+
+    #[test]
+    fn dialog_layout_wraps_buttons_and_scrolls_long_detail() {
+        let dpi = 96;
+        let width = 320;
+        // Three wide buttons do not fit on one row in 280 content pixels:
+        // two share the first row and the third takes the next.
+        let buttons = vec![(130, 30), (130, 30), (130, 30)];
+        let layout = dialog_layout(dpi, width, 20, 0, &buttons, 0);
+        assert_eq!(layout.buttons[0].top, layout.buttons[1].top);
+        assert_eq!(layout.buttons[0].right, layout.buttons[1].left - 8);
+        assert!(layout.buttons[2].top > layout.buttons[0].top);
+        assert_eq!(layout.buttons[1].right, width - 20);
+        assert_eq!(layout.buttons[2].right, width - 20);
+        // A long detail is clipped to the height cap and becomes scrollable.
+        let capped = dialog_layout(dpi, width, 20, 500, &[(72, 30)], 300);
+        assert_eq!(capped.height, 300);
+        assert!(capped.scrollable());
+        assert_eq!(capped.scroll_range(), 500 - capped.detail.height());
+        assert_eq!(capped.detail.height(), 300 - 20 - 20 - 6 - 20 - 30 - 20);
+        assert!(capped.buttons[0].bottom <= 300 - 20);
+    }
+
+    #[test]
+    fn dialog_buttons_use_the_themes_wash_and_diagnostic_red() {
+        let dark = menu_palette(true, None, Some(ACCENT));
+        let rest = dialog_button_colors(dark, DialogButtonRole::Default, DialogButtonState::Rest);
+        assert_eq!(rest.0, dark.selection);
+        assert_eq!(rest.1, dark.text);
+        let hover = dialog_button_colors(dark, DialogButtonRole::Default, DialogButtonState::Hover);
+        let pressed =
+            dialog_button_colors(dark, DialogButtonRole::Default, DialogButtonState::Pressed);
+        assert!(hover.0 != rest.0 && pressed.0 != hover.0);
+        // Secondary buttons stay near the panel and keep its text color.
+        let normal = dialog_button_colors(dark, DialogButtonRole::Normal, DialogButtonState::Rest);
+        assert_ne!(normal.0, dark.background);
+        assert_eq!(normal.1, dark.text);
+        // Destructive buttons take the red of the diagnostic accent on either
+        // background and never its fill wash alone.
+        for dark_mode in [false, true] {
+            let palette = menu_palette(dark_mode, None, Some(ACCENT));
+            let destructive = dialog_button_colors(
+                palette,
+                DialogButtonRole::Destructive,
+                DialogButtonState::Rest,
+            );
+            assert!(destructive.1[0] > destructive.1[1] && destructive.1[0] > destructive.1[2]);
+            assert_ne!(destructive.0, palette.background);
+        }
     }
 }

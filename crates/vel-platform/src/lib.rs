@@ -692,6 +692,13 @@ impl Platform {
         windows::prepare_ui()
     }
 }
+/// Shows a theme-matched alert for a launch failure before an editor window
+/// (and the app's theme) exists. Returns false when no alert could be shown, so
+/// the caller can fall back to a native message box. Windows only.
+#[cfg(windows)]
+pub fn show_standalone_alert(title: &str, detail: &str, buttons: &[&str]) -> bool {
+    windows::standalone_alert(title, detail, buttons)
+}
 impl Platform {
     /// Sets the native watchdog's bounded event log for this interactive process.
     #[cfg(any(target_os = "macos", windows))]

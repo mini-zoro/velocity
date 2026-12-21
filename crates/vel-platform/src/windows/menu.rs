@@ -320,7 +320,12 @@ pub(super) struct Skin {
 }
 
 impl Skin {
-    fn new(dark: bool, background: Option<[f32; 4]>, accent: Option<[f32; 4]>, dpi: u32) -> Self {
+    pub(super) fn new(
+        dark: bool,
+        background: Option<[f32; 4]>,
+        accent: Option<[f32; 4]>,
+        dpi: u32,
+    ) -> Self {
         // A theme accent keeps menu highlights the same hue as every other selection in
         // the app; the registry accent applies only while the window has no theme color.
         let accent = accent.or_else(super::accent_color).map(|color| {
@@ -396,7 +401,7 @@ impl Skin {
     ///
     /// # Safety
     /// `hdc` is a live DC that `rect` lies inside.
-    unsafe fn fill_pill(&self, hdc: HDC, rect: &RECT, radius: i32, color: Rgb) {
+    pub(super) unsafe fn fill_pill(&self, hdc: HDC, rect: &RECT, radius: i32, color: Rgb) {
         let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
         if width <= 0 || height <= 0 {
             return;

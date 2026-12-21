@@ -1,5 +1,6 @@
 //! Single-threaded Win32 host. The message procedure snapshots native data;
 //! app callbacks normally run only after DispatchMessage or at a frame tick.
+mod dialog;
 mod drag_image;
 mod input;
 mod menu;
@@ -1128,6 +1129,7 @@ impl Drop for Class {
         unsafe {
             UnregisterClassW(CLASS, self.0);
             UnregisterClassW(menu_window::CLASS, self.0);
+            UnregisterClassW(dialog::CLASS, self.0);
         }
     }
 }
@@ -1184,7 +1186,7 @@ pub(super) fn run(options: WindowOptions, app: Box<dyn AppHandler>) -> Result<()
         if RegisterClassExW(&class) == 0 {
             return Err(win_error("RegisterClassExW"));
         }
-        if !menu_window::register(instance) {
+        if !menu_window::register(instance) || !dialog::register(instance) {
             return Err(win_error("RegisterClassExW"));
         }
         Class(instance)
@@ -1577,6 +1579,13 @@ impl Host {
 
 fn win_error(call: &str) -> String {
     format!("{call}: {}", io::Error::last_os_error())
+}
+
+/// Shows a theme-matched alert for a launch failure before an editor window
+/// (and its theme) exists. Returns false when no alert could be shown, so the
+/// caller can fall back to a native message box.
+pub(crate) fn standalone_alert(title: &str, detail: &str, buttons: &[&str]) -> bool {
+    dialog::standalone_alert(title, detail, buttons)
 }
 
 /// The Windows accent color (Settings › Personalization › Colors), stored by DWM as

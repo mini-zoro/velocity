@@ -38,6 +38,11 @@ pub(crate) fn report(error: &str) {
 
 #[cfg(windows)]
 fn show(text: &str) {
+    // The first paragraph is the heading; the rest is the detail under it.
+    let (title, detail) = text.split_once("\n\n").unwrap_or((text, ""));
+    if vel_platform::show_standalone_alert(title, detail, &["OK"]) {
+        return;
+    }
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
     };
