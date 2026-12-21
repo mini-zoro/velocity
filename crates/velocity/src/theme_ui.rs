@@ -45,6 +45,8 @@ pub struct Themes {
     icon_paths: BTreeMap<String, String>,
     pub icons: FileIcons,
     selected: Option<Selection>,
+    /// The appearance the first window will report, used for its initial selection.
+    initial_dark: bool,
 }
 /// Send-only resource preparation, including compiled appearance variants and decoded PNGs.
 #[derive(Debug)]
@@ -62,6 +64,7 @@ pub struct Prepared {
     icon_paths: BTreeMap<String, String>,
     icons: FileIcons,
     selected: Option<Selection>,
+    initial_dark: bool,
     images: BTreeMap<String, Arc<[u8]>>,
 }
 impl Themes {
@@ -70,12 +73,33 @@ impl Themes {
         schemes: &BTreeMap<String, Arc<vel_color_scheme::ColorScheme>>,
         unified: &UnifiedAssets,
         settings: &Settings,
+        first_window: bool,
         messages: &mut Vec<String>,
     ) -> Prepared {
         let mut themes = Self::load(resources, schemes, unified, messages);
-        // Both OS appearance variants are warm before publication. Changing an
-        // installed theme via preferences creates another worker configuration.
-        for dark in [false, true] {
+        // Changing an installed theme via preferences creates another worker configuration.
+        // For the first interactive window with the automatic theme, only the system's
+        // current appearance is compiled; the window reports the same appearance in
+        // on_start, and the other variant compiles when the appearance changes or a
+        // picker asks for it (compile_choice caches it). The query runs here on the
+        // worker before the accent wait so it overlaps the main thread's AppKit start-up.
+        // Other configurations may choose either appearance before a window exists, so
+        // they keep compiling both variants as before.
+        let system_dark = first_window
+            .then(vel_platform::system_dark_appearance)
+            .flatten();
+        let only = (settings.string("theme", "auto") == "auto")
+            .then_some(system_dark)
+            .flatten();
+        // A first-window configuration loaded beside AppKit start-up compiles its theme
+        // for the accent the main thread is reading meanwhile.
+        crate::field_chrome::wait_for_system_accent();
+        let variants: &[bool] = match only {
+            Some(true) => &[true],
+            Some(false) => &[false],
+            None => &[false, true],
+        };
+        for &dark in variants {
             if let Err(error) = themes.select(settings, dark) {
                 messages.push(error);
             }
@@ -103,6 +127,7 @@ impl Themes {
             icon_paths: themes.icon_paths,
             icons: themes.icons,
             selected: themes.selected,
+            initial_dark: system_dark.unwrap_or(true),
             images,
         }
     }
@@ -123,7 +148,13 @@ impl Themes {
             icon_paths: prepared.icon_paths,
             icons: prepared.icons,
             selected: prepared.selected,
+            initial_dark: prepared.initial_dark,
         }
+    }
+    /// The system appearance the prepared theme was compiled for, used until the
+    /// window reports its effective appearance in `on_start`.
+    pub fn initial_dark(&self) -> bool {
+        self.initial_dark
     }
     pub fn load(
         resources: &Resources,
@@ -313,6 +344,7 @@ impl Themes {
             icon_paths,
             icons: FileIcons::default(),
             selected: None,
+            initial_dark: true,
         }
     }
     /// Resolves the active theme filename from settings and appearance.

@@ -74,6 +74,17 @@ pub fn system_accent_color() -> Option<[f32; 4]> {
     None
 }
 
+/// Whether the system currently asks for a dark app appearance, without needing a window.
+/// `None` when the platform cannot tell or the query is not on the main thread.
+pub fn system_dark_appearance() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    return macos::system_dark_appearance();
+    #[cfg(windows)]
+    return windows::system_dark_appearance();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    None
+}
+
 /// A position in logical points, with a top-left origin in the content view.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {

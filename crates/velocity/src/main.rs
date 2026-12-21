@@ -328,6 +328,9 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
     if headless_interactive {
         return Err("headless interactive startup requires macOS".into());
     }
+    // Created before the start-up services so each of them appears on the timeline.
+    let mut clock = Clock::new(entered, wall);
+    clock.mark("options_parsed");
     let normal_data_dir = options
         .data_dir
         .clone()
@@ -372,6 +375,7 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
     } else {
         normal_data_dir.clone()
     };
+    clock.mark("paths_ready");
     let stdin = if options.mode == Mode::Interactive {
         cli_stdin::read(&options, launch_services, gui_process)?
     } else {
@@ -484,6 +488,7 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
     } else {
         None
     };
+    clock.mark("instance_ready");
     let flush_replies = instance.is_some() || options.forward_native_opens;
     let crash = if options.mode == Mode::Interactive && !options.forward_native_opens {
         match release::CrashStartup::install() {
@@ -496,6 +501,7 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
     } else {
         None
     };
+    clock.mark("crash_ready");
     let workspace_data = if options.safe_mode
         && !options.forward_native_opens
         && options.mode == Mode::Interactive
@@ -528,8 +534,9 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
             report::append_diagnostics("session.log", std::slice::from_ref(warning));
         }
     }
-    let mut clock = Clock::new(entered, wall);
+    clock.mark("restore_guard_ready");
     let reporter = Reporter::for_options(&options, entered)?;
+    clock.mark("reporter_ready");
     let _watchdog = options
         .mode
         .automatic()
@@ -732,8 +739,9 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
             // GPU prewarm already running.
             #[cfg(windows)]
             Platform::prepare_ui()?;
-            // The startup workspace compiles both theme appearances, keyed by the system
-            // accent. Reading it first lets on_start reuse them instead of compiling again.
+            // The startup workspace compiles the current appearance's theme, keyed by the
+            // system accent. Reading both first lets on_start reuse the theme instead of
+            // compiling again.
             field_chrome::refresh_system_accent();
             phases.mark("system_accent_read");
             #[cfg(target_os = "macos")]

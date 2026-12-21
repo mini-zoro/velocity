@@ -1168,12 +1168,285 @@ fn load_palette(
     palette
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ConfigKind {
     #[default]
     Eager,
     FirstFrame,
     InteractiveReload,
+}
+
+/// Keymap work loaded on its own thread while the rest of the window configuration runs.
+struct KeymapLoad {
+    keymap: Keymap,
+    unsupported: BTreeMap<String, (usize, usize)>,
+    ignored: IgnoredKeymaps,
+    messages: Vec<String>,
+}
+
+/// Syntax assets loaded on its own thread; `bundled` filters shipped grammar warnings.
+struct SyntaxLoad {
+    bundled: Arc<crate::language::Assets>,
+    assets: Arc<crate::language::Assets>,
+}
+
+/// Parsed color schemes loaded on its own thread.
+struct SchemeLoad {
+    schemes: BTreeMap<String, Arc<vel_color_scheme::ColorScheme>>,
+    warnings: Vec<(String, String)>,
+    errors: BTreeMap<String, String>,
+    unified: crate::theme_ui::UnifiedAssets,
+}
+
+fn load_keymap(resources: &Resources) -> KeymapLoad {
+    #[cfg(not(windows))]
+    let mut keymap = Keymap::default();
+    #[cfg(windows)]
+    let mut keymap = Keymap::windows();
+    let registry = Editor::command_registry();
+    let known = |name: &str| name == "noop" || registry.kind(name).is_some();
+    let mut unsupported: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut ignored_user_keymaps = IgnoredKeymaps::new();
+    let mut messages = Vec::new();
+    const LEGACY: &str = "Packages/User/Velocity.sublime-keymap";
+    let keymaps = resources.matching(".sublime-keymap");
+    #[cfg(not(windows))]
+    let mut keymaps = keymaps;
+    // Public User naming: https://www.sublimetext.com/docs/key_bindings.html#user-bindings
+    // Only macOS generated a legacy Velocity-named User file.
+    #[cfg(not(windows))]
+    if let Some(i) = keymaps.iter().position(|r| r.path == LEGACY) {
+        let first_user = keymaps
+            .iter()
+            .position(|r| r.path.starts_with("Packages/User/"))
+            .unwrap_or(i);
+        keymaps[first_user..=i].rotate_right(1);
+    }
+    for resource in keymaps {
+        let package = resource.path.split('/').nth(1).unwrap_or_default();
+        let file = resource.path.rsplit('/').next().unwrap_or_default();
+        // https://www.sublimetext.com/docs/key_bindings.html#user-bindings
+        let is_default = file == "Default.sublime-keymap" || file == PLATFORM_KEYMAP;
+        let ours = package == "Default"
+            && (file == "Velocity Vintage.sublime-keymap"
+                || (!cfg!(windows) && file == "Velocity.sublime-keymap"));
+        if !(is_default || ours || (!cfg!(windows) && resource.path == LEGACY)) {
+            if package == "User"
+                && !matches!(
+                    file,
+                    "Default (Linux).sublime-keymap"
+                        | "Default (OSX).sublime-keymap"
+                        | "Default (Windows).sublime-keymap"
+                )
+            {
+                ignored_user_keymaps.insert(
+                    resource.path.clone(),
+                    IgnoredKeymap {
+                        origin: resource.origin.clone(),
+                        stamp: stamp(&resource.origin),
+                    },
+                );
+            }
+            continue;
+        }
+        // Velocity does not provide Python commands; don't let an unavailable
+        // package binding shadow a working shortcut. User bindings stay explicit.
+        match resource.text().and_then(|source| {
+            keymap.append_resource(
+                source,
+                &resource.path,
+                |invocation| {
+                    package == "User"
+                        || crate::panels::usable_package_binding(
+                            resources,
+                            &known,
+                            &invocation.command,
+                            &invocation.args,
+                            0,
+                        )
+                },
+                &mut messages,
+            )
+        }) {
+            Ok(skipped) => unsupported.entry(package.to_owned()).or_default().0 += skipped,
+            Err(e) => messages.push(format!("{}: {e}", resource.path)),
+        }
+    }
+    KeymapLoad {
+        keymap,
+        unsupported,
+        ignored: ignored_user_keymaps,
+        messages,
+    }
+}
+
+fn load_syntax_assets(
+    resources: &Resources,
+    data_dir: Option<&Path>,
+    kind: ConfigKind,
+) -> Result<SyntaxLoad, String> {
+    let packed = (!matches!(kind, ConfigKind::Eager))
+        .then(crate::language::Assets::packed)
+        .flatten();
+    let using_pack = packed.is_some();
+    let bundled = packed.unwrap_or_else(crate::language::Assets::bundled)?;
+    let assets =
+        crate::language::Assets::with_package_overlay(&bundled, data_dir, resources, using_pack)?;
+    Ok(SyntaxLoad { bundled, assets })
+}
+
+fn load_color_schemes(
+    resources: &Resources,
+    data_dir: Option<&Path>,
+) -> Result<SchemeLoad, String> {
+    let mut scheme_resources: Vec<(String, String)> = Vec::new();
+    let mut scheme_warnings: Vec<(String, String)> = Vec::new();
+    for suffix in [
+        ".sublime-color-scheme",
+        ".hidden-color-scheme",
+        ".tmTheme",
+        ".hidden-tmTheme",
+    ] {
+        for resource in resources.matching(suffix) {
+            match resource.text() {
+                Ok(source) => scheme_resources.push((resource.path.clone(), source.to_owned())),
+                Err(e) => scheme_warnings.push((resource.path.clone(), e)),
+            }
+        }
+    }
+    let mut schemes = BTreeMap::new();
+    let mut scheme_errors = BTreeMap::new();
+    for (path, _) in &scheme_resources {
+        let name = path.rsplit('/').next().expect("resource filename");
+        if !schemes.contains_key(name) {
+            // A User override can contribute warnings to a bundled scheme filename.
+            let warning_path = scheme_resources
+                .iter()
+                .rev()
+                .find(|(p, _)| {
+                    p.rsplit('/').next() == Some(name)
+                        && resources.get(p).is_some_and(|r| user_resource(r, data_dir))
+                })
+                .map_or(path, |(p, _)| p);
+            let scheme = vel_color_scheme::load_resources(
+                scheme_resources
+                    .iter()
+                    .map(|(p, s)| (p.as_str(), s.as_str())),
+                name,
+            )
+            .map_err(|e| e.to_string());
+            match scheme {
+                Ok(scheme) => {
+                    scheme_warnings.extend(
+                        scheme
+                            .warnings()
+                            .iter()
+                            .map(|warning| (warning_path.clone(), warning.clone())),
+                    );
+                    schemes.insert(name.to_owned(), Arc::new(scheme));
+                }
+                Err(e) => {
+                    scheme_errors.insert(name.to_owned(), e.clone());
+                    scheme_warnings.push((warning_path.clone(), e));
+                }
+            }
+        }
+    }
+    for (name, source) in [
+        (
+            "Velocity Dark.sublime-color-scheme",
+            include_str!(
+                "../resources/Packages/Color Scheme - Velocity/Velocity Dark.sublime-color-scheme"
+            ),
+        ),
+        (
+            "Velocity Light.sublime-color-scheme",
+            include_str!(
+                "../resources/Packages/Color Scheme - Velocity/Velocity Light.sublime-color-scheme"
+            ),
+        ),
+    ] {
+        if !schemes.contains_key(name) {
+            let scheme = vel_color_scheme::load_resources([(name, source)], name)
+                .map_err(|e| e.to_string())?;
+            schemes.insert(name.to_owned(), Arc::new(scheme));
+        }
+    }
+    let mut unified = crate::theme_ui::UnifiedAssets::default();
+    let mut unified_layers: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for resource in resources.matching(".velocity-theme") {
+        let name = resource
+            .path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&resource.path)
+            .to_owned();
+        match resource.text() {
+            Ok(source) => unified_layers
+                .entry(name)
+                .or_default()
+                .push((resource.path.clone(), source.to_owned())),
+            Err(e) => {
+                unified.errors.insert(name, e.clone());
+                scheme_warnings.push((resource.path.clone(), e));
+            }
+        }
+    }
+    for (name, layers) in unified_layers {
+        let primary_path = layers
+            .first()
+            .map(|(p, _)| p.clone())
+            .unwrap_or_else(|| format!("Packages/Themes/{name}"));
+        let warning_path = layers
+            .iter()
+            .rev()
+            .find(|(p, _)| resources.get(p).is_some_and(|r| user_resource(r, data_dir)))
+            .map_or(&primary_path, |(p, _)| p)
+            .clone();
+        match vel_theme::unified::compile_layers(&name, layers.iter().map(|(_, s)| s.as_str())) {
+            Ok(compiled) => match vel_color_scheme::ColorScheme::parse(&compiled.scheme_json) {
+                Ok(scheme) => {
+                    scheme_warnings.extend(
+                        scheme
+                            .warnings()
+                            .iter()
+                            .map(|warning| (warning_path.clone(), warning.clone())),
+                    );
+                    schemes.insert(name.clone(), Arc::new(scheme));
+                    unified
+                        .theme_sources
+                        .push((primary_path.clone(), compiled.theme_json));
+                    unified.meta.insert(
+                        name,
+                        crate::theme_ui::UnifiedMeta {
+                            display_name: compiled.name,
+                            appearance: compiled.appearance,
+                            file_icons: compiled.file_icons,
+                            scheme_json: compiled.scheme_json,
+                        },
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    unified.errors.insert(name.clone(), msg.clone());
+                    scheme_errors.insert(name, msg.clone());
+                    scheme_warnings.push((warning_path, msg));
+                }
+            },
+            Err(e) => {
+                let msg = e.to_string();
+                unified.errors.insert(name.clone(), msg.clone());
+                scheme_errors.insert(name, msg.clone());
+                scheme_warnings.push((warning_path, msg));
+            }
+        }
+    }
+    Ok(SchemeLoad {
+        schemes,
+        warnings: scheme_warnings,
+        errors: scheme_errors,
+        unified,
+    })
 }
 
 type ConfigStamps = Vec<(PathBuf, Option<(u64, SystemTime)>)>;
@@ -1578,7 +1851,6 @@ impl Configuration {
         let mut resource_reports = Vec::new();
         let mut settings_diagnostics = Vec::new();
         let mut mouse_warnings = Vec::new();
-        let mut scheme_warnings = Vec::new();
         let mut resource_log = Vec::new();
         crate::shipped::register(&crate::language::packages_roots(), &mut resources);
         if let Some(bundle) = crate::release::bundle_resources() {
@@ -1658,6 +1930,34 @@ impl Configuration {
         // Project files cannot enable/disable packages, including Vintage.
         resources.set_ignored(ignored);
         phases.mark("resources_scanned");
+        // The remaining resource categories do not depend on each other: keymaps,
+        // syntax assets, color schemes and the snippet catalog load on their own
+        // threads while this one finishes settings, menus and the theme. The theme is
+        // the first window's critical path, so assets and the catalog are awaited
+        // after it rather than before it.
+        let resources = Arc::new(resources);
+        let keymap_task = {
+            let resources = Arc::clone(&resources);
+            std::thread::spawn(move || load_keymap(&resources))
+        };
+        let syntax_task = {
+            let resources = Arc::clone(&resources);
+            let data = data_dir.clone();
+            std::thread::spawn(move || load_syntax_assets(&resources, data.as_deref(), kind))
+        };
+        let schemes_task = {
+            let resources = Arc::clone(&resources);
+            let data = data_dir.clone();
+            std::thread::spawn(move || load_color_schemes(&resources, data.as_deref()))
+        };
+        let catalog_task = {
+            let resources = Arc::clone(&resources);
+            std::thread::spawn(move || {
+                let mut messages = Vec::new();
+                let catalog = crate::completion::Catalog::load(&resources, &mut messages);
+                (catalog, messages)
+            })
+        };
         let translations = vel_i18n::Catalogs::load(&resources, &mut resource_messages);
         phases.mark("translations_ready");
         let mut settings = Settings::default();
@@ -1856,83 +2156,14 @@ impl Configuration {
             });
         }
         phases.mark("settings_ready");
-        #[cfg(not(windows))]
-        let mut keymap = Keymap::default();
-        #[cfg(windows)]
-        let mut keymap = Keymap::windows();
         let registry = Editor::command_registry();
         let known = |name: &str| name == "noop" || registry.kind(name).is_some();
-        let mut unsupported: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
         let mut menus = Vec::new();
         let mut context_menus: BTreeMap<String, Vec<MenuItem>> = BTreeMap::new();
         let mut mousemap = Vec::new();
         let mut scrollbar_mousemap = Vec::new();
-        const LEGACY: &str = "Packages/User/Velocity.sublime-keymap";
-        let keymaps = resources.matching(".sublime-keymap");
-        #[cfg(not(windows))]
-        let mut keymaps = keymaps;
-        let mut ignored_user_keymaps = IgnoredKeymaps::new();
-        // Public User naming: https://www.sublimetext.com/docs/key_bindings.html#user-bindings
-        // Only macOS generated a legacy Velocity-named User file.
-        #[cfg(not(windows))]
-        if let Some(i) = keymaps.iter().position(|r| r.path == LEGACY) {
-            let first_user = keymaps
-                .iter()
-                .position(|r| r.path.starts_with("Packages/User/"))
-                .unwrap_or(i);
-            keymaps[first_user..=i].rotate_right(1);
-        }
-        for resource in keymaps {
-            let package = resource.path.split('/').nth(1).unwrap_or_default();
-            let file = resource.path.rsplit('/').next().unwrap_or_default();
-            // https://www.sublimetext.com/docs/key_bindings.html#user-bindings
-            let is_default = file == "Default.sublime-keymap" || file == PLATFORM_KEYMAP;
-            let ours = package == "Default"
-                && (file == "Velocity Vintage.sublime-keymap"
-                    || (!cfg!(windows) && file == "Velocity.sublime-keymap"));
-            if !(is_default || ours || (!cfg!(windows) && resource.path == LEGACY)) {
-                if package == "User"
-                    && !matches!(
-                        file,
-                        "Default (Linux).sublime-keymap"
-                            | "Default (OSX).sublime-keymap"
-                            | "Default (Windows).sublime-keymap"
-                    )
-                {
-                    ignored_user_keymaps.insert(
-                        resource.path.clone(),
-                        IgnoredKeymap {
-                            origin: resource.origin.clone(),
-                            stamp: stamp(&resource.origin),
-                        },
-                    );
-                }
-                continue;
-            }
-            // Velocity does not provide Python commands; don't let an unavailable
-            // package binding shadow a working shortcut. User bindings stay explicit.
-            match resource.text().and_then(|source| {
-                keymap.append_resource(
-                    source,
-                    &resource.path,
-                    |invocation| {
-                        package == "User"
-                            || crate::panels::usable_package_binding(
-                                &resources,
-                                &known,
-                                &invocation.command,
-                                &invocation.args,
-                                0,
-                            )
-                    },
-                    &mut resource_messages,
-                )
-            }) {
-                Ok(skipped) => unsupported.entry(package).or_default().0 += skipped,
-                Err(e) => resource_messages.push(format!("{}: {e}", resource.path)),
-            }
-        }
-        phases.mark("keymap_ready");
+        let mut menu_messages = Vec::new();
+        let mut menu_unsupported: BTreeMap<String, usize> = BTreeMap::new();
         // The public Menus reference allows Widget.sublime-settings to select
         // another resource by filename. The other surfaces keep their own names.
         let widget_context_menu = resources
@@ -1974,15 +2205,28 @@ impl Configuration {
                         adapt_windows_menu(&mut items);
                     }
                     let package = resource.path.split('/').nth(1).unwrap_or_default();
-                    unsupported.entry(package).or_default().1 += count_unknown_menu(&items, &known);
+                    *menu_unsupported.entry(package.to_owned()).or_default() +=
+                        count_unknown_menu(&items, &known);
                     if resource.shipped() && !resource.path.starts_with("Packages/Default/") {
                         filter_shipped_menu(&mut items, &known);
                     }
                     ui::merge_menu(target, items);
                 }
-                Err(e) => resource_messages.push(format!("{}: {e}", resource.path)),
+                Err(e) => menu_messages.push(format!("{}: {e}", resource.path)),
             }
         }
+        phases.mark("keymap_ready");
+        let keymap_load = keymap_task
+            .join()
+            .map_err(|_| "the keymap configuration worker panicked".to_owned())?;
+        let keymap = keymap_load.keymap;
+        let ignored_user_keymaps = keymap_load.ignored;
+        let mut unsupported = keymap_load.unsupported;
+        for (package, items) in menu_unsupported {
+            unsupported.entry(package).or_default().1 += items;
+        }
+        resource_messages.extend(keymap_load.messages);
+        resource_messages.extend(menu_messages);
         let report_locale = std::cell::OnceCell::new();
         for (package, (count, shipped)) in resources.plugins() {
             if shipped {
@@ -2055,18 +2299,35 @@ impl Configuration {
         let mut palette_extra = Vec::new();
         crate::release::extend_commands(&mut palette_extra, &mut menus, &settings);
         crate::ui_language::menu_rows(&mut menus, &translations);
-        let packed = (!matches!(kind, ConfigKind::Eager))
-            .then(crate::language::Assets::packed)
-            .flatten();
-        let using_pack = packed.is_some();
-        let bundled = packed.unwrap_or_else(crate::language::Assets::bundled)?;
-        phases.mark("bundled_syntax_ready");
-        let assets = crate::language::Assets::with_package_overlay(
-            &bundled,
-            data_dir.as_deref(),
+        // The theme needs only the schemes, settings and resources, and the first
+        // window cannot start before it: compile it while the syntax assets and the
+        // snippet catalog are still loading.
+        let scheme_load = schemes_task
+            .join()
+            .map_err(|_| "the color scheme configuration worker panicked".to_owned())??;
+        let schemes = scheme_load.schemes;
+        let scheme_warnings = scheme_load.warnings;
+        let scheme_errors = scheme_load.errors;
+        let unified = scheme_load.unified;
+        phases.mark("color_schemes_ready");
+        let appearance = appearance::Catalog::load(&resources, &schemes, &scheme_errors, &unified);
+        // Buffered so theme errors keep their place after the palette's messages.
+        let mut theme_messages = Vec::new();
+        let themes = crate::theme_ui::Themes::prepare(
             &resources,
-            using_pack,
-        )?;
+            &schemes,
+            &unified,
+            &settings,
+            matches!(kind, ConfigKind::FirstFrame),
+            &mut theme_messages,
+        );
+        phases.mark("theme_prepared");
+        let syntax = syntax_task
+            .join()
+            .map_err(|_| "the syntax configuration worker panicked".to_owned())??;
+        let bundled = syntax.bundled;
+        let assets = syntax.assets;
+        phases.mark("bundled_syntax_ready");
         phases.mark("effective_syntax_ready");
         let user_syntaxes: Vec<_> = resources
             .matching("")
@@ -2110,7 +2371,10 @@ impl Configuration {
             &mut resource_reports,
             &mut resource_log,
         );
-        let catalog = crate::completion::Catalog::load(&resources, &mut resource_messages);
+        let (catalog, catalog_messages) = catalog_task
+            .join()
+            .map_err(|_| "the catalog configuration worker panicked".to_owned())?;
+        resource_messages.extend(catalog_messages);
         phases.mark("catalogs_ready");
         let (palette, startup_palette) = if matches!(kind, ConfigKind::FirstFrame) {
             (
@@ -2136,167 +2400,7 @@ impl Configuration {
             )
         };
         phases.mark("palette_commands_ready");
-        let mut scheme_resources = Vec::new();
-        for suffix in [
-            ".sublime-color-scheme",
-            ".hidden-color-scheme",
-            ".tmTheme",
-            ".hidden-tmTheme",
-        ] {
-            for resource in resources.matching(suffix) {
-                match resource.text() {
-                    Ok(source) => scheme_resources.push((resource.path.clone(), source.to_owned())),
-                    Err(e) => scheme_warnings.push((resource.path.clone(), e)),
-                }
-            }
-        }
-        let mut schemes = BTreeMap::new();
-        let mut scheme_errors = BTreeMap::new();
-        for (path, _) in &scheme_resources {
-            let name = path.rsplit('/').next().expect("resource filename");
-            if !schemes.contains_key(name) {
-                // A User override can contribute warnings to a bundled scheme filename.
-                let warning_path = scheme_resources
-                    .iter()
-                    .rev()
-                    .find(|(p, _)| {
-                        p.rsplit('/').next() == Some(name)
-                            && resources
-                                .get(p)
-                                .is_some_and(|r| user_resource(r, data_dir.as_deref()))
-                    })
-                    .map_or(path, |(p, _)| p);
-                let scheme = vel_color_scheme::load_resources(
-                    scheme_resources
-                        .iter()
-                        .map(|(p, s)| (p.as_str(), s.as_str())),
-                    name,
-                )
-                .map_err(|e| e.to_string());
-                match scheme {
-                    Ok(scheme) => {
-                        scheme_warnings.extend(
-                            scheme
-                                .warnings()
-                                .iter()
-                                .map(|warning| (warning_path.clone(), warning.clone())),
-                        );
-                        schemes.insert(name.to_owned(), Arc::new(scheme));
-                    }
-                    Err(e) => {
-                        scheme_errors.insert(name.to_owned(), e.clone());
-                        scheme_warnings.push((warning_path.clone(), e));
-                    }
-                }
-            }
-        }
-        for (name, source) in [
-            (
-                "Velocity Dark.sublime-color-scheme",
-                include_str!(
-                    "../resources/Packages/Color Scheme - Velocity/Velocity Dark.sublime-color-scheme"
-                ),
-            ),
-            (
-                "Velocity Light.sublime-color-scheme",
-                include_str!(
-                    "../resources/Packages/Color Scheme - Velocity/Velocity Light.sublime-color-scheme"
-                ),
-            ),
-        ] {
-            if !schemes.contains_key(name) {
-                let scheme = vel_color_scheme::load_resources([(name, source)], name)
-                    .map_err(|e| e.to_string())?;
-                schemes.insert(name.to_owned(), Arc::new(scheme));
-            }
-        }
-        let mut unified = crate::theme_ui::UnifiedAssets::default();
-        let mut unified_layers: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-        for resource in resources.matching(".velocity-theme") {
-            let name = resource
-                .path
-                .rsplit('/')
-                .next()
-                .unwrap_or(&resource.path)
-                .to_owned();
-            match resource.text() {
-                Ok(source) => unified_layers
-                    .entry(name)
-                    .or_default()
-                    .push((resource.path.clone(), source.to_owned())),
-                Err(e) => {
-                    unified.errors.insert(name, e.clone());
-                    scheme_warnings.push((resource.path.clone(), e));
-                }
-            }
-        }
-        for (name, layers) in unified_layers {
-            let primary_path = layers
-                .first()
-                .map(|(p, _)| p.clone())
-                .unwrap_or_else(|| format!("Packages/Themes/{name}"));
-            let warning_path = layers
-                .iter()
-                .rev()
-                .find(|(p, _)| {
-                    resources
-                        .get(p)
-                        .is_some_and(|r| user_resource(r, data_dir.as_deref()))
-                })
-                .map_or(&primary_path, |(p, _)| p)
-                .clone();
-            match vel_theme::unified::compile_layers(&name, layers.iter().map(|(_, s)| s.as_str()))
-            {
-                Ok(compiled) => match vel_color_scheme::ColorScheme::parse(&compiled.scheme_json) {
-                    Ok(scheme) => {
-                        scheme_warnings.extend(
-                            scheme
-                                .warnings()
-                                .iter()
-                                .map(|warning| (warning_path.clone(), warning.clone())),
-                        );
-                        schemes.insert(name.clone(), Arc::new(scheme));
-                        unified
-                            .theme_sources
-                            .push((primary_path.clone(), compiled.theme_json));
-                        unified.meta.insert(
-                            name,
-                            crate::theme_ui::UnifiedMeta {
-                                display_name: compiled.name,
-                                appearance: compiled.appearance,
-                                file_icons: compiled.file_icons,
-                                scheme_json: compiled.scheme_json,
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        unified.errors.insert(name.clone(), msg.clone());
-                        scheme_errors.insert(name, msg.clone());
-                        scheme_warnings.push((warning_path, msg));
-                    }
-                },
-                Err(e) => {
-                    let msg = e.to_string();
-                    unified.errors.insert(name.clone(), msg.clone());
-                    scheme_errors.insert(name, msg.clone());
-                    scheme_warnings.push((warning_path, msg));
-                }
-            }
-        }
-        phases.mark("color_schemes_ready");
-        let appearance = appearance::Catalog::load(&resources, &schemes, &scheme_errors, &unified);
-        // A first-window configuration loaded beside AppKit start-up compiles its theme
-        // for the accent the main thread is reading meanwhile.
-        crate::field_chrome::wait_for_system_accent();
-        let themes = crate::theme_ui::Themes::prepare(
-            &resources,
-            &schemes,
-            &unified,
-            &settings,
-            &mut resource_messages,
-        );
-        phases.mark("theme_prepared");
+        resource_messages.extend(theme_messages);
         let macro_paths = resources
             .matching(".sublime-macro")
             .into_iter()
@@ -2320,6 +2424,8 @@ impl Configuration {
         }
         write_resource_log(data_dir.as_deref(), &resource_log, &mut resource_reports);
         phases.mark("resource_reports_ready");
+        let resources = Arc::try_unwrap(resources)
+            .map_err(|_| "startup configuration still shares resources".to_owned())?;
         Ok(Self {
             appearance,
             resource_reports,
@@ -2643,7 +2749,10 @@ impl Workspace {
         };
         phases.mark("watchers_prepared");
         let mut themes = crate::theme_ui::Themes::publish(themes);
-        if let Err(e) = themes.select(&settings, true) {
+        // Select the appearance the configuration worker compiled: the window reports
+        // the same one in on_start, so neither appearance compiles here on the main thread.
+        let initial_dark = themes.initial_dark();
+        if let Err(e) = themes.select(&settings, initial_dark) {
             messages.push(e);
         }
         let mut workspace = Self {
@@ -2661,7 +2770,7 @@ impl Workspace {
             assets,
             syntax_settings,
             schemes,
-            dark: true,
+            dark: initial_dark,
             workbench: vel_ui::workbench::Workbench::default(),
             distraction_free: false,
             window_layers: Default::default(),

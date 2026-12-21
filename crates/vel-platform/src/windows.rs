@@ -801,12 +801,16 @@ impl Runtime {
                 app.on_start(w)
             })
             .expect("new host has an app")?;
+            host.with_app(|app, _| app.on_platform_phase("native_start_ready"));
             host.ready.set(true);
             if !host.closing.get() && !self.stop.get() {
                 host.update_menu_bar();
+                host.with_app(|app, _| app.on_platform_phase("native_menu_ready"));
                 host.enqueue(Event::Preferences);
                 host.drain();
+                host.with_app(|app, _| app.on_platform_phase("native_preferences_ready"));
                 host.render(FrameReason::StartupPrepare, Instant::now())?;
+                host.with_app(|app, _| app.on_platform_phase("first_frame_prepared_before_show"));
             }
             Ok::<_, String>(())
         })();
@@ -819,6 +823,7 @@ impl Runtime {
         if !host.closing.get() && !self.stop.get() {
             // SAFETY: The handler and the window were installed before showing it.
             unsafe { ShowWindow(hwnd, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE }) };
+            host.with_app(|app, _| app.on_platform_phase("window_shown"));
             host.visible.set(true);
             host.request(FrameReason::Resize);
             if let Some(old) = self.template.borrow_mut().take() {
@@ -1597,6 +1602,11 @@ pub(crate) fn accent_color() -> Option<[f32; 4]> {
         let channel = |shift: u32| ((value >> shift) & 0xff) as f32 / 255.;
         [channel(0), channel(8), channel(16), 1.]
     })
+}
+
+/// The system app color mode, readable before any window exists.
+pub(crate) fn system_dark_appearance() -> Option<bool> {
+    Some(window::system_appearance() == Appearance::Dark)
 }
 
 fn wide(text: &str) -> Vec<u16> {
