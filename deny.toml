@@ -30,6 +30,9 @@ allow = [
     "BSD-1-Clause",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    # arboard's Windows-only clipboard-win/error-code dependencies (Boost Software
+    # License 1.0, permissive and OSI-approved).
+    "BSL-1.0",
     "CC0-1.0",
     "ISC",
     "MIT",
