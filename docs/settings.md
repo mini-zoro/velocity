@@ -503,14 +503,14 @@ including typed consumers, shipped theme guards and key-binding contexts.
 | `io_workers` | `` 0 `` |  | Next file open | Limit concurrent document reads and writes per window. Zero keeps standard scheduling. | [Build 4213](https://www.sublimetext.com/download#build-4213). Applies to regular document opens, reloads and writes submitted by a window. Zero keeps the previous scheduling. [velocity/workspace.rs](../crates/velocity/src/workspace.rs) |
 | `large_file.checkpoint_interval` | `` 1024 `` |  | Immediately | Set the number of lines between cached syntax checkpoints. | [velocity/language.rs](../crates/velocity/src/language.rs) |
 | `large_file.copy_bytes` | Not shipped |  |  |  | [velocity/large.rs](../crates/velocity/src/large.rs) |
-| `large_file.diff_bytes` | `` 67108864 `` |  | Immediately | Disable inline diff markers at this file size in bytes. | [velocity/large.rs](../crates/velocity/src/large.rs) |
+| `large_file.diff_bytes` | `` 33554432 `` |  | Immediately | Disable inline diff markers at this file size in bytes. | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `large_file.enable_diff` | Not shipped |  |  |  | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `large_file.enable_highlighting` | Not shipped |  |  |  | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `large_file.enable_indexing` | Not shipped |  |  |  | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `large_file.enable_minimap` | Not shipped |  |  |  | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `large_file.enable_spell_check` | Not shipped |  |  |  | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `large_file.enable_word_wrap` | Not shipped |  |  |  | [velocity/large.rs](../crates/velocity/src/large.rs) |
-| `large_file.indexing_bytes` | `` 67108864 `` |  | Immediately | Skip indexing files at or above this size in bytes. | [velocity/large.rs](../crates/velocity/src/large.rs) |
+| `large_file.indexing_bytes` | `` 33554432 `` |  | Immediately | Skip indexing files at or above this size in bytes. | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `large_file.load_bytes` | `` 67108864 `` |  | Next file open | Use large-file loading for files at or above this size in bytes. | Huge documents: inclusive thresholds; explicit view feature commands override degradation. [velocity/workbench.rs](../crates/velocity/src/workbench.rs), [velocity/workspace.rs](../crates/velocity/src/workspace.rs) |
 | `large_file.long_line_bytes` | `` 16384 `` |  | Immediately | Enable large-file safeguards when a line reaches this length in bytes. | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `large_file.max_checkpoints` | `` 128 `` |  | Immediately | Limit how many syntax checkpoints are kept. | [velocity/language.rs](../crates/velocity/src/language.rs) |
@@ -520,7 +520,7 @@ including typed consumers, shipped theme guards and key-binding contexts.
 | `large_file.max_viewport_lines` | `` 512 `` |  | Immediately | Limit how many visible lines are prepared for syntax highlighting. | [velocity/language.rs](../crates/velocity/src/language.rs) |
 | `large_file.minimap_lines` | `` 10000 `` |  | Immediately | Hide the minimap when the document reaches this many lines. | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `large_file.spell_bytes` | `` 16777216 `` |  | Immediately | Disable spell checking at this file size in bytes. | [velocity/large.rs](../crates/velocity/src/large.rs) |
-| `large_file.viewport_bytes` | `` 67108864 `` |  | Immediately | Limit highlighting to the visible area at this file size in bytes. | [velocity/large.rs](../crates/velocity/src/large.rs) |
+| `large_file.viewport_bytes` | `` 33554432 `` |  | Immediately | Limit highlighting to the visible area at this file size in bytes. | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `large_file.viewport_lines` | `` 1000000 `` |  | Immediately | Limit highlighting to the visible area at this document line count. | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `large_file.wrap_bytes` | `` 16777216 `` |  | Immediately | Disable automatic wrapping at this file size in bytes. | [velocity/large.rs](../crates/velocity/src/large.rs) |
 | `light_color_scheme` | `` "auto" `` |  | Immediately | Optionally override editor colors in light mode, or leave automatic to follow the theme. | [vel-color-scheme/lib.rs](../crates/vel-color-scheme/src/lib.rs) |

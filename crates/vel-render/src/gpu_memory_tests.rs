@@ -503,3 +503,64 @@ fn images_tile_across_smaller_color_pages_and_keep_their_pixels() {
     // The two full-height tiles each need a page; the two short strips share a third.
     assert!(atlas["color_layers"].as_u64().unwrap() >= 3);
 }
+
+#[test]
+fn idle_trim_keeps_small_atlas_and_releases_bloated_atlas() {
+    let Some((mut renderer, mut fonts)) = renderer() else {
+        return;
+    };
+    // A single text page stays well below the 4 MiB idle shrink threshold.
+    let small = page(0);
+    let _ = renderer.render_rgba(&small, &mut fonts, 1.).unwrap();
+    let small_bytes = renderer.memory_cache_bytes().0;
+    assert!(small_bytes > 0 && small_bytes <= super::IDLE_ATLAS_SHRINK_BYTES);
+    assert_eq!(renderer.trim_memory(false).0, 0);
+    assert_eq!(renderer.memory_cache_bytes().0, small_bytes);
+
+    // Push the color atlas past 4 MiB (five distinct 500x500 images = 5 pages = 5 MiB).
+    let (width, height) = (500_u32, 500_u32);
+    let rgba: std::sync::Arc<[u8]> = vec![0x80_u8; (width * height * 4) as usize].into();
+    let clip = Rect {
+        x: 0.,
+        y: 0.,
+        width: 800.,
+        height: 600.,
+    };
+    let surfaces = (0..5_u64)
+        .map(|id| {
+            Surface::Image(ImageQuad {
+                image: std::sync::Arc::new(Image {
+                    logical_size: [width as f32, height as f32],
+                    id: 1000 + id,
+                    width,
+                    height,
+                    rgba: std::sync::Arc::clone(&rgba),
+                }),
+                source: [0., 0., width as f32, height as f32],
+                rect: Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: f64::from(width),
+                    height: f64::from(height),
+                },
+                clip,
+                color: [1.; 4],
+            })
+        })
+        .collect();
+    let large = Scene {
+        background: [0.; 4],
+        layers: vec![Layer {
+            surfaces,
+            ..Default::default()
+        }],
+    };
+    let _ = renderer.render_rgba(&large, &mut fonts, 1.).unwrap();
+    let bloated_bytes = renderer.memory_cache_bytes().0;
+    assert!(bloated_bytes > super::IDLE_ATLAS_SHRINK_BYTES);
+    assert_eq!(renderer.trim_memory(false).0, bloated_bytes);
+    assert_eq!(renderer.memory_cache_bytes().0, 0);
+    // Subsequent rendering reallocates only what the small frame needs.
+    let _ = renderer.render_rgba(&small, &mut fonts, 1.).unwrap();
+    assert!(renderer.memory_cache_bytes().0 <= super::IDLE_ATLAS_SHRINK_BYTES);
+}

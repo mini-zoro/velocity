@@ -955,6 +955,7 @@ impl Popup {
 
 impl Drop for Popup {
     fn drop(&mut self) {
+        let surface_bytes = self.surface.bytes();
         // SAFETY: This GUI thread created the window. Clearing the slot first
         // stops a message still in flight from reaching a Host that is already
         // gone; the check keeps a window the system already destroyed alone.
@@ -965,6 +966,9 @@ impl Drop for Popup {
                     DestroyWindow(self.hwnd);
                 }
             }
+        }
+        if crate::memory_pressure::enabled() && surface_bytes > 0 {
+            crate::memory_guard::windows::request_close_release(surface_bytes);
         }
     }
 }

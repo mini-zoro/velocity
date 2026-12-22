@@ -1132,5 +1132,11 @@ fn alert_with(
             SetFocus(owner);
         }
     }
+    if crate::memory_pressure::enabled() {
+        let bytes = dialog.surface.bytes();
+        if bytes > 0 {
+            crate::memory_guard::windows::request_close_release(bytes);
+        }
+    }
     Some(answer)
 }

@@ -76,10 +76,14 @@ use std::{
     time::Duration,
 };
 
-/// How long a window that is not where the person types (not key, the app is not
-/// active, or it is covered or minimized) waits after its last frame before it
-/// releases its spare drawable and keeps only the one on screen.
-const BACKGROUND_RELEASE: Duration = Duration::from_secs(3);
+/// How long a visible window that is not where the person types (not key, or the
+/// app is not active) waits after its last frame before it releases its spare
+/// drawable and keeps only the one on screen.
+const BACKGROUND_RELEASE: Duration = Duration::from_millis(1500);
+/// How long an occluded or minimized window waits before releasing its spare
+/// drawable: short enough to free memory immediately while staying off the
+/// active draw/resize stack.
+const OCCLUDED_RELEASE: Duration = Duration::from_millis(100);
 
 /// `VELOCITY_LOG_DRAWABLES=1` traces drawable cap changes and trim frames to stderr
 /// (the GUI log), for checking the pool on a real window.
@@ -1303,11 +1307,16 @@ impl Host {
             return;
         };
         let now = Instant::now();
-        let due = last + BACKGROUND_RELEASE;
+        let delay = if self.visible.get() {
+            BACKGROUND_RELEASE
+        } else {
+            OCCLUDED_RELEASE
+        };
+        let due = last + delay;
         if now < due || self.drawable_pool.get().deadline().is_some() {
             self.arm_release_timer(
                 due.saturating_duration_since(now)
-                    .max(BACKGROUND_RELEASE / 4),
+                    .max((delay / 4).max(Duration::from_millis(25))),
             );
             return;
         }
@@ -2532,7 +2541,7 @@ define_class!(
             if visible {
                 h.dirty.set(true);
             } else {
-                h.arm_release_timer(BACKGROUND_RELEASE);
+                h.arm_release_timer(OCCLUDED_RELEASE);
             }
             h.pace();
             lifecycle::update_idle_timer();

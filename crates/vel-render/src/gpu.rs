@@ -73,6 +73,11 @@ const MASK_PAGES: usize = 8;
 /// RGBA pages for color glyphs and images, 1 MiB each. The page count keeps the
 /// total RGBA pixel budget of the old 1024-side, four-megabyte pages.
 const COLOR_PAGES: usize = 28;
+/// Background-idle atlas ceiling: when the entire process is idle in the background
+/// and the shared atlas has grown beyond this size (e.g. after viewing images or heavy
+/// CJK), release the texture arrays so the next active frame reallocates only what is
+/// currently visible. Small warm atlases stay resident to avoid redraw stutter.
+const IDLE_ATLAS_SHRINK_BYTES: u64 = 4 * 1024 * 1024;
 const MIN_INSTANCE_BYTES: u64 = 256 * 1024;
 const INSTANCE_SHRINK_FRAMES: u32 = 120;
 #[repr(C)]
@@ -421,7 +426,22 @@ impl Renderer {
             }
             bytes
         } else {
-            0
+            // Background idle only runs when no window in the process is foreground.
+            // Reclaim bloated multi-page atlases while leaving small warm text atlases alone.
+            let bytes = {
+                let mut atlas = self.gpu.atlas.borrow_mut();
+                let bytes = atlas.bytes();
+                if bytes > IDLE_ATLAS_SHRINK_BYTES {
+                    atlas.reset(true);
+                    bytes
+                } else {
+                    0
+                }
+            };
+            if bytes > 0 {
+                self.invalidate_prepared();
+            }
+            bytes
         };
         // In-flight commands keep their resources until completion. Reap what
         // has already finished, never wait for a drawable or for the device.
