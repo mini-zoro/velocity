@@ -72,6 +72,7 @@ fn offer(installer: bool) -> Offer {
     Offer {
         version: Version::new(0, 2, 0),
         summary: Default::default(),
+        source: crate::Source::GitHub,
         platform: Platform::Windows,
         asset_url: String::new(),
         digest: [0; 32],

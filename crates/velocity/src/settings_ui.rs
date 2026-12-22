@@ -2643,6 +2643,7 @@ mod model {
                 ("control_character_style", json!(["hex", "name", "caret"])),
                 ("fold_style", json!(["auto", "indentation"])),
                 ("remember_layout", json!(["auto", true, false])),
+                ("update_source", json!(["auto", "github", "cnb"])),
             ];
             for (key, values) in contracts {
                 assert_eq!(&meta[key]["choices"], values, "{key}");

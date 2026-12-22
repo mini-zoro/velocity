@@ -1,7 +1,16 @@
 # Release updates
 
-Velocity checks the public GitHub `releases/latest` endpoint for newer stable
-versions. It sends `User-Agent: Velocity/<version>` and a cached ETag, without
+Velocity checks for newer stable releases from GitHub Releases or its CNB mirror
+(`https://cnb.cool/mini-zoro/velocity/-/releases`). With the default
+`update_source: "auto"` setting, Simplified Chinese interfaces check CNB first
+and other interfaces check GitHub first; if the primary source cannot be reached
+due to a network error, Velocity falls back to the other mirror. Choose
+**Settings › General › Update source** to pin `"github"` or `"cnb"` explicitly.
+Every download from either mirror is verified against `SHA256SUMS` and its
+detached Ed25519 signature (`SHA256SUMS.sig`) using the public key embedded in
+Velocity.
+
+It sends `User-Agent: Velocity/<version>` and a cached ETag, without
 accounts, cookies or telemetry. Automatic checks run on an existing idle tick no
 earlier than 30 seconds after launch, then every two hours. An available update
 opens a dialog at launch; **Later** keeps the notice but does not open the dialog
@@ -89,8 +98,12 @@ not overwrite an existing `.old` folder.
    ZIP and installer, and verify `SHA256SUMS` and `SHA256SUMS.sig`. Test installing
    on both platforms and updating from the previous stable version. Then select
    **Publish release** in GitHub. Stable updates become available through
-   `releases/latest` after publication. Manual runs of **Release** build Actions
-   artifacts for inspection.
+   `releases/latest` after publication, and `.github/workflows/sync-cnb.yml`
+   mirrors the repository, tag, and signed assets to
+   `https://cnb.cool/mini-zoro/velocity/-/releases` when the `CNB_TOKEN`
+   repository secret (`repo-code:rw` and `repo-release:rw`) is configured.
+   Manual runs of **Release** build Actions artifacts for inspection, and manual
+   runs of **Sync to CNB** can backfill an already-published tag.
 
 For transient failures, rerun the failed checks on the same SHA. Once main CI is
 green, rerun the tag's **Release** workflow if needed. A successful rerun reuses

@@ -1,4 +1,4 @@
-use crate::{Error, Platform, RELEASES, Reason, Result, verify};
+use crate::{CNB_RELEASES, Error, Platform, RELEASES, Reason, Result, verify};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,9 +11,73 @@ use vel_packages::https::{HttpsClient, Response};
 /// How often an automatic check runs after the launch check.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(2 * 60 * 60);
 const REPO: &str = "mini-zoro/velocity";
-const API: &str = "https://api.github.com/repos/mini-zoro/velocity/releases/latest";
+const GITHUB_API: &str = "https://api.github.com/repos/mini-zoro/velocity/releases/latest";
+const CNB_ORIGIN: &str = "https://cnb.cool";
+const CNB_API: &str = "https://cnb.cool/mini-zoro/velocity/-/releases/latest";
+const CNB_ACCEPT: &str = "application/vnd.cnb.web+json";
 const METADATA_LIMIT: u64 = 1024 * 1024;
 pub(crate) const ARCHIVE_LIMIT: u64 = 512 * 1024 * 1024;
+
+/// A concrete release host used to check and download an update.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    #[default]
+    GitHub,
+    Cnb,
+}
+
+impl Source {
+    pub const fn releases_url(self) -> &'static str {
+        match self {
+            Self::GitHub => RELEASES,
+            Self::Cnb => CNB_RELEASES,
+        }
+    }
+}
+
+/// Configured release source strategy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateSource {
+    /// Checks the preferred source first, falling back to the other on network errors
+    /// or if the primary mirror has no published releases yet.
+    Auto {
+        prefer_cnb: bool,
+    },
+    GitHub,
+    Cnb,
+}
+
+impl Default for UpdateSource {
+    fn default() -> Self {
+        Self::Auto { prefer_cnb: false }
+    }
+}
+
+impl UpdateSource {
+    pub fn from_setting(setting: &str, prefer_cnb: bool) -> Self {
+        match setting {
+            "github" => Self::GitHub,
+            "cnb" => Self::Cnb,
+            _ => Self::Auto { prefer_cnb },
+        }
+    }
+
+    pub const fn primary(self) -> Source {
+        match self {
+            Self::GitHub | Self::Auto { prefer_cnb: false } => Source::GitHub,
+            Self::Cnb | Self::Auto { prefer_cnb: true } => Source::Cnb,
+        }
+    }
+
+    pub(crate) const fn order(self) -> &'static [Source] {
+        match self {
+            Self::GitHub => &[Source::GitHub],
+            Self::Cnb => &[Source::Cnb],
+            Self::Auto { prefer_cnb: false } => &[Source::GitHub, Source::Cnb],
+            Self::Auto { prefer_cnb: true } => &[Source::Cnb, Source::GitHub],
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Release {
@@ -31,10 +95,30 @@ struct Asset {
     browser_download_url: String,
 }
 
+#[derive(Deserialize)]
+struct CnbRelease {
+    tag_ref: String,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    is_prerelease: bool,
+    #[serde(default)]
+    assets: Vec<CnbAsset>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CnbAsset {
+    name: String,
+    path: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Offer {
     pub version: Version,
     pub summary: Summary,
+    pub source: Source,
     pub(crate) platform: Platform,
     pub(crate) asset_url: String,
     pub(crate) digest: [u8; 32],
@@ -99,7 +183,8 @@ fn summarize(body: &str) -> Summary {
 impl Offer {
     pub fn notes(&self) -> String {
         format!(
-            "{RELEASES}/tag/v{}",
+            "{}/tag/v{}",
+            self.source.releases_url(),
             self.version.to_string().replace('+', "%2B")
         )
     }
@@ -110,6 +195,7 @@ impl Offer {
         Self {
             version: Version::parse(version).unwrap(),
             summary: summarize(body),
+            source: Source::GitHub,
             platform: Platform::current(),
             asset_url: String::new(),
             digest: [0; 32],
@@ -135,6 +221,8 @@ pub struct State {
     prompted: Option<(Version, u64)>,
     // The ETag and its response are one unit: a 304 must not erase a pending release.
     cached: Option<(String, Option<Release>)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_cnb: Option<(String, Option<Release>)>,
 }
 
 fn timestamp(now: SystemTime) -> u64 {
@@ -191,12 +279,32 @@ impl State {
         state.prompted = Some((version.clone(), timestamp(now)));
         state.save(data)
     }
+
+    fn cached_for(&self, source: Source) -> Option<&(String, Option<Release>)> {
+        match source {
+            Source::GitHub => self.cached.as_ref(),
+            Source::Cnb => self.cached_cnb.as_ref(),
+        }
+    }
+
+    fn set_cached(&mut self, source: Source, value: Option<(String, Option<Release>)>) {
+        match source {
+            Source::GitHub => self.cached = value,
+            Source::Cnb => self.cached_cnb = value,
+        }
+    }
+}
+
+enum SourceOutcome {
+    Found(Outcome),
+    EmptyMirror,
 }
 
 #[derive(Debug)]
 pub struct Client {
     current: Version,
     platform: Platform,
+    source: UpdateSource,
     #[cfg(test)]
     fixture: Option<(String, [u8; 32])>,
 }
@@ -213,9 +321,15 @@ impl Client {
         Ok(Self {
             current: Version::parse(current).map_err(|e| Error::new(Reason::Release, e))?,
             platform,
+            source: UpdateSource::default(),
             #[cfg(test)]
             fixture: None,
         })
+    }
+
+    pub fn with_source(mut self, source: UpdateSource) -> Self {
+        self.source = source;
+        self
     }
 
     pub fn check(
@@ -262,44 +376,80 @@ impl Client {
     }
 
     fn check_release(&self, state: &mut State, manual: bool) -> Result<Outcome> {
-        #[cfg(test)]
-        let endpoint = self
-            .fixture
-            .as_ref()
-            .map(|(base, _)| format!("{base}/latest"));
-        #[cfg(not(test))]
-        let endpoint: Option<String> = None;
-        let endpoint = endpoint.as_deref().unwrap_or(API);
-        let etag = state.cached.as_ref().map(|(tag, _)| tag.as_str());
-        let (response, body) = retrying(|| {
+        let order = self.source.order();
+        let mut saw_empty = false;
+        let mut last_network = None;
+        for (index, &source) in order.iter().enumerate() {
+            let has_fallback = index + 1 < order.len();
+            match self.check_source(source, state, manual, has_fallback) {
+                Ok(SourceOutcome::Found(outcome)) => return Ok(outcome),
+                Ok(SourceOutcome::EmptyMirror) => saw_empty = true,
+                Err(error) if has_fallback && error.reason == Reason::Network => {
+                    last_network = Some(error);
+                }
+                Err(error) if saw_empty && error.reason == Reason::Network => {
+                    return Ok(Outcome::Current);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if saw_empty {
+            Ok(Outcome::Current)
+        } else {
+            Err(last_network.expect("update source order is non-empty"))
+        }
+    }
+
+    fn check_source(
+        &self,
+        source: Source,
+        state: &mut State,
+        manual: bool,
+        has_fallback: bool,
+    ) -> Result<SourceOutcome> {
+        let endpoint = self.latest_endpoint(source);
+        let accept = (source == Source::Cnb).then_some(CNB_ACCEPT);
+        let etag = state.cached_for(source).map(|(tag, _)| tag.as_str());
+        let timeout = if has_fallback {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(30)
+        };
+        let fetch = || {
             let mut body = Vec::new();
-            let response = self.get(
-                endpoint,
-                etag,
-                &mut body,
-                METADATA_LIMIT,
-                Duration::from_secs(30),
-            )?;
+            let response = self.get(&endpoint, accept, etag, &mut body, METADATA_LIMIT, timeout)?;
             Ok((response, body))
-        })?;
+        };
+        let (response, body) = if has_fallback {
+            fetch()?
+        } else {
+            retrying(fetch)?
+        };
         let release = match response.status {
-            304 => state.cached.as_ref().ok_or_else(invalid_release)?.1.clone(),
-            200 | 404 => {
-                let release = if response.status == 200 {
-                    Some(serde_json::from_slice::<Release>(&body).map_err(|_| invalid_release())?)
-                } else {
-                    None
-                };
-                state.cached = response.etag.map(|tag| (tag, release.clone()));
-                release
+            304 => state
+                .cached_for(source)
+                .ok_or_else(invalid_release)?
+                .1
+                .clone(),
+            200 => {
+                let release = self.parse_release(source, &body)?;
+                state.set_cached(
+                    source,
+                    response.etag.map(|tag| (tag, Some(release.clone()))),
+                );
+                Some(release)
+            }
+            404 => {
+                state.set_cached(source, response.etag.map(|tag| (tag, None)));
+                return Ok(SourceOutcome::EmptyMirror);
             }
             _ => return Err(Error::new(Reason::Network, response.status)),
         };
         let Some(release) = release else {
-            return Ok(Outcome::Current);
+            return Ok(SourceOutcome::Found(Outcome::Current));
         };
         let Some(version) = candidate(&release, &self.current)? else {
-            return Ok(Outcome::Current);
+            return Ok(SourceOutcome::Found(Outcome::Current));
         };
         if !manual
             && state
@@ -307,28 +457,30 @@ impl Client {
                 .as_ref()
                 .is_some_and(|v| v.cmp_precedence(&version).is_eq())
         {
-            return Ok(Outcome::Skipped(version));
+            return Ok(SourceOutcome::Found(Outcome::Skipped(version)));
         }
         let asset = self.platform.asset(&version);
-        let sig_url = self.asset_url(&release, "SHA256SUMS.sig").map_err(|_| {
-            Error::new(
-                Reason::MissingSignature,
-                "release has no usable SHA256SUMS.sig",
-            )
-        })?;
+        let sig_url = self
+            .asset_url(source, &release, "SHA256SUMS.sig")
+            .map_err(|_| {
+                Error::new(
+                    Reason::MissingSignature,
+                    "release has no usable SHA256SUMS.sig",
+                )
+            })?;
         let sums_url = self
-            .asset_url(&release, "SHA256SUMS")
+            .asset_url(source, &release, "SHA256SUMS")
             .map_err(|_| Error::new(Reason::Checksum, "release has no usable SHA256SUMS"))?;
-        let asset_url = self.asset_url(&release, &asset)?;
+        let asset_url = self.asset_url(source, &release, &asset)?;
         let keys = self.keys()?;
         let sums = retrying(|| {
             let mut buffer = Vec::new();
-            self.download(&sums_url, &mut buffer, 64 * 1024)?;
+            self.download(source, &sums_url, &mut buffer, 64 * 1024)?;
             Ok(buffer)
         })?;
         let signature = retrying(|| {
             let mut buffer = Vec::new();
-            self.download(&sig_url, &mut buffer, 1024)?;
+            self.download(source, &sig_url, &mut buffer, 1024)?;
             Ok(buffer)
         })
         .map_err(|e| {
@@ -339,16 +491,74 @@ impl Client {
             }
         })?;
         let digest = verify::signed_digest(&sums, &signature, &keys, &asset)?;
-        let installer = self.installer_asset(&release, &version, &sums, &signature, &keys);
-        Ok(Outcome::Available(Offer {
+        let installer = self.installer_asset(source, &release, &version, &sums, &signature, &keys);
+        Ok(SourceOutcome::Found(Outcome::Available(Offer {
             version,
             summary: summarize(release.body.as_deref().unwrap_or_default()),
+            source,
             platform: self.platform,
             asset_url,
             digest,
             installer,
             proof: (sums, signature),
-        }))
+        })))
+    }
+
+    fn latest_endpoint(&self, source: Source) -> String {
+        #[cfg(test)]
+        if let Some((base, _)) = &self.fixture {
+            return match source {
+                Source::GitHub => format!("{base}/latest"),
+                Source::Cnb => format!("{base}/cnb/latest"),
+            };
+        }
+        match source {
+            Source::GitHub => GITHUB_API.to_owned(),
+            Source::Cnb => CNB_API.to_owned(),
+        }
+    }
+
+    fn cnb_origin(&self) -> &str {
+        #[cfg(test)]
+        if let Some((base, _)) = &self.fixture {
+            return base;
+        }
+        CNB_ORIGIN
+    }
+
+    fn parse_release(&self, source: Source, body: &[u8]) -> Result<Release> {
+        match source {
+            Source::GitHub => {
+                serde_json::from_slice::<Release>(body).map_err(|_| invalid_release())
+            }
+            Source::Cnb => {
+                let cnb =
+                    serde_json::from_slice::<CnbRelease>(body).map_err(|_| invalid_release())?;
+                let tag_name = cnb
+                    .tag_ref
+                    .strip_prefix("refs/tags/")
+                    .ok_or_else(invalid_release)?
+                    .to_owned();
+                let origin = self.cnb_origin();
+                let mut assets = Vec::with_capacity(cnb.assets.len());
+                for asset in cnb.assets {
+                    if !asset.path.starts_with('/') {
+                        return Err(invalid_release());
+                    }
+                    assets.push(Asset {
+                        name: asset.name,
+                        browser_download_url: format!("{origin}{}", asset.path),
+                    });
+                }
+                Ok(Release {
+                    tag_name,
+                    draft: cnb.is_draft,
+                    prerelease: cnb.is_prerelease,
+                    assets,
+                    body: cnb.body,
+                })
+            }
+        }
     }
 
     fn keys(&self) -> Result<Vec<[u8; 32]>> {
@@ -363,6 +573,7 @@ impl Client {
     /// portable ZIP; only a Setup-installed copy then falls back to a manual install.
     fn installer_asset(
         &self,
+        source: Source,
         release: &Release,
         version: &Version,
         sums: &[u8],
@@ -370,18 +581,21 @@ impl Client {
         keys: &[[u8; 32]],
     ) -> Option<Box<(String, [u8; 32])>> {
         let name = self.platform.installer(version)?;
-        let url = self.asset_url(release, &name).ok()?;
+        let url = self.asset_url(source, release, &name).ok()?;
         let digest = verify::signed_digest(sums, signature, keys, &name).ok()?;
         Some(Box::new((url, digest)))
     }
 
-    fn asset_url(&self, release: &Release, name: &str) -> Result<String> {
-        let base = format!("{RELEASES}/download");
+    fn asset_url(&self, source: Source, release: &Release, name: &str) -> Result<String> {
+        let base = format!("{}/download", source.releases_url());
         #[cfg(test)]
         let base = self
             .fixture
             .as_ref()
-            .map_or(base, |(base, _)| format!("{base}/download"));
+            .map_or(base, |(base, _)| match source {
+                Source::GitHub => format!("{base}/download"),
+                Source::Cnb => format!("{base}/{REPO}/-/releases/download"),
+            });
         let mut matching = release.assets.iter().filter(|asset| asset.name == name);
         let asset = matching.next().ok_or_else(invalid_release)?;
         let expected = format!("{base}/{}/{name}", release.tag_name);
@@ -397,6 +611,7 @@ impl Client {
     fn get(
         &self,
         url: &str,
+        accept: Option<&str>,
         etag: Option<&str>,
         destination: &mut impl io::Write,
         max_bytes: u64,
@@ -411,16 +626,17 @@ impl Client {
         #[cfg(test)]
         if self.fixture.is_some() {
             return client
-                .get_loopback(url, &agent, etag, destination, max_bytes)
+                .get_loopback_with_accept(url, &agent, accept, etag, destination, max_bytes)
                 .map_err(map_error);
         }
         client
-            .get(url, &agent, etag, destination, max_bytes)
+            .get_with_accept(url, &agent, accept, etag, destination, max_bytes)
             .map_err(map_error)
     }
 
     pub(crate) fn download(
         &self,
+        source: Source,
         url: &str,
         destination: &mut impl io::Write,
         max_bytes: u64,
@@ -429,6 +645,7 @@ impl Client {
         for _ in 0..=3 {
             let response = self.get(
                 &current,
+                None,
                 None,
                 destination,
                 max_bytes,
@@ -439,7 +656,7 @@ impl Client {
                 301 | 302 | 303 | 307 | 308 => {
                     current = response
                         .location
-                        .filter(|location| allowed_redirect(location))
+                        .filter(|location| self.redirect_allowed(source, location))
                         .ok_or_else(invalid_release)?;
                 }
                 404 if url.ends_with("/SHA256SUMS.sig") => {
@@ -453,15 +670,27 @@ impl Client {
         }
         Err(invalid_release())
     }
+
+    fn redirect_allowed(&self, source: Source, url: &str) -> bool {
+        #[cfg(test)]
+        if let Some((base, _)) = &self.fixture
+            && url.starts_with(&format!("{base}/redirect/"))
+        {
+            return true;
+        }
+        allowed_redirect(source, url)
+    }
 }
 
-fn allowed_redirect(url: &str) -> bool {
-    [
-        "https://release-assets.githubusercontent.com/",
-        "https://objects.githubusercontent.com/",
-    ]
-    .iter()
-    .any(|base| url.starts_with(base))
+fn allowed_redirect(source: Source, url: &str) -> bool {
+    let prefixes: &[&str] = match source {
+        Source::GitHub => &[
+            "https://release-assets.githubusercontent.com/",
+            "https://objects.githubusercontent.com/",
+        ],
+        Source::Cnb => &["https://asset.cnb.cool/"],
+    };
+    prefixes.iter().any(|base| url.starts_with(base))
         && url
             .bytes()
             .all(|b| (0x21..=0x7e).contains(&b) && b != b'\\' && b != b'#')

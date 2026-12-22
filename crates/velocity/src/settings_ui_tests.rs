@@ -229,7 +229,7 @@ fn settings_ui_entry_points_open_one_settings_window_and_keep_json_pairs() {
     palette_settings(&mut app, "Preferences: Settings (JSON)");
     json_pair(&mut app, &path);
     // From the window: the General page's button and the Advanced button open the JSON pair.
-    painted(&mut settings, 480.);
+    painted(&mut settings, 560.);
     click(&mut settings, "Edit Settings in JSON…");
     json_pair(&mut settings, &path);
     show(&mut settings, Pane::Advanced);
@@ -619,8 +619,8 @@ fn settings_window_accessibility_roles() {
     assert_eq!(reopen.checked, Some(true));
     assert!(reopen.help.contains("Takes effect"));
     node(&app, Role::PopupButton, "Interface language, Automatic");
-    node(&app, Role::Button, "Edit Settings in JSON…");
     painted(&mut app, 900.);
+    node(&app, Role::Button, "Edit Settings in JSON…");
     assert!(node(&app, Role::TextField, "Sync settings through this folder").editable);
     show(&mut app, Pane::page("sidebar"));
     painted(&mut app, 480.);

@@ -65,29 +65,65 @@ fn asset_names_and_origins_are_exact() {
     ] {
         let client = Client::new("0.1.3", platform).unwrap();
         let name = platform.asset(&v("0.2.0"));
-        assert!(client.asset_url(&release, &name).unwrap().ends_with(suffix));
+        assert!(
+            client
+                .asset_url(Source::GitHub, &release, &name)
+                .unwrap()
+                .ends_with(suffix)
+        );
         let mut bad = release.clone();
         bad.assets
             .push(bad.assets.iter().find(|a| a.name == name).unwrap().clone());
-        assert!(client.asset_url(&bad, &name).is_err());
+        assert!(client.asset_url(Source::GitHub, &bad, &name).is_err());
         let mut bad = release.clone();
         bad.assets
             .iter_mut()
             .find(|a| a.name == name)
             .unwrap()
             .browser_download_url = "https://unrelated.example/asset".into();
-        assert!(client.asset_url(&bad, &name).is_err());
+        assert!(client.asset_url(Source::GitHub, &bad, &name).is_err());
     }
     assert!(allowed_redirect(
+        Source::GitHub,
         "https://release-assets.githubusercontent.com/download?token=abc"
     ));
-    for url in [
-        "https://github.com/another/repo",
-        "http://release-assets.githubusercontent.com/download",
-        "https://release-assets.githubusercontent.com.evil.example/download",
-        "https://objects.githubusercontent.com@evil.example/download",
+    assert!(allowed_redirect(
+        Source::Cnb,
+        "https://asset.cnb.cool/assets/t/01ef8u5t4hvmiTXes3PYWkQQmZB"
+    ));
+    assert!(!allowed_redirect(
+        Source::GitHub,
+        "https://asset.cnb.cool/assets/t/01ef8u5t4hvmiTXes3PYWkQQmZB"
+    ));
+    assert!(!allowed_redirect(
+        Source::Cnb,
+        "https://release-assets.githubusercontent.com/download?token=abc"
+    ));
+    for (source, url) in [
+        (Source::GitHub, "https://github.com/another/repo"),
+        (
+            Source::GitHub,
+            "http://release-assets.githubusercontent.com/download",
+        ),
+        (
+            Source::GitHub,
+            "https://release-assets.githubusercontent.com.evil.example/download",
+        ),
+        (
+            Source::GitHub,
+            "https://objects.githubusercontent.com@evil.example/download",
+        ),
+        (Source::Cnb, "http://asset.cnb.cool/assets/t/abc"),
+        (
+            Source::Cnb,
+            "https://asset.cnb.cool.evil.example/assets/t/abc",
+        ),
+        (
+            Source::Cnb,
+            "https://asset.cnb.cool@evil.example/assets/t/abc",
+        ),
     ] {
-        assert!(!allowed_redirect(url));
+        assert!(!allowed_redirect(source, url));
     }
 }
 
@@ -134,26 +170,33 @@ fn installer_offer_needs_the_signed_installer_asset() {
     };
     let windows = Client::new("0.1.3", Platform::Windows).unwrap();
     let (url, digest) = *windows
-        .installer_asset(&release, &version, &sums, &signature, &keys)
+        .installer_asset(Source::GitHub, &release, &version, &sums, &signature, &keys)
         .unwrap();
     assert!(url.ends_with(setup));
     assert_eq!(digest, verify::digest(&b"setup"[..]).unwrap());
     let mac = Client::new("0.1.3", Platform::Mac).unwrap();
     assert!(
-        mac.installer_asset(&release, &version, &sums, &signature, &keys)
+        mac.installer_asset(Source::GitHub, &release, &version, &sums, &signature, &keys)
             .is_none()
     );
     let unlisted = format!("{}  Velocity-0.2.0-windows-x64.zip\n", hex(b"zip")).into_bytes();
     let unlisted_signature = key.sign(&unlisted).to_bytes().to_vec();
     assert!(
         windows
-            .installer_asset(&release, &version, &unlisted, &unlisted_signature, &keys)
+            .installer_asset(
+                Source::GitHub,
+                &release,
+                &version,
+                &unlisted,
+                &unlisted_signature,
+                &keys
+            )
             .is_none()
     );
     release.assets.clear();
     assert!(
         windows
-            .installer_asset(&release, &version, &sums, &signature, &keys)
+            .installer_asset(Source::GitHub, &release, &version, &sums, &signature, &keys)
             .is_none()
     );
 }
@@ -444,4 +487,314 @@ fn loopback_latest_etag_schedule_skip_and_stage() {
         matches!(client.check(data.path(), &mut state, now + CHECK_INTERVAL * 2, false).unwrap(), Outcome::Skipped(version) if version == v("0.2.0"))
     );
     thread.join().unwrap();
+}
+
+struct LoopbackResponse {
+    path: String,
+    accept: Option<&'static str>,
+    status: u16,
+    location: Option<String>,
+    bytes: Vec<u8>,
+}
+
+fn spawn_loopback(
+    server: TcpListener,
+    requests: Vec<LoopbackResponse>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        server.set_nonblocking(true).unwrap();
+        for LoopbackResponse {
+            path,
+            accept,
+            status,
+            location,
+            bytes,
+        } in requests
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            let mut client = loop {
+                match server.accept() {
+                    Ok((client, _)) => break client,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("awaiting {path}: {e}"),
+                }
+            };
+            client.set_nonblocking(false).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let headers = BufReader::new(&client)
+                .lines()
+                .map(|l| l.unwrap())
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(headers.first().unwrap(), &format!("GET {path} HTTP/1.1"));
+            let lower = headers.join("\n").to_ascii_lowercase();
+            assert!(lower.contains("user-agent: velocity/0.1.3"));
+            if let Some(expected_accept) = accept {
+                assert!(
+                    lower.contains(&format!("accept: {}", expected_accept.to_ascii_lowercase())),
+                    "missing accept header in {lower}"
+                );
+            }
+            assert!(
+                !lower.contains("authorization:")
+                    && !lower.contains("cookie:")
+                    && !lower.contains("referer:")
+            );
+            let location_header = location
+                .map(|url| format!("Location: {url}\r\n"))
+                .unwrap_or_default();
+            write!(
+                client,
+                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\n{location_header}Connection: close\r\n\r\n",
+                bytes.len()
+            )
+            .unwrap();
+            client.write_all(&bytes).unwrap();
+        }
+    })
+}
+
+#[test]
+fn cnb_mirror_parses_web_json_verifies_signature_and_follows_redirect() {
+    let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let base = format!("http://{}", server.local_addr().unwrap());
+    let name = "Velocity-0.2.0-windows-x64.zip";
+    let key = SigningKey::from_bytes(&[9; 32]);
+    let zip = portable_zip("0.2.0");
+    let (sums, sig) = signed(&zip, name, &key);
+    let cnb_path = |asset: &str| format!("/{REPO}/-/releases/download/v0.2.0/{asset}");
+    let assets = [name, "SHA256SUMS", "SHA256SUMS.sig"].map(|asset| {
+        serde_json::json!({
+            "name": asset,
+            "path": cnb_path(asset),
+        })
+    });
+    let release = serde_json::json!({
+        "tag_ref": "refs/tags/v0.2.0",
+        "is_draft": false,
+        "is_prerelease": false,
+        "is_latest": true,
+        "assets": assets,
+        "body": RELEASE_BODY,
+    });
+    let redirect_zip = format!("{base}/redirect/zip");
+    let thread = spawn_loopback(
+        server,
+        vec![
+            LoopbackResponse {
+                path: "/cnb/latest".into(),
+                accept: Some(CNB_ACCEPT),
+                status: 200,
+                location: None,
+                bytes: release.to_string().into_bytes(),
+            },
+            LoopbackResponse {
+                path: cnb_path("SHA256SUMS"),
+                accept: None,
+                status: 200,
+                location: None,
+                bytes: sums,
+            },
+            LoopbackResponse {
+                path: cnb_path("SHA256SUMS.sig"),
+                accept: None,
+                status: 200,
+                location: None,
+                bytes: sig,
+            },
+            LoopbackResponse {
+                path: cnb_path(name),
+                accept: None,
+                status: 302,
+                location: Some(redirect_zip),
+                bytes: Vec::new(),
+            },
+            LoopbackResponse {
+                path: "/redirect/zip".into(),
+                accept: None,
+                status: 200,
+                location: None,
+                bytes: zip,
+            },
+        ],
+    );
+    let data = tempfile::tempdir().unwrap();
+    let installed = tempfile::tempdir().unwrap();
+    let client = Client::new("0.1.3", Platform::Windows)
+        .unwrap()
+        .with_source(UpdateSource::Cnb)
+        .with_fixture(base, key.verifying_key().to_bytes());
+    let now = UNIX_EPOCH + Duration::from_secs(100_000);
+    let mut state = State::load(data.path());
+    let Outcome::Available(offer) = client.check(data.path(), &mut state, now, false).unwrap()
+    else {
+        panic!("expected verified CNB release")
+    };
+    assert_eq!(offer.source, Source::Cnb);
+    assert_eq!(offer.notes(), format!("{CNB_RELEASES}/tag/v0.2.0"));
+    assert_eq!(offer.summary.bullets[0], "Make launch faster");
+
+    let portable = installed.path().join("Velocity");
+    for (path, bytes) in super::super::install::tests::portable_files("0.1.3") {
+        let path: PathBuf = portable.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let install =
+        crate::Install::detect(&portable.join("velocity.exe"), Platform::Windows, "0.1.3").unwrap();
+    let _staged = install.stage(&client, data.path(), offer).unwrap();
+    thread.join().unwrap();
+}
+
+#[test]
+fn auto_source_falls_back_on_network_failure_and_empty_mirror() {
+    let name = "Velocity-0.2.0-windows-x64.zip";
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let zip = portable_zip("0.2.0");
+    let (sums, sig) = signed(&zip, name, &key);
+    let cnb_path = |asset: &str| format!("/{REPO}/-/releases/download/v0.2.0/{asset}");
+
+    // 1. Auto (GitHub first): GitHub returns 503 -> falls back to CNB.
+    {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let assets = [name, "SHA256SUMS", "SHA256SUMS.sig"]
+            .map(|asset| serde_json::json!({"name": asset, "path": cnb_path(asset)}));
+        let cnb_release = serde_json::json!({
+            "tag_ref": "refs/tags/v0.2.0",
+            "is_draft": false,
+            "is_prerelease": false,
+            "assets": assets,
+        });
+        let thread = spawn_loopback(
+            server,
+            vec![
+                LoopbackResponse {
+                    path: "/latest".into(),
+                    accept: None,
+                    status: 503,
+                    location: None,
+                    bytes: Vec::new(),
+                },
+                LoopbackResponse {
+                    path: "/cnb/latest".into(),
+                    accept: Some(CNB_ACCEPT),
+                    status: 200,
+                    location: None,
+                    bytes: cnb_release.to_string().into_bytes(),
+                },
+                LoopbackResponse {
+                    path: cnb_path("SHA256SUMS"),
+                    accept: None,
+                    status: 200,
+                    location: None,
+                    bytes: sums.clone(),
+                },
+                LoopbackResponse {
+                    path: cnb_path("SHA256SUMS.sig"),
+                    accept: None,
+                    status: 200,
+                    location: None,
+                    bytes: sig.clone(),
+                },
+            ],
+        );
+        let data = tempfile::tempdir().unwrap();
+        let client = Client::new("0.1.3", Platform::Windows)
+            .unwrap()
+            .with_source(UpdateSource::Auto { prefer_cnb: false })
+            .with_fixture(base, key.verifying_key().to_bytes());
+        let mut state = State::load(data.path());
+        let Outcome::Available(offer) = client
+            .check(
+                data.path(),
+                &mut state,
+                UNIX_EPOCH + Duration::from_secs(10),
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("expected CNB fallback offer")
+        };
+        assert_eq!(offer.source, Source::Cnb);
+        thread.join().unwrap();
+    }
+
+    // 2. Auto (CNB first): CNB returns 404 (unseeded mirror) -> falls back to GitHub.
+    {
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let gh_asset = |asset: &str| format!("/download/v0.2.0/{asset}");
+        let assets = [name, "SHA256SUMS", "SHA256SUMS.sig"].map(|asset| {
+            serde_json::json!({
+                "name": asset,
+                "browser_download_url": format!("{base}{}", gh_asset(asset))
+            })
+        });
+        let gh_release = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": assets,
+        });
+        let thread = spawn_loopback(
+            server,
+            vec![
+                LoopbackResponse {
+                    path: "/cnb/latest".into(),
+                    accept: Some(CNB_ACCEPT),
+                    status: 404,
+                    location: None,
+                    bytes: Vec::new(),
+                },
+                LoopbackResponse {
+                    path: "/latest".into(),
+                    accept: None,
+                    status: 200,
+                    location: None,
+                    bytes: gh_release.to_string().into_bytes(),
+                },
+                LoopbackResponse {
+                    path: gh_asset("SHA256SUMS"),
+                    accept: None,
+                    status: 200,
+                    location: None,
+                    bytes: sums,
+                },
+                LoopbackResponse {
+                    path: gh_asset("SHA256SUMS.sig"),
+                    accept: None,
+                    status: 200,
+                    location: None,
+                    bytes: sig,
+                },
+            ],
+        );
+        let data = tempfile::tempdir().unwrap();
+        let client = Client::new("0.1.3", Platform::Windows)
+            .unwrap()
+            .with_source(UpdateSource::Auto { prefer_cnb: true })
+            .with_fixture(base, key.verifying_key().to_bytes());
+        let mut state = State::load(data.path());
+        let Outcome::Available(offer) = client
+            .check(
+                data.path(),
+                &mut state,
+                UNIX_EPOCH + Duration::from_secs(10),
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("expected GitHub fallback offer")
+        };
+        assert_eq!(offer.source, Source::GitHub);
+        thread.join().unwrap();
+    }
 }

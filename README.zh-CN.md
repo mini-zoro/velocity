@@ -60,7 +60,8 @@ Velocity 逐项跟踪与 Sublime Text 4 的功能对照：**已完成 380 项，
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/mini-zoro/velocity/releases/latest) 下载最新版本。
+从 [GitHub Releases](https://github.com/mini-zoro/velocity/releases/latest) 或国内镜像
+[CNB Releases](https://cnb.cool/mini-zoro/velocity/-/releases/latest) 下载最新版本。
 
 <details open>
 <summary><b>macOS</b> 14 Sonoma 及以上，Apple 芯片或 Intel</summary>
@@ -89,7 +90,8 @@ Velocity 逐项跟踪与 Sublime Text 4 的功能对照：**已完成 380 项，
 
 </details>
 
-Velocity 会自己检查新版本，并用 `SHA256SUMS` 和它的 Ed25519 签名校验每个下载文件，
+Velocity 会自己检查新版本（简体中文界面默认优先走 CNB 国内镜像，失败自动回退 GitHub；可在
+**设置 › 通用 › 更新源** 切换），并用 `SHA256SUMS` 和它的 Ed25519 签名校验每个下载文件，
 详见[更新说明](docs/releases.md)。
 
 ## 性能
@@ -123,6 +125,7 @@ Velocity 会自己检查新版本，并用 `SHA256SUMS` 和它的 Ed25519 签名
 
 ```sh
 git clone https://github.com/mini-zoro/velocity
+# 国内用户可使用 CNB 镜像：git clone https://cnb.cool/mini-zoro/velocity.git
 cd velocity
 cargo build --release
 cargo test --workspace

@@ -171,6 +171,7 @@ impl Install {
         fs::write(work.path().join(SIG), &offer.proof.1)?;
         let archive = work.path().join(ZIP);
         client.download(
+            offer.source,
             &offer.asset_url,
             &mut File::create(&archive)?,
             ARCHIVE_LIMIT,
@@ -189,7 +190,7 @@ impl Install {
             // the signed digest before starting it.
             let (url, digest) = offer.installer.as_deref().ok_or_else(unsupported)?;
             let setup = work.path().join(SETUP);
-            client.download(url, &mut File::create(&setup)?, ARCHIVE_LIMIT)?;
+            client.download(offer.source, url, &mut File::create(&setup)?, ARCHIVE_LIMIT)?;
             verify::check_digest(File::open(&setup)?, digest)?;
         }
         Ok(Stage {

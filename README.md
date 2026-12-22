@@ -65,7 +65,9 @@ planned for 1.0.
 
 ## Install
 
-Download the latest build from [GitHub Releases](https://github.com/mini-zoro/velocity/releases/latest).
+Download the latest build from [GitHub Releases](https://github.com/mini-zoro/velocity/releases/latest)
+(or the [CNB mirror](https://cnb.cool/mini-zoro/velocity/-/releases/latest) for faster downloads in
+China).
 
 <details open>
 <summary><b>macOS</b> 14 Sonoma or later, Apple silicon or Intel</summary>
