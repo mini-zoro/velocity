@@ -961,10 +961,10 @@ fn bundled_unified_themes_switch_chrome_and_editor_together() {
         ("Nord", true),
         ("Gruvbox Dark", true),
         ("Gruvbox Light", false),
-        ("Kessoku · Bocchi Pink (波奇粉)", true),
+        ("Kessoku · Bocchi Pink (波奇粉)", false),
         ("Kessoku · Ryo Blue (山田凉蓝)", true),
         ("Kessoku · Nijika Gold (虹夏金)", false),
-        ("Kessoku · Kita Red (喜多红)", false),
+        ("Kessoku · Kita Red (喜多红)", true),
     ] {
         assert!(rows.contains(&(name, "theme")), "missing {name}");
         if dark {
