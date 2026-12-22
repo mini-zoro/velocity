@@ -50,7 +50,7 @@ jobs:
     if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
     needs: sync-git
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Sync GitHub Release and signed assets to CNB
         env:
@@ -110,7 +110,9 @@ jobs:
             exit 1
           fi
 
-          for file in "${files[@]}"; do
+          upload_asset() {
+            local file="$1"
+            local name size resp upload_url verify_url sep stats
             name=$(basename "$file")
             size=$(stat -c%s "$file")
             resp=$(curl --fail-with-body -sSL -X POST "${AUTH[@]}" \
@@ -123,13 +125,20 @@ jobs:
             verify_url=$(jq -r '.verify_url' <<< "$resp")
             if [[ -z "$upload_url" || "$upload_url" == "null" || -z "$verify_url" || "$verify_url" == "null" ]]; then
               echo "::error::Invalid CNB upload URL response for $name: $resp"
-              exit 1
+              return 1
             fi
 
+            # Disable Expect: 100-continue and HTTP/2 flow-control stalls on large cross-region PUTs.
             # Do not send CNB Authorization headers to the pre-signed object storage URL.
-            curl --fail-with-body -sSL -X PUT -T "$file" \
+            stats=$(curl --fail-with-body -sSL --http1.1 \
+              --connect-timeout 30 --speed-limit 10240 --speed-time 60 \
+              --retry 3 --retry-delay 5 --retry-all-errors \
+              -X PUT -T "$file" \
+              -H "Expect:" \
               -H "Content-Type: application/octet-stream" \
-              "$upload_url"
+              -o /dev/null \
+              -w '%{speed_upload} B/s in %{time_total}s' \
+              "$upload_url")
 
             if [[ "$verify_url" != http* ]]; then
               verify_url="https://api.cnb.cool${verify_url}"
@@ -137,5 +146,18 @@ jobs:
             sep="?"
             [[ "$verify_url" == *"?"* ]] && sep="&"
             curl --fail-with-body -sSL -X POST "${AUTH[@]}" "${verify_url}${sep}ttl=0" >/dev/null
-            echo "Synced ${name} (${size} bytes) to CNB release ${TAG}"
+            echo "Synced ${name} (${size} bytes, ${stats}) to CNB release ${TAG}"
+          }
+
+          pids=()
+          for file in "${files[@]}"; do
+            upload_asset "$file" &
+            pids+=("$!")
           done
+          failed=0
+          for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+              failed=1
+            fi
+          done
+          exit "$failed"
