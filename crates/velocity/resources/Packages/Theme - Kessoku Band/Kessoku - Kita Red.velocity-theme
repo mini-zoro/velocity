@@ -1,40 +1,39 @@
 {
   "name": "Kessoku · Kita Red (喜多红)",
   "author": "Kessoku Band Fan Theme Pack (Bocchi the Rock!)",
-  "appearance": "light",
+  "appearance": "dark",
   "variables": {
-    "bg": "#fff6f8",
-    "surface": "#ffe0e6",
-    "overlay": "#fffafc",
-    "inset": "#ffffff",
-    "fg": "#2e121a",
-    "muted": "#6e3c49",
-    "accent": "#e6193f",
-    "blue": "#005cc4",
-    "teal": "#006e67",
-    "green": "#067546",
-    "amber": "#a84a00",
-    "violet": "#961088",
-    "rose": "#c91438",
-    "red": "#c41230",
-    "line": "#f5bcc9",
-    "editor_line": "#ffe0e8",
-    "selection": "#ffb8ca",
-    "guide": "#f7ced8",
-    "border": "#eba2b5",
-    "shadow": "#4d0a1a24",
-    "selected": "#ffc9d7",
-    "selected_focus": "#ffa8bf",
-    "focus": "#e0163b",
+    "bg": "#260909",
+    "surface": "#1a0505",
+    "overlay": "#381010",
+    "inset": "#120303",
+    "fg": "#fff2f2",
+    "muted": "#d69898",
+    "accent": "#ff3b3b",
+    "blue": "#5cb3ff",
+    "teal": "#45e6c8",
+    "green": "#63eb8b",
+    "amber": "#ffd15c",
+    "violet": "#d1a3ff",
+    "rose": "#ff7088",
+    "red": "#ff4d4d",
+    "line": "#100202",
+    "editor_line": "#421212",
+    "selection": "#7a1b1b",
+    "guide": "#451616",
+    "border": "#872929",
+    "shadow": "#000000b8",
+    "selected": "#5c1414",
+    "selected_focus": "#801c1c",
+    "focus": "#e02424",
     "on_focus": "#ffffff",
-    "ring": "color(var(focus) a(0.50))",
-    "card_line": "#e6193f40",
-    "card_shadow": "#4d0a1a2e",
-    "popup_shadow": "#4d0a1a38",
-    "wash": "#000000",
-    "divider": "#eba2b5",
-    "tab_rule": "#f2b8c7",
-    "find_bg": "#ffd666"
+    "ring": "color(var(focus) a(0.55))",
+    "card_line": "#ff3b3b55",
+    "card_shadow": "#00000080",
+    "popup_shadow": "#000000b8",
+    "wash": "#ffffff",
+    "divider": "#662020",
+    "tab_rule": "#662020"
   },
   "ui": {
     "rules": [
@@ -44,7 +43,7 @@
         "layer0.opacity": 1.0,
         "layer1.texture": "Theme - Kessoku Band/kita-bg.png",
         "layer1.tint": "#ffffff",
-        "layer1.opacity": 0.14,
+        "layer1.opacity": 0.16,
         "layer1.inner_margin": [
           0,
           0,
@@ -152,49 +151,49 @@
       "line_highlight": "color(var(editor_line) alpha(0.55))",
       "selection": "color(var(selection) alpha(0.80))",
       "inactive_selection": "color(var(selection) alpha(0.45))",
-      "caret": "#e6193f",
-      "accent": "#e6193f",
-      "brackets_foreground": "#e6193f",
-      "find_highlight": "#ffd666",
-      "find_highlight_foreground": "#2e121a",
-      "bracket_contents_foreground": "#067546",
-      "tags_foreground": "#c91438"
+      "caret": "var(accent)",
+      "accent": "var(accent)",
+      "brackets_foreground": "#ff4d4d",
+      "find_highlight": "#ffd15c",
+      "find_highlight_foreground": "#1a0505",
+      "bracket_contents_foreground": "#63eb8b",
+      "tags_foreground": "#ff4d4d"
     },
     "rules": [
       {
         "name": "Kita Keywords",
         "scope": "keyword, storage",
-        "foreground": "#c91438"
+        "foreground": "#ff4d4d"
       },
       {
         "name": "Kita Functions",
         "scope": "entity.name.function, variable.function, support.function",
-        "foreground": "#005cc4"
+        "foreground": "#5cb3ff"
       },
       {
         "name": "Kita Types",
         "scope": "entity.name.class, entity.name.struct, entity.name.enum, entity.name.trait, entity.name.type, support.type, support.class",
-        "foreground": "#a84a00"
+        "foreground": "#ffd15c"
       },
       {
         "name": "Kita Strings",
         "scope": "string",
-        "foreground": "#067546"
+        "foreground": "#63eb8b"
       },
       {
         "name": "Kita Constants & Numbers",
         "scope": "constant, variable.other.constant",
-        "foreground": "#961088"
+        "foreground": "#ff9f5a"
       },
       {
         "name": "Kita Parameters",
         "scope": "variable.parameter, constant.language, variable.language",
-        "foreground": "#b51b49"
+        "foreground": "#d1a3ff"
       },
       {
         "name": "Kita Tags & Headings",
         "scope": "entity.name.tag, markup.heading",
-        "foreground": "#c91438",
+        "foreground": "#ff4d4d",
         "font_style": "bold"
       }
     ]

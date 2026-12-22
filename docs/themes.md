@@ -14,8 +14,8 @@ Velocity ships with 15 cohesive themes (8 dark, 7 light):
 | Catppuccin Latte | Light | Soft warm light palette (MIT) |
 | Gruvbox Dark | Dark | Warm retro dark palette (MIT) |
 | Gruvbox Light | Light | Warm paper retro light palette (MIT) |
-| Kessoku · Bocchi Pink (波奇粉) | Dark | Bocchi the Rock! Hitori Gotoh palette & artwork |
-| Kessoku · Kita Red (喜多红) | Light | Bocchi the Rock! Ikuyo Kita palette & artwork |
+| Kessoku · Bocchi Pink (波奇粉) | Light | Bocchi the Rock! Hitori Gotoh palette & artwork |
+| Kessoku · Kita Red (喜多红) | Dark | Bocchi the Rock! Ikuyo Kita palette & artwork |
 | Kessoku · Nijika Gold (虹夏金) | Light | Bocchi the Rock! Nijika Ijichi palette & artwork |
 | Kessoku · Ryo Blue (山田凉蓝) | Dark | Bocchi the Rock! Ryo Yamada palette & artwork |
 | Nord | Dark | Arctic blue-grey dark palette (MIT) |
