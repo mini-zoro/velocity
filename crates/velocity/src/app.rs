@@ -116,6 +116,27 @@ fn image_open_as(name: &str) -> crate::open_requests::OpenAs {
         crate::open_requests::OpenAs::Text
     }
 }
+fn sheet_open_as_action(
+    workspace: &Workspace,
+    index: usize,
+    image_shown: bool,
+) -> Option<crate::open_requests::OpenAs> {
+    use crate::open_requests::OpenAs;
+    if image_shown {
+        return workspace
+            .can_open_as(index, OpenAs::Text)
+            .then_some(OpenAs::Text);
+    }
+    let tab = &workspace.tabs[index];
+    let hex_image_toggle = tab.editor.binary.is_some()
+        && (tab.open_as() == Some(OpenAs::Text)
+            || (tab
+                .path
+                .as_deref()
+                .is_some_and(crate::image_decode::known_extension)
+                && !tab.image_failed));
+    (hex_image_toggle && workspace.can_open_as(index, OpenAs::Image)).then_some(OpenAs::Image)
+}
 enum CommandStates {
     Single(CommandState),
     Multiple(Vec<CommandState>),
@@ -258,6 +279,7 @@ pub struct App {
     visible_view_keys: Vec<(u64, u64, u64, usize)>,
     visible_view_scratch: Vec<(u64, u64, u64, usize)>,
     tab_close_hits: Vec<(u64, Rect)>,
+    open_as_hits: Vec<(u64, crate::open_requests::OpenAs, Rect)>,
     /// Where the last click selected a tab: revealing that tab may slide the strip under the
     /// pointer, and the second click of a double click still means the same tab.
     tab_click: Option<(Point, u64)>,
@@ -266,9 +288,10 @@ pub struct App {
     /// The last image status message ("W × H" or the decode failure note): it describes the
     /// document it was shown for and goes away with it.
     image_status: Option<String>,
-    /// Pointer-hovered tab close button and tab-bar button, for their theme hover states.
+    /// Pointer-hovered tab close button, tab-bar button, and image/hex toggle button.
     hovered_close: Option<u64>,
     hovered_tab_button: Option<(usize, &'static str)>,
+    hovered_open_as: Option<u64>,
     /// Per group, the focused sheet whose tab was last scrolled into view.
     revealed_tabs: Vec<Option<u64>>,
     dragging_splitter: Option<vel_ui::workbench::Splitter>,
@@ -547,12 +570,14 @@ impl App {
             visible_view_keys: Vec::new(),
             visible_view_scratch: Vec::new(),
             tab_close_hits: Vec::new(),
+            open_as_hits: Vec::new(),
             tab_click: None,
             tab_rename: None,
             ime_owner: None,
             image_status: None,
             hovered_close: None,
             hovered_tab_button: None,
+            hovered_open_as: None,
             revealed_tabs: Vec::new(),
             print_jobs: Default::default(),
             dragging_splitter: None,
@@ -4904,6 +4929,7 @@ impl App {
         }
         self.tab_button_hits.clear();
         self.tab_close_hits.clear();
+        self.open_as_hits.clear();
         self.workspace
             .themes
             .ui
@@ -5140,7 +5166,20 @@ impl App {
                         self.inactive_image_decodes.remove(sheet);
                     }
                 }
+                let open_as_action = sheet_open_as_action(
+                    &self.workspace,
+                    index,
+                    view.image_preview.image().is_some(),
+                );
+                view.open_as_action = open_as_action;
+                view.open_as_hovered =
+                    open_as_action.is_some() && self.hovered_open_as == Some(*sheet);
                 let mut part = view.scene(&self.workspace.tabs[index].editor);
+                if let (Some(mode), Some(mut hit)) = (open_as_action, view.open_as_button_rect()) {
+                    hit.x += rect.x;
+                    hit.y += rect.y;
+                    self.open_as_hits.push((*sheet, mode, hit));
+                }
                 theme_animating |= self.workspace.themes.ui.borrow().animating();
                 exact &= view.exact(&self.workspace.tabs[index].editor)
                     && self.workspace.tabs[index].loading.is_none();

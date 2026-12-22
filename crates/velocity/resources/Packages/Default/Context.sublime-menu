@@ -56,5 +56,16 @@
     "caption": "Reveal in Explorer",
     "command": "reveal_in_finder",
     "platform": "Windows"
+  },
+  {
+    "caption": "-"
+  },
+  {
+    "caption": "Open as Image",
+    "command": "open_as_image"
+  },
+  {
+    "caption": "Open as Text",
+    "command": "open_as_text"
   }
 ]

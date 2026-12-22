@@ -3,6 +3,7 @@ use super::*;
 use vel_platform::accessibility::{Id, Node, Preferences, Region, Request, Role, TextArea, Tree};
 const EDITOR: Id = 100;
 const TABS: Id = 101;
+const OPEN_AS_BUTTON: Id = 1 << 44;
 const COMPLETIONS: Id = 1 << 46;
 const OTHER_EDITOR: Id = 1 << 45;
 
@@ -204,6 +205,27 @@ impl App {
                     ));
                 }
                 tree.nodes.push(node);
+            }
+            for &(sheet, mode, frame) in &self.open_as_hits {
+                let mut button = Node::new(
+                    OPEN_AS_BUTTON + sheet,
+                    None,
+                    Role::Button,
+                    tr.tr(match mode {
+                        crate::open_requests::OpenAs::Text => "Open as Text",
+                        crate::open_requests::OpenAs::Image => "Open as Image",
+                    }),
+                    frame,
+                );
+                button.region = Some(Region::Editor);
+                button.activation = Some((
+                    Point {
+                        x: frame.x + frame.width / 2.,
+                        y: frame.y + frame.height / 2.,
+                    },
+                    false,
+                ));
+                tree.nodes.push(button);
             }
         }
         let panels = self.panels.accessibility(&self.workspace, include_text);
