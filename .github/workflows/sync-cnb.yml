@@ -1,0 +1,105 @@
+name: Sync to CNB
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '可选：手动同步指定 GitHub Release（例如 v0.1.14）'
+        required: false
+        type: string
+
+concurrency:
+  group: sync-cnb-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-git:
+    name: Mirror Git repo to CNB
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Push main and tags to CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: ${{ vars.CNB_REPO }}
+        run: |
+          git remote add cnb "https://cnb:${CNB_TOKEN}@cnb.cool/${CNB_REPO}.git"
+          git push cnb refs/heads/main:refs/heads/main --force
+          git push cnb --tags --force
+
+  sync-release:
+    name: Mirror Release assets to CNB
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    needs: sync-git
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Sync GitHub Release and assets to CNB
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: ${{ vars.CNB_REPO }}
+          TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: |
+          set -euo pipefail
+          API="https://api.cnb.cool/${CNB_REPO}/-/releases"
+          AUTH=(-H "Authorization: Bearer ${CNB_TOKEN}")
+
+          # 1. 获取 GitHub Release 信息并下载全部发布文件（含 SHA256SUMS 与 SHA256SUMS.sig）
+          gh release view "$TAG" --json name,body,isPrerelease,isDraft > gh_release.json
+          mkdir -p dist
+          gh release download "$TAG" -D dist
+
+          # 2. 在 CNB 查询或创建对应的 Release（设置为 latest）
+          release_id=$(curl -sS "${AUTH[@]}" "${API}/tags/${TAG}" | jq -r '.id // empty')
+          if [[ -z "$release_id" ]]; then
+            payload=$(jq -n \
+              --arg tag "$TAG" \
+              --arg name "$(jq -r '.name' gh_release.json)" \
+              --arg body "$(jq -r '.body' gh_release.json)" \
+              --argjson pre "$(jq '.isPrerelease' gh_release.json)" \
+              '{
+                tag_name: $tag,
+                target_commitish: $tag,
+                name: $name,
+                body: $body,
+                draft: false,
+                prerelease: $pre,
+                make_latest: (if $pre then "false" else "true" end)
+              }')
+            release_id=$(curl -fsSL -X POST "${AUTH[@]}" \
+              -H "Content-Type: application/json" \
+              -d "$payload" "$API" | jq -r '.id')
+          fi
+
+          # 3. 逐个上传附件（三步：申请预签名 URL -> PUT 文件 -> 确认上传，ttl=0 表示永久保留）
+          for file in dist/*; do
+            name=$(basename "$file")
+            size=$(stat -c%s "$file")
+            resp=$(curl -fsSL -X POST "${AUTH[@]}" \
+              -H "Content-Type: application/json" \
+              -d "$(jq -n --arg name "$name" --argjson size "$size" \
+                '{asset_name: $name, size: $size, overwrite: true, ttl: 0}')" \
+              "${API}/${release_id}/asset-upload-url")
+
+            upload_url=$(jq -r '.upload_url' <<< "$resp")
+            verify_url=$(jq -r '.verify_url' <<< "$resp")
+
+            # 注意：PUT 到 COS 预签名地址时不要带 CNB Authorization 头
+            curl -fsSL -X PUT -T "$file" -H "Content-Type: application/octet-stream" "$upload_url"
+
+            # 确认附件入库（ttl=0 永久保留）
+            if [[ "$verify_url" != http* ]]; then
+              verify_url="https://api.cnb.cool${verify_url}"
+            fi
+            curl -fsSL -X POST "${AUTH[@]}" "${verify_url}?ttl=0" >/dev/null
+            echo "Uploaded $name ($size bytes)"
+          done
