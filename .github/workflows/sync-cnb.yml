@@ -68,7 +68,7 @@ jobs:
           fi
 
           API="https://api.cnb.cool/${CNB_REPO}/-/releases"
-          AUTH=(-H "Authorization: Bearer ${CNB_TOKEN}")
+          AUTH=(-H "Authorization: Bearer ${CNB_TOKEN}" -H "Accept: application/vnd.cnb.api+json")
 
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
             --json name,body,isPrerelease,isDraft > gh_release.json
@@ -101,7 +101,7 @@ jobs:
                 prerelease: $pre,
                 make_latest: (if $pre then "false" else "true" end)
               }')
-            release_id=$(curl -fsSL -X POST "${AUTH[@]}" \
+            release_id=$(curl --fail-with-body -sSL -X POST "${AUTH[@]}" \
               -H "Content-Type: application/json" \
               -d "$payload" "$API" | jq -r '.id')
           fi
@@ -113,7 +113,7 @@ jobs:
           for file in "${files[@]}"; do
             name=$(basename "$file")
             size=$(stat -c%s "$file")
-            resp=$(curl -fsSL -X POST "${AUTH[@]}" \
+            resp=$(curl --fail-with-body -sSL -X POST "${AUTH[@]}" \
               -H "Content-Type: application/json" \
               -d "$(jq -n --arg name "$name" --argjson size "$size" \
                 '{asset_name: $name, size: $size, overwrite: true, ttl: 0}')" \
@@ -127,7 +127,7 @@ jobs:
             fi
 
             # Do not send CNB Authorization headers to the pre-signed object storage URL.
-            curl -fsSL -X PUT -T "$file" \
+            curl --fail-with-body -sSL -X PUT -T "$file" \
               -H "Content-Type: application/octet-stream" \
               "$upload_url"
 
@@ -136,6 +136,6 @@ jobs:
             fi
             sep="?"
             [[ "$verify_url" == *"?"* ]] && sep="&"
-            curl -fsSL -X POST "${AUTH[@]}" "${verify_url}${sep}ttl=0" >/dev/null
+            curl --fail-with-body -sSL -X POST "${AUTH[@]}" "${verify_url}${sep}ttl=0" >/dev/null
             echo "Synced ${name} (${size} bytes) to CNB release ${TAG}"
           done
