@@ -127,6 +127,7 @@ use vel_platform::{Platform, WindowOptions};
 use vel_text::Text;
 
 fn main() {
+    Platform::configure_process_allocator();
     let mut args = std::env::args_os().skip(1);
     let argument = args.next();
     if argument.as_deref() == Some(std::ffi::OsStr::new(vel_update::HELPER)) {

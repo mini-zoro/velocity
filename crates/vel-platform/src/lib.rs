@@ -708,6 +708,14 @@ pub fn show_standalone_alert(title: &str, detail: &str, buttons: &[&str]) -> boo
     windows::standalone_alert(title, detail, buttons)
 }
 impl Platform {
+    /// Applies early process-wide allocator tuning before worker threads spawn.
+    /// On Linux glibc this bounds per-thread malloc arenas so background workers
+    /// do not retain un-trimmable heap arenas.
+    pub fn configure_process_allocator() {
+        #[cfg(target_os = "linux")]
+        memory_guard::linux::configure_allocator();
+    }
+
     /// Sets the native watchdog's bounded event log for this interactive process.
     #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     pub fn set_memory_guard_log_path(path: std::path::PathBuf) {

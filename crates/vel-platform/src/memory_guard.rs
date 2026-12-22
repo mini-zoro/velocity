@@ -44,20 +44,20 @@ fn append_log(path: &Path, entry: &str) -> std::io::Result<()> {
     file.write_all(entry.as_bytes())
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(any(windows, target_os = "linux")), test))]
 const GIB: u64 = 1 << 30;
 /// macOS returns large blocks with allocator relief and keeps the looser
-/// ceiling. On Windows nothing gives freed pages back until an explicit trim,
-/// so the watchdog engages at a low target ceiling instead of waiting for
-/// hundreds of megabytes of private commit.
-#[cfg(windows)]
+/// ceiling. On Windows and Linux freed pages can stay retained in the process
+/// heap or per-thread arenas until an explicit trim, so the watchdog engages
+/// at a low target ceiling instead of waiting for a gigabyte of footprint.
+#[cfg(any(windows, target_os = "linux"))]
 const BASE_CEILING: u64 = 96 * 1024 * 1024;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 const BASE_CEILING: u64 = GIB;
 const QUIET: Duration = Duration::from_millis(750);
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 const BACKGROUND: Duration = Duration::from_secs(30);
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 const BACKGROUND: Duration = Duration::from_secs(60);
 const SAMPLE: Duration = Duration::from_secs(30);
 const COOLDOWN: Duration = Duration::from_secs(5 * 60);

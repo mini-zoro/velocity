@@ -81,6 +81,18 @@ pub(crate) fn footprint() -> Option<u64> {
     parse_status_footprint(&status)
 }
 
+pub(crate) fn configure_allocator() {
+    #[cfg(target_env = "gnu")]
+    {
+        // SAFETY: `mallopt` sets glibc's process-wide arena cap early in startup
+        // before worker threads allocate per-thread arenas that `malloc_trim(0)`
+        // cannot reclaim. Returning 0 is harmless if glibc ignores the hint.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+    }
+}
+
 pub(crate) fn release_heap_pages() {
     #[cfg(target_env = "gnu")]
     {
