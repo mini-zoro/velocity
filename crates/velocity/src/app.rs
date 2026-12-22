@@ -647,7 +647,7 @@ impl App {
         // first-frame scene behind pages that Windows will not return on its
         // own; the deferred release compacts the heap and trims the working
         // set once the window is on screen and input is quiet.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         vel_platform::memory_pressure::request_startup_release();
         w.request_frame_at(Instant::now());
         Ok(())
@@ -2233,7 +2233,7 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         install_application_rows(&mut entries, tr);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         crate::windows_menu::arrange(&mut entries, tr, &self.workspace.keymap);
         prune_empty_menus(&mut entries);
         entries
@@ -2244,8 +2244,8 @@ impl App {
         self.build_application_menu()
     }
     fn install_native_menu(&mut self, window: &WindowHandle, focus_changed: bool) {
-        if cfg!(windows) && self.settings_window {
-            // A utility window on Windows has no menu bar; it is also left out of the
+        if cfg!(any(windows, target_os = "linux")) && self.settings_window {
+            // A utility window on Windows/Linux has no menu bar; it is also left out of the
             // editor-window cycle, which only counts windows with menus.
             if !self.menu_owner {
                 window.set_menu(&[]);
@@ -2260,7 +2260,7 @@ impl App {
         // such as Close Window or Close File to a window other than the one in front.
         let focused = window.is_focused();
         let install = menu_install_wanted(focused, rebuild, focus_changed, self.menu_owner);
-        if install || (cfg!(windows) && (rebuild || focus_changed)) {
+        if install || (cfg!(any(windows, target_os = "linux")) && (rebuild || focus_changed)) {
             window.set_menu(&self.menu_cache.as_ref().expect("installed menu").1);
         }
         self.menu_owner = focused;
@@ -3567,7 +3567,7 @@ impl App {
             if let Some(w) = window {
                 #[cfg(target_os = "macos")]
                 self.font_choices(w.font_families());
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 {
                     let _ = w;
                     self.font_choices(vel_platform::fonts::font_families());
@@ -4036,6 +4036,14 @@ impl App {
                         .arg(url)
                         .spawn()
                         .map_err(|e| e.to_string())?;
+                    #[cfg(target_os = "linux")]
+                    std::process::Command::new("xdg-open")
+                        .arg(url)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .map_err(|e| e.to_string())?;
                 }
             }
             "minihtml_navigate" => {
@@ -4169,6 +4177,27 @@ impl App {
             "exit" => w.request_app_quit(),
             #[cfg(windows)]
             "next_window" | "prev_window" => w.cycle_editor_window(name == "next_window"),
+            #[cfg(target_os = "linux")]
+            "next_window" | "prev_window" => {
+                let handles: Vec<_> = self
+                    .sessions
+                    .borrow()
+                    .handles
+                    .iter()
+                    .filter(|(_, handle)| !handle.is_closed())
+                    .map(|(&id, handle)| (id, handle.clone()))
+                    .collect();
+                if handles.len() > 1
+                    && let Some(pos) = handles.iter().position(|(id, _)| *id == self.session_id)
+                {
+                    let next = if name == "next_window" {
+                        (pos + 1) % handles.len()
+                    } else {
+                        (pos + handles.len() - 1) % handles.len()
+                    };
+                    handles[next].1.focus();
+                }
+            }
             "open_recent_folder" => {
                 self.open_native_window_request(
                     w,
@@ -6294,7 +6323,7 @@ impl AppHandler for App {
             .metrics
             .enable_native()?;
         self.view.reveal(self.workspace.editor());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let cache_dir = self
                 .workspace
@@ -7271,7 +7300,7 @@ impl AppHandler for App {
             {
                 self.startup_presented.get_or_insert_with(Instant::now);
                 self.record(w, times, ctx.received)?;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 {
                     // The renderer can report present return, not scanout.
                     // Start IPC, load services and editing without waiting for
@@ -7658,6 +7687,8 @@ fn native_menu(
             return !matches!(item.platform.as_deref(), Some("OSX" | "!Windows" | "Linux"));
             #[cfg(target_os = "macos")]
             return !matches!(item.platform.as_deref(), Some("!OSX" | "Windows" | "Linux"));
+            #[cfg(not(any(target_os = "macos", windows)))]
+            return !matches!(item.platform.as_deref(), Some("OSX" | "Windows" | "!Linux"));
         })
         .map(|item| {
             let caption = if let Some(caption) = app.menu_caption(&item.id) {
@@ -7677,17 +7708,19 @@ fn native_menu(
                 }
             });
             // AppKit cannot dispatch a sequence as a key equivalent.
-            let shortcut_hint =
-                if (cfg!(windows) || item.id == "side_bar_visibility") && shortcut.is_none() {
-                    item.command.as_ref().and_then(|command| {
-                        keymap.menu_sequence_hint(&vel_config::keymap::Invocation {
-                            command: command.clone(),
-                            args: item.args.clone(),
-                        })
+            let shortcut_hint = if (cfg!(any(windows, target_os = "linux"))
+                || item.id == "side_bar_visibility")
+                && shortcut.is_none()
+            {
+                item.command.as_ref().and_then(|command| {
+                    keymap.menu_sequence_hint(&vel_config::keymap::Invocation {
+                        command: command.clone(),
+                        args: item.args.clone(),
                     })
-                } else {
-                    None
-                };
+                })
+            } else {
+                None
+            };
             let children = if item.id == "macros" {
                 macros
                     .iter()

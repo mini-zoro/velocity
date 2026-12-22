@@ -4,13 +4,13 @@ use std::{borrow::Cow, fmt, ops::Deref};
 use vel_i18n::Translator;
 
 fn quick_footer(text: Cow<'static, str>) -> Cow<'static, str> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     return text
         .replace("⌘↩ / ⌃↩", "Ctrl+Enter")
         .replace('↩', "Enter")
         .replace('⎋', "Esc")
         .into();
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     text
 }
 

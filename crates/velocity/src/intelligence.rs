@@ -1479,7 +1479,7 @@ pub fn status_text_localized(
     output
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, all(target_os = "linux", not(test))))]
 #[derive(Debug)]
 pub struct StatusWindow {
     source: Arc<Mutex<StatusSource>>,
@@ -1488,7 +1488,7 @@ pub struct StatusWindow {
     fonts: Option<vel_render::font::Fonts>,
     scroll: f64,
 }
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, all(target_os = "linux", not(test))))]
 impl StatusWindow {
     pub fn new(source: Arc<Mutex<StatusSource>>, owner: vel_platform::WindowHandle) -> Self {
         Self {
@@ -1504,12 +1504,12 @@ impl StatusWindow {
         w.request_frame();
     }
 }
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, all(target_os = "linux", not(test))))]
 impl vel_platform::AppHandler for StatusWindow {
     fn on_start(&mut self, w: &vel_platform::WindowHandle) -> Result<(), String> {
         self.fonts = Some(vel_render::font::Fonts::load()?);
         let cache = std::env::temp_dir().join("velocity-index-status-renderer");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let renderer = vel_render::Renderer::new(w.clone(), false, &cache, |_| {})?;
         #[cfg(windows)]
         let renderer = {
@@ -1566,7 +1566,7 @@ impl vel_platform::AppHandler for StatusWindow {
         }
     }
     fn on_frame(&mut self, ctx: &mut vel_platform::FrameContext<'_>) -> Result<(), String> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if let Some(fonts) = &mut self.fonts {
             fonts.poll_fallbacks();
         }

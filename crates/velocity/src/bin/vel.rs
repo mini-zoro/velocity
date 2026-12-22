@@ -39,7 +39,25 @@ fn main() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn main() {
+    use std::os::unix::process::CommandExt;
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("vel: could not resolve current executable: {error}");
+            std::process::exit(1);
+        }
+    };
+    let velocity = exe.with_file_name("velocity");
+    let error = std::process::Command::new(&velocity)
+        .args(std::env::args_os().skip(1))
+        .exec();
+    eprintln!("vel: could not execute {}: {error}", velocity.display());
+    std::process::exit(1);
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn main() {
     eprintln!("vel.exe is the Windows console client. On macOS use velocity.");
     std::process::exit(1);

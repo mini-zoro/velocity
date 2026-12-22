@@ -103,13 +103,24 @@ impl App {
                 }
             }
             _ => {
-                arguments.extend([
-                    "-b".into(),
-                    "com.apple.Terminal".into(),
-                    "--".into(),
-                    directory.as_os_str().to_owned(),
-                ]);
-                "/usr/bin/open".into()
+                #[cfg(target_os = "macos")]
+                {
+                    arguments.extend([
+                        "-b".into(),
+                        "com.apple.Terminal".into(),
+                        "--".into(),
+                        directory.as_os_str().to_owned(),
+                    ]);
+                    "/usr/bin/open".into()
+                }
+                #[cfg(windows)]
+                {
+                    "cmd.exe".into()
+                }
+                #[cfg(not(any(target_os = "macos", windows)))]
+                {
+                    default_linux_terminal()
+                }
             }
         };
         Ok(Launch {
@@ -118,4 +129,34 @@ impl App {
             arguments,
         })
     }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn default_linux_terminal() -> OsString {
+    use std::os::unix::fs::PermissionsExt;
+    const CANDIDATES: &[&str] = &[
+        "x-terminal-emulator",
+        "ptyxis",
+        "kgx",
+        "gnome-terminal",
+        "konsole",
+        "xfce4-terminal",
+        "alacritty",
+        "kitty",
+        "foot",
+        "wezterm",
+        "xterm",
+    ];
+    if let Some(paths) = std::env::var_os("PATH") {
+        for candidate in CANDIDATES {
+            if std::env::split_paths(&paths).any(|dir| {
+                dir.join(candidate)
+                    .metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            }) {
+                return (*candidate).into();
+            }
+        }
+    }
+    "x-terminal-emulator".into()
 }

@@ -956,9 +956,9 @@ pub fn apply_trashed(
         .folders
         .iter()
         .filter(|folder| {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             return crate::context_menu::path_was_deleted(&folder.path, paths);
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux")))]
             paths.iter().any(|path| folder.path.starts_with(path))
         })
         .map(|folder| folder.path.clone())

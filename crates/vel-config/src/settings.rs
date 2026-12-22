@@ -352,7 +352,14 @@ impl Default for EditorSettings {
             // Build 4142 made this configurable; retain Velocity's underscore delimiter.
             // https://www.sublimetext.com/download
             sub_word_separators: "_".into(),
-            font_face: if cfg!(windows) { "Consolas" } else { "Menlo" }.into(),
+            font_face: if cfg!(windows) {
+                "Consolas"
+            } else if cfg!(target_os = "macos") {
+                "Menlo"
+            } else {
+                "Monospace"
+            }
+            .into(),
             font_size: 13.,
             line_numbers: true,
             gutter: true,

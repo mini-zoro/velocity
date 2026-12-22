@@ -489,8 +489,13 @@ impl Resources {
                     1 + r.tier as u8
                 },
                 package,
-                r.path
-                    .contains(if cfg!(windows) { "(Windows)" } else { "(OSX)" }),
+                r.path.contains(if cfg!(windows) {
+                    "(Windows)"
+                } else if cfg!(target_os = "macos") {
+                    "(OSX)"
+                } else {
+                    "(Linux)"
+                }),
                 &r.path,
             )
         });

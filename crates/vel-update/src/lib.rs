@@ -16,21 +16,33 @@ pub const HELPER: &str = "--apply-update";
 pub enum Platform {
     Mac,
     Windows,
+    Linux,
+    LinuxArm64,
 }
 
 impl Platform {
     pub const fn current() -> Self {
         if cfg!(windows) {
             Self::Windows
-        } else {
+        } else if cfg!(target_os = "macos") {
             Self::Mac
+        } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            Self::LinuxArm64
+        } else {
+            Self::Linux
         }
+    }
+
+    pub const fn supports_auto_replace(self) -> bool {
+        matches!(self, Self::Mac | Self::Windows)
     }
 
     fn asset(self, version: &semver::Version) -> String {
         let suffix = match self {
             Self::Mac => "universal.app.zip",
             Self::Windows => "windows-x64.zip",
+            Self::Linux => "linux-x86_64.tar.gz",
+            Self::LinuxArm64 => "linux-aarch64.tar.gz",
         };
         format!("Velocity-{version}-{suffix}")
     }
