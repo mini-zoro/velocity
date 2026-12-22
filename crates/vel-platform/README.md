@@ -1,8 +1,8 @@
 # vel-platform
 
-Native AppKit platform layer for Velocity (Apache-2.0). Requires macOS 14+;
-non-macOS builds expose the coordinate/input API and an unsupported-platform stub.
-No winit, raw-window-handle window creation, renderer dependency or vel-buffer dependency.
+Native macOS (AppKit), Windows (Win32), and Linux (Wayland/X11 via `winit` 0.30)
+platform layer for Velocity (Apache-2.0). Other targets expose the coordinate/input
+API and an unsupported-platform stub. No renderer dependency or vel-buffer dependency.
 
 `Platform::run(app)` / `run_with_options` own NSApplication, a retained delegate,
 NSWindow, a layer-hosting NSView, and an observed CAMetalLayer. WindowHandle clones
@@ -171,3 +171,63 @@ Focused verification: `cargo test --locked -p vel-platform --lib`,
 `RUSTDOCFLAGS='-D warnings' cargo doc --locked -p vel-platform --no-deps`.
 Native behavior and performance need verification on a real Mac; unit tests create no
 native windows, menus, or Metal resources.
+
+## Linux backend (Wayland and X11)
+
+The Linux backend (`src/linux.rs` and `src/linux/*.rs`) targets `x86_64` and `aarch64`
+desktops over both Wayland and X11 through `winit` 0.30 (`wayland`, `wayland-dlopen`,
+`x11`, `rwh_06`) and aligns its window lifecycle, input, and menu semantics with the
+Windows backend:
+
+- **Startup, pacing, and multi-window lifecycle**: Windows are created hidden, run
+  `on_start` and `FrameReason::StartupPrepare` offscreen, then map/show and present
+  `StartupPresent`. Refresh-paced `request_frame`, `request_frame_at`, and
+  `set_animating` coalesce deadlines via `ControlFlow::WaitUntil` at the monitor's
+  reported refresh rate (60 Hz fallback). Closing the last window calls
+  `AppHandler::on_retire_window` to drop its `wgpu::Surface` before destroying the
+  native window, then retains the handler as a windowless template polling `on_idle`
+  every 100 ms for IPC/reopen requests (`new_window` / `set_window_factory`).
+- **Surface ownership**: `WindowHandle` exposes a cycle-free `SurfaceWindow`
+  implementing `raw-window-handle` 0.6 (`HasWindowHandle` + `HasDisplayHandle`) and an
+  event-loop `DisplayConnection` (`OwnedDisplayHandle`). `vel-render` enables `wgpu`
+  30.0.2 `vulkan` + `gles` backends (allowing Mesa `lavapipe` software rendering) and
+  drops `wgpu::Surface` strictly before `SurfaceWindow`.
+- **Keyboard and IME**: Physical Left/Right `Ctrl` maps to logical Command (`1 << 20`)
+  so `Ctrl+Click` adds carets rather than triggering a secondary click, `AltGr` routes
+  to printable text, and physical `Super` maps to keyboard bit `1 << 18`. `winit`
+  `WindowEvent::Ime` (`Enabled`, UTF-8 byte-indexed `Preedit`, `Commit`, `Disabled`)
+  converts preedit selections to UTF-16 `Utf16Range`, maps empty `Preedit` to
+  `TextInput::Discard` ahead of `Commit`, and updates candidate geometry via
+  `Window::set_ime_cursor_area`.
+- **Self-drawn menus**: Reuses `menu_view` and `menu_skin` to render a theme-matched
+  menu bar (toggled with bare `Alt`, `F10`, or `Alt+<mnemonic>`) and cascading
+  dropdown/context popups (`show_context_menu` / `cancel_context_menu`) using `swash`
+  onto borderless `softbuffer` popup windows.
+- **Fonts, shell, and metrics**: `src/fonts/linux.rs` discovers system and fontconfig
+  faces via `fontdb` + `swash` (with locale-ordered CJK and color-emoji fallback,
+  mapping only read-only system font roots and copying replaceable user font files).
+  Clipboard plain text and HTML (`RichClipboard`) use `arboard` with a persistent UI
+  thread connection; file/folder/save/alert dialogs use `rfd` (`gtk3` / portal);
+  `trash_file` implements the FreeDesktop.org Trash 1.0 specification without an
+  `unlink` fallback; `reveal_file` / `show_directory` / `open_local_html` use D-Bus
+  `org.freedesktop.FileManager1` with `xdg-open` fallback; process birth, RSS, CPU
+  times, memory footprint, and system memory pressure read `/proc` and `getrusage`.
+
+### Known Linux desktop limitations
+
+- **Wayland window decorations (CSD vs SSD)**: Server-side decorations (`xdg-decoration`)
+  are requested and work natively on X11, KDE Plasma (KWin), Sway, and wlroots
+  compositors. Wayland compositors that refuse SSD (notably GNOME Mutter) display the
+  window without a client-side title bar because `wayland-csd-adwaita` is intentionally
+  omitted to avoid pulling in a heavyweight CSD toolkit.
+- **Wayland global coordinates and floating drag images**: Core Wayland (`xdg-shell`)
+  does not expose global top-level window coordinates (`outer_position` /
+  `set_outer_position`) or arbitrary floating cursor windows. `restore_frame`,
+  `position_content_point`, `screen_window_at`, and X11 `override_redirect` popup
+  placement operate in full desktop coordinates on X11/XWayland, while native Wayland
+  falls back to compositor placement and omits floating tab-drag preview images.
+- **Real-desktop verification**: Container tests exercise key/IME models, font
+  discovery/CJK fallback, FreeDesktop Trash, `/proc` metrics, menu geometry/painting,
+  and headless `lavapipe` Vulkan rendering; live Wayland/X11 sessions are still
+  required to verify Fcitx5/IBus candidate windows, clipboard ownership handoff,
+  multi-monitor fractional scaling, and portal dialogs.

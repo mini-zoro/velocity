@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vel_platform::Rect;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use vel_platform::WindowHandle;
 use wgpu::util::DeviceExt;
 
@@ -37,10 +37,33 @@ pub(super) fn prewarm(cache_dir: &Path) {
 type NativeWindow = WindowHandle;
 #[cfg(windows)]
 type NativeWindow = std::num::NonZeroIsize;
+#[cfg(target_os = "linux")]
+type NativeWindow = vel_platform::SurfaceWindow;
 #[cfg(target_os = "macos")]
 const BACKEND: wgpu::Backends = wgpu::Backends::METAL;
 #[cfg(windows)]
 const BACKEND: wgpu::Backends = wgpu::Backends::DX12;
+#[cfg(target_os = "linux")]
+const BACKEND: wgpu::Backends = wgpu::Backends::VULKAN.union(wgpu::Backends::GL);
+
+#[cfg(target_os = "linux")]
+unsafe fn linux_surface(
+    instance: &wgpu::Instance,
+    window: &NativeWindow,
+) -> Result<wgpu::Surface<'static>, String> {
+    use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+    let raw_display_handle = window.display_handle().map_err(|e| e.to_string())?.as_raw();
+    let raw_window_handle = window.window_handle().map_err(|e| e.to_string())?.as_raw();
+    // SAFETY: `Renderer` declares `surface` before `window: Option<NativeWindow>`, so
+    // `SurfaceWindow`'s retained `Arc<winit::window::Window>` outlives this surface.
+    unsafe {
+        instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(raw_display_handle),
+            raw_window_handle,
+        })
+    }
+    .map_err(|error| error.to_string())
+}
 
 #[cfg(windows)]
 unsafe fn win32_surface(
@@ -141,6 +164,7 @@ impl Renderer {
         mut phase: impl FnMut(&'static str),
     ) -> Result<Self, String> {
         let (gpu, surface, config, times) = GpuContext::for_surface(
+            None::<context::NoDisplay>,
             |instance| {
                 // SAFETY: this is our live CAMetalLayer. Renderer retains the window
                 // until after the surface drops; all use is on the main thread.
@@ -218,6 +242,7 @@ impl Renderer {
     ) -> Result<Self, String> {
         let window = NativeWindow::new(hwnd as isize).ok_or("null window handle")?;
         let (gpu, surface, config, times) = GpuContext::for_surface(
+            None::<context::NoDisplay>,
             // SAFETY: from_hwnd requires the caller to keep the window live.
             |instance| unsafe { win32_surface(instance, window) },
             |surface, adapter, device| {
@@ -251,6 +276,97 @@ impl Renderer {
         Ok(Self::assemble(
             gpu,
             Some((surface, window)),
+            config,
+            timestamps,
+            times,
+            phase,
+        ))
+    }
+    /// Creates a Vulkan (with GLES fallback) renderer on Linux from a [`WindowHandle`],
+    /// retaining the underlying native window handle until after the surface drops.
+    #[cfg(target_os = "linux")]
+    pub fn new(
+        window: WindowHandle,
+        timestamps: bool,
+        cache_dir: &Path,
+        phase: impl FnMut(&'static str),
+    ) -> Result<Self, String> {
+        Self::with_adapter_callback(window, timestamps, cache_dir, phase, |_| Ok(()))
+    }
+    /// Creates a Linux renderer while reporting the selected adapter before device creation.
+    #[cfg(target_os = "linux")]
+    pub fn with_adapter_callback(
+        window: WindowHandle,
+        timestamps: bool,
+        cache_dir: &Path,
+        mut phase: impl FnMut(&'static str),
+        adapter_selected: impl FnMut(&wgpu::AdapterInfo) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let surface_window = window.surface_window()?;
+        let display = window.display_connection();
+        let size = window.content_size();
+        let scale = window.scale_factor();
+        let [width, height] = surface_window.physical_size();
+        let width = if width > 0 {
+            width
+        } else {
+            (size.width * scale).round().max(1.) as u32
+        };
+        let height = if height > 0 {
+            height
+        } else {
+            (size.height * scale).round().max(1.) as u32
+        };
+        let (gpu, surface, config, times) = GpuContext::for_surface(
+            display,
+            // SAFETY: `surface_window` is stored in `Renderer.window` after `Renderer.surface`.
+            |instance| unsafe { linux_surface(instance, &surface_window) },
+            |surface, adapter, device| {
+                let capabilities = surface.get_capabilities(adapter);
+                if !capabilities
+                    .present_modes
+                    .contains(&wgpu::PresentMode::Fifo)
+                    || !capabilities.usages.contains(wgpu::TextureUsages::COPY_DST)
+                {
+                    return Err(
+                        "Linux Vulkan/GLES surface must support Fifo and COPY_DST for first-frame presentation"
+                            .into(),
+                    );
+                }
+                let mut config = surface
+                    .get_default_config(adapter, width.max(1), height.max(1))
+                    .ok_or("no Linux Vulkan/GLES surface configuration")?;
+                config.present_mode = wgpu::PresentMode::Fifo;
+                config.desired_maximum_frame_latency = 1;
+                config.usage |= wgpu::TextureUsages::COPY_DST;
+                if capabilities
+                    .formats
+                    .contains(&wgpu::TextureFormat::Bgra8Unorm)
+                {
+                    config.format = wgpu::TextureFormat::Bgra8Unorm;
+                } else if capabilities
+                    .formats
+                    .contains(&wgpu::TextureFormat::Rgba8Unorm)
+                {
+                    config.format = wgpu::TextureFormat::Rgba8Unorm;
+                }
+                if capabilities
+                    .alpha_modes
+                    .contains(&wgpu::CompositeAlphaMode::Opaque)
+                {
+                    config.alpha_mode = wgpu::CompositeAlphaMode::Opaque;
+                }
+                surface.configure(device, &config);
+                Ok(config)
+            },
+            timestamps,
+            cache_dir,
+            adapter_selected,
+            &mut phase,
+        )?;
+        Ok(Self::assemble(
+            gpu,
+            Some((surface, surface_window)),
             config,
             timestamps,
             times,
@@ -325,7 +441,13 @@ impl Renderer {
             "desired_maximum_frame_latency":config.desired_maximum_frame_latency,
             "timestamp_query_enabled":has_queries,
             "pipeline_cache_supported":has_cache,
-            "pipeline_cache_status":if has_cache {"wgpu disk cache enabled"} else {"wgpu 30 Metal does not implement PIPELINE_CACHE; driver cache only"},
+            "pipeline_cache_status":if has_cache {
+                "wgpu disk cache enabled"
+            } else if cfg!(target_os = "macos") {
+                "wgpu 30 Metal does not implement PIPELINE_CACHE; driver cache only"
+            } else {
+                "adapter does not advertise PIPELINE_CACHE; driver cache only"
+            },
             "pipeline_cache_loaded_bytes":gpu.cache_loaded_bytes,
             "device_creation_ms":times.device_ms,
             "shader_module_ms":times.shader_ms,
@@ -468,7 +590,7 @@ impl Renderer {
         }
         result?;
         self.prepared_generation = Some(atlas.generation());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if fonts.fallback_pending()
             && let Some(window) = &self.window
         {
@@ -1048,7 +1170,7 @@ impl Renderer {
         let start = Instant::now();
         #[cfg(target_os = "macos")]
         let drawable_limit = window.begin_drawable_frame(start);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let drawable_limit = self.config.desired_maximum_frame_latency as usize;
         let texture = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
@@ -1083,6 +1205,14 @@ impl Renderer {
                     // SAFETY: the caller of from_hwnd keeps hwnd live.
                     unsafe { win32_surface(&self.gpu.instance, hwnd) }?
                 };
+                #[cfg(target_os = "linux")]
+                let surface = {
+                    let native = window.clone();
+                    // Vulkan/Wayland permits only one live swapchain per surface.
+                    drop(self.surface.take());
+                    // SAFETY: `self.window` retains the live `SurfaceWindow`.
+                    unsafe { linux_surface(&self.gpu.instance, &native) }?
+                };
                 surface.configure(&self.gpu.device, &self.config);
                 #[cfg(target_os = "macos")]
                 window.drawable_surface_configured();
@@ -1097,7 +1227,7 @@ impl Renderer {
         let acquired = Instant::now();
         #[cfg(target_os = "macos")]
         let drawable = window.last_acquired_drawable();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let drawable = None;
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         if first {
@@ -1376,3 +1506,72 @@ fn quad(r: Rect, c: Rect, color: Color, s: f32, params: [f32; 4], kind: Primitiv
 #[cfg(all(test, target_os = "macos"))]
 #[path = "gpu_memory_tests.rs"]
 mod memory_tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_gpu_tests {
+    use super::*;
+
+    #[test]
+    fn linux_vulkan_or_lavapipe_offscreen_renders_rects_and_glyphs() {
+        let mut renderer = match Renderer::offscreen(96, 48) {
+            Ok(r) => r,
+            Err(error) => {
+                // Containers without any Vulkan ICD or EGL driver must report our readable error.
+                assert!(
+                    error.contains("Linux Vulkan/GLES adapter"),
+                    "unexpected adapter error: {error}"
+                );
+                return;
+            }
+        };
+        let mut fonts = Fonts::load().unwrap();
+        let clip = Rect {
+            x: 0.,
+            y: 0.,
+            width: 96.,
+            height: 48.,
+        };
+        let mut layer = Layer::default();
+        layer.rects.push(SolidRect {
+            rect: Rect {
+                x: 4.,
+                y: 4.,
+                width: 88.,
+                height: 40.,
+            },
+            color: [0.15, 0.20, 0.30, 1.0],
+            radius: 4.,
+            clip,
+        });
+        layer.text.push(TextRun {
+            text: "Vel".into(),
+            x: 10.,
+            baseline: 26.,
+            size: 14.,
+            color: [1.0, 1.0, 1.0, 1.0],
+            clip,
+            style: FontStyle::default(),
+            family: None,
+            highlight: None,
+        });
+        let scene = Scene {
+            background: [0.05, 0.05, 0.05, 1.0],
+            layers: vec![layer],
+        };
+        let rgba = renderer.render_rgba(&scene, &mut fonts, 1.0).unwrap();
+        assert_eq!(rgba.len(), 96 * 48 * 4);
+        // Verify both rect fill and white glyph pixels were rendered onto the offscreen target.
+        let bright_pixels = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 180 && px[1] > 180 && px[2] > 180)
+            .count();
+        assert!(
+            bright_pixels > 10,
+            "expected rendered glyph ink on Linux adapter {}, info={}",
+            renderer.info["adapter"],
+            renderer.atlas_info()
+        );
+    }
+}

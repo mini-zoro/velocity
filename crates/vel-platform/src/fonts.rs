@@ -1,5 +1,9 @@
 //! CoreText fallback selection behind a device-free interface.
 use std::{collections::HashMap, path::PathBuf};
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{font_families, font_named, font_style};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -195,7 +199,17 @@ fn map_system_font(canonical: &std::path::Path) -> Option<memmap2::Mmap> {
     // FontFiles retains the mapping for every borrowed table.
     unsafe { memmap2::MmapOptions::new().map(&file) }.ok()
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn map_system_font(canonical: &std::path::Path) -> Option<memmap2::Mmap> {
+    if !linux::is_system_font_path(canonical) {
+        return None;
+    }
+    let file = std::fs::File::open(canonical).ok()?;
+    // SAFETY: Files under system-owned read-only Linux font directories are not
+    // truncated in place by unprivileged editor processes; user directories stay Owned.
+    unsafe { memmap2::MmapOptions::new().map(&file) }.ok()
+}
+#[cfg(not(any(windows, target_os = "linux")))]
 fn map_system_font(_: &std::path::Path) -> Option<memmap2::Mmap> {
     None
 }
@@ -293,6 +307,8 @@ impl FontFallback for SystemFontFallback {
         system_face(
             if cfg!(windows) {
                 "Segoe UI Emoji"
+            } else if cfg!(target_os = "linux") {
+                "emoji"
             } else {
                 "AppleColorEmoji"
             },
@@ -364,7 +380,9 @@ fn system_face(primary: &str, text: &str) -> Option<FontDescriptor> {
     }
     #[cfg(windows)]
     return windows::fallback(primary, text);
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    return linux::fallback(primary, text);
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     {
         let _ = (primary, text);
         None
