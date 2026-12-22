@@ -4,10 +4,10 @@
 mod annotation_commands;
 mod annotations;
 // The legacy in-App test modules have AppKit/macOS-specific fixtures. Windows
-// exercises the production binary via its separate headless integration tests.
+// and Linux exercise the production binary via separate headless tests.
 #[cfg(test)]
 mod alloc_count;
-#[cfg(any(target_os = "macos", all(windows, not(test))))]
+#[cfg(any(target_os = "macos", all(any(windows, target_os = "linux"), not(test))))]
 mod app;
 mod bench;
 mod binary;
@@ -33,7 +33,7 @@ static ALLOCATOR: alloc_count::Counting = alloc_count::Counting;
 #[global_allocator]
 static ALLOCATOR: vel_platform::allocator::EditorAllocator =
     vel_platform::allocator::EditorAllocator;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod field_chrome;
 mod git_history;
 mod git_ui;
@@ -356,9 +356,9 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
     let gui_process = inherited.is_some() || update_ticket.is_some() || update_recovered;
     #[cfg(windows)]
     let gui_process = true;
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     let launch_services = !gui_process && options.launched_by_launch_services(parent_pid());
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     let launch_services = false;
     // https://www.sublimetext.com/docs/safe_mode.html
     #[cfg(target_os = "macos")]
@@ -641,11 +641,11 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
             return headless(&reporter, text, options.carets);
         }
         let done = Arc::new(AtomicBool::new(false));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if options.mode != Mode::Interactive {
             return Err("native presentation measurements require macOS".into());
         }
-        #[cfg(any(target_os = "macos", all(windows, not(test))))]
+        #[cfg(any(target_os = "macos", all(any(windows, target_os = "linux"), not(test))))]
         {
             let mut phases =
                 report::StartupPhases::new(entered, interactive_setup && reporter.is_enabled());
@@ -729,7 +729,7 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
             // exposes every adapter before choosing one. Preparing it on a
             // worker overlaps the configuration load and window setup; the
             // first renderer takes the result in `GpuContext::for_surface`.
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             vel_render::prewarm_renderer(&workspace_data.as_ref().map_or_else(
                 || std::env::temp_dir().join("velocity-renderer-cache"),
                 |data| data.join("Cache/Renderer"),
@@ -906,6 +906,7 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
             if app.accept_startup_requests() {
                 window.title = app.window_title();
             }
+            #[cfg(any(target_os = "macos", windows))]
             if options.mode == Mode::Interactive
                 && let Some(path) = report::memory_guard_log_path()
             {
@@ -916,7 +917,7 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
                 done.store(true, Ordering::Release);
             }
         }
-        #[cfg(not(any(target_os = "macos", all(windows, not(test)))))]
+        #[cfg(not(any(target_os = "macos", all(any(windows, target_os = "linux"), not(test)))))]
         {
             let _ = (&clock, &text, &workspace_data);
             Platform::run_with_options(WindowOptions::default(), Unsupported)?;
@@ -934,16 +935,10 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
     }
     result
 }
+#[cfg(target_os = "macos")]
 fn parent_pid() -> u32 {
-    #[cfg(unix)]
-    {
-        // SAFETY: getppid has no arguments, borrowed pointers, or other preconditions.
-        unsafe { libc::getppid() as u32 }
-    }
-    #[cfg(not(unix))]
-    {
-        0
-    }
+    // SAFETY: getppid has no arguments, borrowed pointers, or other preconditions.
+    unsafe { libc::getppid() as u32 }
 }
 fn load(path: Option<&Path>, limit: usize) -> Result<(Text, String), String> {
     if let Some(path) = path {
@@ -1040,9 +1035,9 @@ fn type_through_keymap(editor: &mut editor::Editor, text: &str) -> Result<(), St
     }
     Ok(())
 }
-#[cfg(not(any(target_os = "macos", all(windows, not(test)))))]
+#[cfg(not(any(target_os = "macos", all(any(windows, target_os = "linux"), not(test)))))]
 struct Unsupported;
-#[cfg(not(any(target_os = "macos", all(windows, not(test)))))]
+#[cfg(not(any(target_os = "macos", all(any(windows, target_os = "linux"), not(test)))))]
 impl vel_platform::AppHandler for Unsupported {
     fn on_frame(&mut self, _: &mut vel_platform::FrameContext<'_>) -> Result<(), String> {
         unreachable!()

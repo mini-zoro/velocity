@@ -1,0 +1,22 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Velocity
+GenericName=Text Editor
+GenericName[zh_CN]=文本编辑器
+Comment=Native, Sublime-compatible text and code editor
+Comment[zh_CN]=高性能原生代码与文本编辑器
+Exec=velocity %F
+Icon=velocity
+Terminal=false
+Categories=Utility;TextEditor;Development;IDE;
+MimeType=text/plain;text/markdown;text/x-rust;text/x-python;text/x-csrc;text/x-chdr;text/x-c++src;text/x-c++hdr;text/x-java;text/x-go;text/x-shellscript;text/x-makefile;text/x-cmake;text/x-diff;text/x-log;text/css;text/html;text/xml;text/csv;text/tab-separated-values;application/json;application/toml;application/x-yaml;application/xml;application/javascript;application/typescript;application/x-sh;inode/directory;
+StartupNotify=true
+StartupWMClass=velocity
+Keywords=Text;Editor;Code;Development;Sublime;Velocity;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Name[zh_CN]=新建窗口
+Exec=velocity --new-window

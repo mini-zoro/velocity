@@ -52,9 +52,15 @@ pub(crate) fn enqueue<T: Send + 'static>(
 
 pub fn bundle_resources() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let contents = exe.parent()?.parent()?;
-    let resources = contents.join("Resources");
-    (contents.file_name()? == "Contents" && resources.is_dir()).then_some(resources)
+    let bin_dir = exe.parent()?;
+    if let Some(contents) = bin_dir.parent() {
+        let resources = contents.join("Resources");
+        if contents.file_name() == Some(std::ffi::OsStr::new("Contents")) && resources.is_dir() {
+            return Some(resources);
+        }
+    }
+    let portable = bin_dir.join("Resources");
+    (portable.join("build-info.json").is_file() && portable.is_dir()).then_some(portable)
 }
 #[cfg(unix)]
 fn bundle_for_exe(exe: &Path) -> Result<PathBuf, String> {
@@ -87,7 +93,7 @@ pub fn extend_commands(
     settings: &Settings,
 ) {
     for (caption, command) in [
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
         ("Install Command Line Tool…", "install_cli"),
         ("Open Crash Reports", "open_crash_reports"),
         ("Package: Install from File…", "package_install_file"),
@@ -137,10 +143,18 @@ impl CrashStartup {
     }
 
     pub fn install() -> Result<Self, String> {
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
             let home = std::env::var_os("HOME").ok_or("home directory unavailable")?;
             Self::for_home(Path::new(&home))
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            Self::install_config(vel_crash::Config {
+                directory: linux_logs().ok_or("HOME and VELOCITY_LOG_DIR unavailable")?,
+                version: env!("CARGO_PKG_VERSION").into(),
+                log_capacity: 100,
+            })
         }
         #[cfg(windows)]
         Self::install_config(vel_crash::Config {
@@ -168,6 +182,14 @@ fn windows_logs() -> Option<std::path::PathBuf> {
         .filter(|p| !p.is_empty())
         .map(Into::into)
         .or_else(|| vel_config::paths::windows_log_dir(std::env::var_os("LOCALAPPDATA").as_deref()))
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_logs() -> Option<std::path::PathBuf> {
+    vel_config::paths::linux_log_dir(
+        std::env::var_os("VELOCITY_LOG_DIR").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 #[derive(Debug)]
 enum Reply {
@@ -214,7 +236,9 @@ impl Actions {
                     .or_else(|| {
                         #[cfg(windows)]
                         return windows_logs();
-                        #[cfg(not(windows))]
+                        #[cfg(all(unix, not(target_os = "macos")))]
+                        return linux_logs();
+                        #[cfg(target_os = "macos")]
                         std::env::var_os("HOME")
                             .map(|h| PathBuf::from(h).join("Library/Logs/Velocity"))
                     })
@@ -514,8 +538,10 @@ fn directory_writable(path: &Path) -> bool {
 fn open_folder(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     let program = "explorer.exe";
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let program = "/usr/bin/open";
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let program = "xdg-open";
     std::process::Command::new(program)
         .arg(path)
         .spawn()

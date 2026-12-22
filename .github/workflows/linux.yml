@@ -1,0 +1,86 @@
+name: Linux
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  scope:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/ci-scope.yml
+
+  build:
+    name: build / test (Linux ${{ matrix.arch }})
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake git ca-certificates \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
+            libxcursor-dev libxrandr-dev libxi-dev libxinerama-dev libxfixes-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-xkb-dev \
+            libgtk-3-dev libfontconfig1-dev libfreetype-dev libdbus-1-dev \
+            libvulkan-dev mesa-vulkan-drivers libgl1-mesa-dev libegl1-mesa-dev \
+            xvfb fonts-dejavu-core fonts-noto-cjk fonts-noto-color-emoji
+      - name: Install pinned toolchain
+        run: |
+          channel=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --target "${{ matrix.target }}"
+          rustup default "$channel"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+      - name: Build (all crates, keep going to list every error)
+        id: build
+        run: cargo build --workspace --locked --release --keep-going
+      - name: Clippy (all targets)
+        if: success() || failure()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test (headless under Xvfb)
+        if: success() || failure()
+        run: xvfb-run -a -s "-screen 0 1280x800x24" cargo test --workspace --locked --release --no-fail-fast
+      - name: Memory soak
+        if: success() || failure()
+        run: xvfb-run -a -s "-screen 0 1280x800x24" cargo test -p velocity --bin velocity --locked --release -- --ignored --test-threads=1 memory_soak
+      - name: Package and validate
+        # Packages whenever the release build succeeded, so a test failure still produces the tarball.
+        if: (success() || failure()) && steps.build.outcome == 'success'
+        id: package
+        run: ./scripts/package-linux.sh --arch "${{ matrix.arch }}" --skip-build target/linux-artifacts
+      - uses: actions/upload-artifact@v7
+        if: (success() || failure()) && steps.package.outcome == 'success'
+        with:
+          name: velocity-linux-${{ matrix.arch }}
+          path: |
+            target/linux-artifacts/Velocity-*-linux-${{ matrix.arch }}.tar.gz
+            target/linux-artifacts/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14

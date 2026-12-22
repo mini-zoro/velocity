@@ -109,7 +109,7 @@ impl App {
                 let families = match window {
                     #[cfg(target_os = "macos")]
                     Some(window) => window.font_families(),
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     Some(_) => vel_platform::fonts::font_families(),
                     _ => Vec::new(),
                 };

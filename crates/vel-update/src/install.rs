@@ -103,6 +103,12 @@ fn unsupported() -> Error {
 
 impl Install {
     pub fn detect(exe: &Path, platform: Platform, current: &str) -> Result<Self> {
+        if !platform.supports_auto_replace() {
+            return Err(Error::new(
+                Reason::ManualInstall,
+                "Linux updates are installed manually from the release page",
+            ));
+        }
         let exe = exe.canonicalize()?;
         let base = exe.parent().ok_or_else(unsupported)?;
         let target = match platform {
@@ -111,6 +117,7 @@ impl Install {
                 .and_then(Path::parent)
                 .ok_or_else(unsupported)?,
             Platform::Windows => base,
+            Platform::Linux | Platform::LinuxArm64 => return Err(unsupported()),
         };
         if executable(target, platform) != exe
             || (platform == Platform::Mac
@@ -236,7 +243,7 @@ impl Stage {
 fn root(platform: Platform) -> &'static str {
     match platform {
         Platform::Mac => "Velocity.app",
-        Platform::Windows => "Velocity",
+        Platform::Windows | Platform::Linux | Platform::LinuxArm64 => "Velocity",
     }
 }
 
@@ -244,6 +251,7 @@ fn executable(path: &Path, platform: Platform) -> PathBuf {
     path.join(match platform {
         Platform::Mac => "Contents/MacOS/velocity",
         Platform::Windows => "velocity.exe",
+        Platform::Linux | Platform::LinuxArm64 => "velocity",
     })
 }
 
@@ -251,6 +259,7 @@ fn validate_target(path: &Path, platform: Platform, version: &Version) -> Result
     match platform {
         Platform::Mac => validate_bundle(path, version).map(|()| Layout::Bundle),
         Platform::Windows => validate_windows(path, version, true),
+        Platform::Linux | Platform::LinuxArm64 => Err(unsupported()),
     }
 }
 
@@ -660,6 +669,9 @@ pub fn apply_update(args: impl IntoIterator<Item = OsString>) -> Result<()> {
     }
     let updates = updates_dir(&data)?;
     let platform = Platform::current();
+    if !platform.supports_auto_replace() {
+        return Err(unsupported());
+    }
     if work.parent() != Some(updates.join(next.to_string()).as_path())
         || !work
             .file_name()
