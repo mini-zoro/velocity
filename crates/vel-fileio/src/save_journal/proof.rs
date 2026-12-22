@@ -360,7 +360,11 @@ impl<'a> Revision<'a> {
 /// `through` bounds the range changed relative to the rollback image.
 pub(super) enum Overwrite {
     Original,
-    Interrupted { through: u64 },
+    Interrupted {
+        // Read by the macOS-only inode-preserving rollback.
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        through: u64,
+    },
     Foreign,
 }
 

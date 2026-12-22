@@ -324,7 +324,7 @@ fn default_output_path_with_xdg(
 ) -> Result<PathBuf, String> {
     Ok(log_directory(log_dir, xdg_cache, home)?.join(format!("interactive-{run_id}-{pid}.jsonl")))
 }
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub fn memory_guard_log_path() -> Option<PathBuf> {
     let dir = std::env::var_os("VELOCITY_LOG_DIR");
     let home = std::env::var_os(if cfg!(windows) {

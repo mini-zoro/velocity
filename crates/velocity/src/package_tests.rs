@@ -224,7 +224,7 @@ fn explicit_index_command_and_ignored_bundled_grammar_filter_are_consistent() {
             .palette
             .iter()
             .any(|p| p.invocation.command == "install_cli"),
-        cfg!(unix),
+        cfg!(target_os = "macos"),
     );
     assert!(
         fresh

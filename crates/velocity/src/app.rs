@@ -6251,7 +6251,7 @@ impl AppHandler for App {
             .then(|| Box::new(windowless::Controller::new(&self)) as Box<dyn AppHandler>)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn on_retire_window(&mut self) {
         self.renderer = None;
         self.fonts = None;

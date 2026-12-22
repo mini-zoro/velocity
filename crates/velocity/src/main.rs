@@ -103,7 +103,7 @@ mod view;
 mod vintage;
 #[cfg(test)]
 mod vintage_tests;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod windows_menu;
 mod workbench;
 mod workbench_bench;
@@ -906,7 +906,7 @@ fn run(entered: Instant, wall: SystemTime, gui: gui_launch::Startup) -> Result<(
             if app.accept_startup_requests() {
                 window.title = app.window_title();
             }
-            #[cfg(any(target_os = "macos", windows))]
+            #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
             if options.mode == Mode::Interactive
                 && let Some(path) = report::memory_guard_log_path()
             {
