@@ -42,7 +42,7 @@ jobs:
             exit 0
           fi
           git remote add cnb "https://cnb:${CNB_TOKEN}@cnb.cool/${CNB_REPO}.git"
-          git push cnb refs/heads/main:refs/heads/main --force
+          git push cnb refs/remotes/origin/main:refs/heads/main --force
           git push cnb --tags --force
 
   sync-release:
