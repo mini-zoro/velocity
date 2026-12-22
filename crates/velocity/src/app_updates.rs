@@ -6,13 +6,25 @@ use crate::{
 use vel_update::Reason;
 
 impl App {
+    pub(super) fn update_source(&self) -> vel_update::UpdateSource {
+        let setting = self.workspace.global_string("update_source", "auto");
+        let prefer_cnb = self
+            .workspace
+            .translations
+            .matched_language()
+            .as_str()
+            .starts_with("zh");
+        vel_update::UpdateSource::from_setting(setting, prefer_cnb)
+    }
+
     pub(super) fn poll_updates(&mut self, window: &WindowHandle) -> bool {
+        let automatic = self.workspace.global_bool("update_check", true);
+        let source = self.update_source();
         let mut sessions = self.sessions.borrow_mut();
         let Some(updates) = sessions.updates.as_mut() else {
             return false;
         };
-        let automatic = self.workspace.global_bool("update_check", true);
-        updates.poll(automatic, Instant::now());
+        updates.poll(automatic, source, Instant::now());
         let restart = updates.take_immediate();
         let changed = self.update_revision != updates.revision;
         self.update_revision = updates.revision;
@@ -254,20 +266,20 @@ impl App {
         if window.is_closed() && name == updates::CHECK {
             self.on_reopen(window);
         }
+        let source = self.update_source();
         let mut notes = None;
         if let Some(updates) = self.sessions.borrow_mut().updates.as_mut() {
             if name == updates::CHECK {
-                updates.check_from(self.session_id);
+                updates.check_from(self.session_id, source);
             } else {
                 match args["action"].as_str().unwrap_or_default() {
                     "restart" => updates.restart_from(self.session_id),
                     "on_quit" => updates.stage(false),
                     "notes" => {
-                        notes =
-                            Some(updates.notice.as_ref().and_then(Notice::offer).map_or_else(
-                                || vel_update::RELEASES.into(),
-                                vel_update::Offer::notes,
-                            ))
+                        notes = Some(updates.notice.as_ref().and_then(Notice::offer).map_or_else(
+                            || source.primary().releases_url().into(),
+                            vel_update::Offer::notes,
+                        ))
                     }
                     "later" => updates.later(),
                     "skip" => updates.skip(),
@@ -324,8 +336,8 @@ fn recovery_text() -> UiText {
 
 fn update_reason(reason: Reason) -> UiText {
     UiText::tr(match reason {
-        Reason::Network => "Could not reach GitHub to check or download the update.",
-        Reason::Release => "GitHub returned invalid Velocity release information.",
+        Reason::Network => "Could not reach the update server to check or download the update.",
+        Reason::Release => "The update server returned invalid Velocity release information.",
         Reason::MissingSignature => "Update blocked: the release signature is missing.",
         Reason::SigningKey => "Update blocked: this build has no update verification key.",
         Reason::Signature => "Update blocked: the release signature could not be verified.",

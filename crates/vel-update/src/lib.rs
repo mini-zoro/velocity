@@ -4,11 +4,12 @@ mod release;
 mod verify;
 
 pub use install::{Install, RECOVERY, STARTUP, Stage, apply_update};
-pub use release::{CHECK_INTERVAL, Client, Offer, Outcome, State};
+pub use release::{CHECK_INTERVAL, Client, Offer, Outcome, Source, State, UpdateSource};
 
 use std::{fmt, io};
 
 pub const RELEASES: &str = "https://github.com/mini-zoro/velocity/releases";
+pub const CNB_RELEASES: &str = "https://cnb.cool/mini-zoro/velocity/-/releases";
 pub const HELPER: &str = "--apply-update";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

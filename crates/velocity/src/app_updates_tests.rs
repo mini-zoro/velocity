@@ -33,7 +33,7 @@ fn pump(app: &App) {
     loop {
         let mut busy = false;
         update(app, |updates| {
-            updates.poll(true, Instant::now());
+            updates.poll(true, vel_update::UpdateSource::default(), Instant::now());
             busy = updates.worker_busy();
         });
         if !busy {
@@ -231,7 +231,7 @@ fn manual_update_completion_and_recovery_have_localized_acknowledgments() {
                 assert_eq!(dialog.title.as_str(), title);
                 assert_eq!(dialog.buttons.len(), 1);
                 if title == "无法检查更新" {
-                    assert!(dialog.detail.contains("无法连接 GitHub"));
+                    assert!(dialog.detail.contains("无法连接更新服务器"));
                 }
                 0
             }),
@@ -250,4 +250,28 @@ fn manual_update_completion_and_recovery_have_localized_acknowledgments() {
         Some(None)
     );
     assert!(present(&app, |_| panic!("repeated recovery dialog")).is_none());
+}
+
+#[test]
+fn update_source_follows_language_in_auto_mode_and_honors_explicit_override() {
+    let data = tempfile::tempdir().unwrap();
+    let mut app = fixture(data.path(), false);
+    assert_eq!(
+        app.update_source(),
+        vel_update::UpdateSource::Auto { prefer_cnb: false }
+    );
+    let zh = app.workspace.translations.resolve("zh-Hans").unwrap();
+    app.workspace.translations.select(zh);
+    assert_eq!(
+        app.update_source(),
+        vel_update::UpdateSource::Auto { prefer_cnb: true }
+    );
+    app.workspace
+        .settings
+        .set(Layer::User, "update_source", json!("github"));
+    assert_eq!(app.update_source(), vel_update::UpdateSource::GitHub);
+    app.workspace
+        .settings
+        .set(Layer::User, "update_source", json!("cnb"));
+    assert_eq!(app.update_source(), vel_update::UpdateSource::Cnb);
 }

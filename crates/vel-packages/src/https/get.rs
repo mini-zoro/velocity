@@ -22,8 +22,20 @@ impl HttpsClient {
         destination: &mut impl Write,
         max_bytes: u64,
     ) -> Result<Response> {
+        self.get_with_accept(url, agent, None, etag, destination, max_bytes)
+    }
+
+    pub fn get_with_accept(
+        &self,
+        url: &str,
+        agent: &str,
+        accept: Option<&str>,
+        etag: Option<&str>,
+        destination: &mut impl Write,
+        max_bytes: u64,
+    ) -> Result<Response> {
         validate_url(url)?;
-        self.get_once(url, "=https", agent, etag, destination, max_bytes)
+        self.get_once(url, "=https", agent, accept, etag, destination, max_bytes)
     }
 
     #[cfg(feature = "test-loopback-http")]
@@ -36,6 +48,20 @@ impl HttpsClient {
         destination: &mut impl Write,
         max_bytes: u64,
     ) -> Result<Response> {
+        self.get_loopback_with_accept(url, agent, None, etag, destination, max_bytes)
+    }
+
+    #[cfg(feature = "test-loopback-http")]
+    #[doc(hidden)]
+    pub fn get_loopback_with_accept(
+        &self,
+        url: &str,
+        agent: &str,
+        accept: Option<&str>,
+        etag: Option<&str>,
+        destination: &mut impl Write,
+        max_bytes: u64,
+    ) -> Result<Response> {
         let (authority, _) = url
             .strip_prefix("http://127.0.0.1:")
             .and_then(|tail| tail.split_once('/'))
@@ -43,14 +69,16 @@ impl HttpsClient {
         authority
             .parse::<u16>()
             .map_err(|_| invalid("invalid test port"))?;
-        self.get_once(url, "=http", agent, etag, destination, max_bytes)
+        self.get_once(url, "=http", agent, accept, etag, destination, max_bytes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_once(
         &self,
         url: &str,
         protocol: &str,
         agent: &str,
+        accept: Option<&str>,
         etag: Option<&str>,
         destination: &mut impl Write,
         max_bytes: u64,
@@ -59,6 +87,7 @@ impl HttpsClient {
             || max_bytes == 0
             || max_bytes == u64::MAX
             || !printable(agent, 128)
+            || accept.is_some_and(|v| !printable(v, 256))
             || etag.is_some_and(|v| !printable(v, 256))
         {
             return Err(invalid("invalid GET options"));
@@ -114,6 +143,9 @@ impl HttpsClient {
         }
         if let Some(ca) = &self.ca_certificate {
             command.arg("--cacert").arg(ca);
+        }
+        if let Some(accept) = accept {
+            command.arg("--header").arg(format!("Accept: {accept}"));
         }
         if let Some(etag) = etag {
             command

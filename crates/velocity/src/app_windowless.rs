@@ -8,6 +8,7 @@ pub(super) struct Controller {
     sessions: std::rc::Rc<std::cell::RefCell<crate::session::Sessions>>,
     closed_id: u64,
     automatic_updates: bool,
+    update_source: vel_update::UpdateSource,
     layout: vel_ui::workbench::Layout,
     dark: bool,
 }
@@ -26,6 +27,7 @@ impl Controller {
             sessions: app.sessions.clone(),
             closed_id: app.session_id,
             automatic_updates: app.workspace.global_bool("update_check", true),
+            update_source: app.update_source(),
             layout: app.workspace.workbench.layout.clone(),
             dark: app.workspace.dark,
         }
@@ -108,7 +110,7 @@ impl AppHandler for Controller {
     }
     fn on_idle(&mut self, window: &WindowHandle) {
         if let Some(update) = self.sessions.borrow_mut().updates.as_mut() {
-            update.poll(self.automatic_updates, Instant::now());
+            update.poll(self.automatic_updates, self.update_source, Instant::now());
             if update.take_immediate() {
                 window.request_app_quit();
             }

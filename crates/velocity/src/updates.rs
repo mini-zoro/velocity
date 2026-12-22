@@ -5,7 +5,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use vel_platform::MenuEntry;
-use vel_update::{CHECK_INTERVAL, Client, Install, Offer, Outcome, Platform, Reason, Stage, State};
+use vel_update::{
+    CHECK_INTERVAL, Client, Install, Offer, Outcome, Platform, Reason, Stage, State, UpdateSource,
+};
 
 pub(crate) const CHECK: &str = "check_for_updates";
 pub(crate) const ACTIONS: &str = "update_actions";
@@ -347,14 +349,14 @@ impl Updates {
         true
     }
 
-    pub fn check_from(&mut self, window: u64) {
+    pub fn check_from(&mut self, window: u64, source: UpdateSource) {
         if !self.user_actions_busy() {
             self.explicit_window = Some(window);
-            self.check(true);
+            self.check(true, source);
         }
     }
 
-    fn check(&mut self, manual: bool) {
+    fn check(&mut self, manual: bool, source: UpdateSource) {
         if self.user_actions_busy() || !manual && self.armed.is_some() {
             return;
         }
@@ -367,6 +369,7 @@ impl Updates {
             let now = SystemTime::now();
             let mut state = State::load(&data);
             let result = Client::new(VERSION, Platform::current())
+                .map(|client| client.with_source(source))
                 .and_then(|client| {
                     if force {
                         client.check_forced(&data, &mut state, now, manual)
@@ -498,7 +501,7 @@ impl Updates {
         }
     }
 
-    pub fn poll(&mut self, automatic: bool, now: Instant) {
+    pub fn poll(&mut self, automatic: bool, source: UpdateSource, now: Instant) {
         if let Some(worker) = &self.worker {
             let reply = worker.try_recv();
             if matches!(reply, Err(TryRecvError::Empty)) {
@@ -567,7 +570,7 @@ impl Updates {
             }
         }
         if automatic && now >= self.next {
-            self.check(false);
+            self.check(false, source);
         }
     }
 
@@ -770,7 +773,7 @@ mod tests {
                 Err(Reason::ManualInstall),
             ))),
         );
-        updates.poll(true, Instant::now());
+        updates.poll(true, UpdateSource::default(), Instant::now());
         let prompt = updates.claim_prompt(ready()).expect("launch prompt");
         updates.finish_prompt(prompt, 1, 1);
 
@@ -779,7 +782,7 @@ mod tests {
             false,
             Ok(Some(Notice::Available(offer, Err(Reason::ManualInstall)))),
         );
-        updates.poll(true, Instant::now());
+        updates.poll(true, UpdateSource::default(), Instant::now());
         assert!(updates.claim_prompt(ready()).is_none());
 
         // A newer release prompts again without a restart.
@@ -788,7 +791,7 @@ mod tests {
             false,
             Ok(Some(Notice::Available(newer, Err(Reason::ManualInstall)))),
         );
-        updates.poll(true, Instant::now());
+        updates.poll(true, UpdateSource::default(), Instant::now());
         let prompt = updates.claim_prompt(ready()).expect("newer version prompt");
         updates.finish_prompt(prompt, 1, 1);
 
@@ -799,7 +802,7 @@ mod tests {
             false,
             Ok(Some(Notice::Available(offer, Err(Reason::ManualInstall)))),
         );
-        next_session.poll(true, Instant::now());
+        next_session.poll(true, UpdateSource::default(), Instant::now());
         assert!(matches!(
             next_session.claim_prompt(ready()),
             Some(Prompt::Available(..))
@@ -811,7 +814,7 @@ mod tests {
         let data = tempfile::tempdir().unwrap();
         let mut updates = Updates::new(data.path().into(), Instant::now(), None, true);
         updates.fixture_checked(false, Err(Reason::Network));
-        updates.poll(true, Instant::now());
+        updates.poll(true, UpdateSource::default(), Instant::now());
         assert!(matches!(updates.notice, Some(Notice::Recovered)));
         let prompt = updates.claim_prompt(ready()).unwrap();
         assert!(matches!(prompt, Prompt::Recovered));

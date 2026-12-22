@@ -1103,7 +1103,7 @@ mod tests {
         conflict(&mut b, &root.join("other.txt"));
         let mut updates = crate::updates::Updates::new(root, Instant::now(), None, false);
         updates.fixture_checked(true, Ok(None));
-        updates.poll(false, Instant::now());
+        updates.poll(false, vel_update::UpdateSource::default(), Instant::now());
         a.sessions.borrow_mut().updates = Some(updates);
         for blocked in [
             PromptContext {
