@@ -268,6 +268,9 @@ impl App {
                 if name != original
                     && let Some(index) = self.workspace.sheet_index(rename.sheet)
                 {
+                    if !name.is_empty() {
+                        self.workspace.promote_empty_tab();
+                    }
                     // Empty returns the tab to its automatic first-line name.
                     self.workspace.tabs[index].suggested_name =
                         (!name.is_empty()).then(|| name.to_owned());

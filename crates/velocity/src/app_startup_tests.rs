@@ -130,7 +130,7 @@ fn first_menu_command_and_palette_query_resolve_normally() {
             0,
         )
         .unwrap();
-        assert_eq!(app.workspace.tabs.len(), 1);
+        assert_eq!(app.workspace.tabs.len(), 2);
         assert!(!app.workspace.is_empty());
         assert_ready(&app);
 

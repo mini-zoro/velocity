@@ -2913,9 +2913,9 @@ fn finish_layout(app: &mut App, name: &str) {
 #[cfg(test)]
 #[test]
 fn empty_window_scenes_in_both_appearances_and_languages() {
-    for (language, folders, open_files) in [
-        ("en", "FOLDERS", "OPEN FILES"),
-        ("zh-Hans", "文件夹", "打开的文件"),
+    for (language, folders, open_files, untitled) in [
+        ("en", "FOLDERS", "OPEN FILES", "Untitled"),
+        ("zh-Hans", "文件夹", "打开的文件", "未命名"),
     ] {
         let fixture = Fixture::create(Some(language), &[]).unwrap();
         for (build, has_folders) in [
@@ -2935,7 +2935,7 @@ fn empty_window_scenes_in_both_appearances_and_languages() {
                 assert_eq!(app.panels.side_visible, has_folders);
                 app.view.reset_caret();
                 let scene = app.scene();
-                assert!(app.tab_hits.is_empty());
+                assert_eq!(app.tab_hits.len(), 1);
                 assert!(app.content.width > 0. && (app.content.x > 0.) == has_folders);
                 let texts: Vec<_> = scene
                     .layers
@@ -2944,6 +2944,10 @@ fn empty_window_scenes_in_both_appearances_and_languages() {
                     .map(|run| run.text.as_str())
                     .collect();
                 assert!(texts.contains(&"1"), "{language} dark={dark}: {texts:?}");
+                assert!(
+                    texts.contains(&untitled),
+                    "{language} dark={dark}: {texts:?}"
+                );
                 assert!(
                     !scene.layers[1].rects.is_empty(),
                     "{language} dark={dark}: the empty editor must paint a caret"

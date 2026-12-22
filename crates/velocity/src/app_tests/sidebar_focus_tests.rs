@@ -163,7 +163,7 @@ fn open_files_defaults_off_and_restores_each_explicit_choice() {
         assert_eq!(a.command_checked(command, "{}"), enabled);
         assert_eq!(
             a.panels.folder_row_base(&a.workspace),
-            if enabled { 3 } else { 1 }
+            if enabled { 4 } else { 1 }
         );
         let (mut window, _) = a.workspace.snapshot().unwrap();
         a.panels.capture_session(&mut window);

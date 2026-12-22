@@ -3616,9 +3616,24 @@ impl Workspace {
     /// Attach the empty window's input adapter when its first edit arrives.
     pub fn materialize_input(&mut self) {
         if self.empty && self.tabs[0].dirty() {
+            self.promote_empty_tab();
+        }
+    }
+    /// Promotes the empty window's visible `untitled` tab into a committed sheet in the
+    /// active group (for example when opening a second blank tab or renaming it in place).
+    pub fn promote_empty_tab(&mut self) {
+        if self.empty {
             self.empty = false;
+            self.tabs[0].needs_detection = false;
+            self.tabs[0].indentation_initialized = true;
             self.workbench.groups[self.workbench.active].add(self.tabs[0].sheet, false);
         }
+    }
+    /// User-invoked New File (`Ctrl+N` / `⌘N`, menu, or tab bar): keep the initial
+    /// `untitled` tab that is already shown on the strip and open a second tab beside it.
+    pub fn command_new_file(&mut self) -> Result<(), String> {
+        self.promote_empty_tab();
+        self.new_file()
     }
     pub fn new_file(&mut self) -> Result<(), String> {
         self.new_text_tab(Text::new())
@@ -4015,6 +4030,7 @@ impl Workspace {
             || (self.tabs.len() == 1
                 && !preview
                 && self.tabs[0].path.is_none()
+                && self.tabs[0].suggested_name.is_none()
                 && !self.tabs[0].find_results
                 && !self.tabs[0].editor.buffer.is_dirty()
                 && self.tabs[0].editor.text.len_bytes() == 0)
