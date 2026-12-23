@@ -11605,7 +11605,7 @@ fn escape_html(text: &str) -> String {
 
 #[path = "panels_a11y.rs"]
 mod accessibility;
-#[cfg(any(target_os = "macos", all(windows, not(test))))]
+#[cfg(any(target_os = "macos", all(any(windows, target_os = "linux"), not(test))))]
 pub(crate) use accessibility::ax_id;
 
 #[cfg(test)]

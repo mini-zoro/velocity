@@ -19,29 +19,33 @@ pub mod image_io;
 mod ime_discard;
 mod input;
 pub mod mouse;
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 mod requests;
 mod services;
 pub use display::{DisplayStatus, display_status};
 pub use services::{
     BrowserOpener, FindPasteboard, NativeFileOperations, RichClipboard, SystemFindPasteboard,
 };
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 mod memory_guard;
 pub mod memory_pressure;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod menu_skin;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 mod menu_view;
 pub mod metrics;
+#[cfg(target_os = "linux")]
+pub use linux::{DisplayConnection, SurfaceWindow, WindowHandle};
 #[cfg(target_os = "macos")]
 pub use macos::WindowHandle;
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 mod stub;
 pub use input::*;
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 pub use stub::WindowHandle;
 #[cfg(windows)]
 mod windows;
@@ -70,7 +74,9 @@ pub fn system_accent_color() -> Option<[f32; 4]> {
     return macos::accent_color();
     #[cfg(windows)]
     return windows::accent_color();
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    return linux::accent_color();
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     None
 }
 
@@ -81,7 +87,9 @@ pub fn system_dark_appearance() -> Option<bool> {
     return macos::system_dark_appearance();
     #[cfg(windows)]
     return windows::system_dark_appearance();
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    return linux::system_dark_appearance();
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     None
 }
 
@@ -271,7 +279,7 @@ pub fn clamp_window_frame(frame: Rect, screens: &[Rect]) -> Option<Rect> {
 
 /// Moves the native frame by the same screen-space delta as its content anchor.
 /// Both points use the same axes and units as the frame, including on AppKit.
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 fn anchored_window_frame(
     frame: Rect,
     current: Point,
@@ -599,9 +607,9 @@ pub trait AppHandler: 'static {
     fn into_windowless(self: Box<Self>) -> Option<Box<dyn AppHandler>> {
         None
     }
-    /// Windows keeps its final handler for reopen and profile requests.
-    /// Release window-only resources before keeping it as a hidden template.
-    #[cfg(windows)]
+    /// Windows and Linux keep their final handler for reopen and profile requests.
+    /// Release window-only resources before keeping it as a windowless template.
+    #[cfg(any(windows, target_os = "linux"))]
     fn on_retire_window(&mut self) {}
     /// Supplies an on-demand accessibility hierarchy; never called by the scene hot path.
     fn accessibility_tree(&self) -> accessibility::Tree {
@@ -701,18 +709,21 @@ pub fn show_standalone_alert(title: &str, detail: &str, buttons: &[&str]) -> boo
 }
 impl Platform {
     /// Sets the native watchdog's bounded event log for this interactive process.
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     pub fn set_memory_guard_log_path(path: std::path::PathBuf) {
         memory_guard::set_log_path(path);
     }
 
-    /// Current process footprint in bytes (physical footprint on macOS, private commit on Windows).
+    /// Current process footprint in bytes (physical footprint on macOS, private commit on Windows,
+    /// anonymous dirty + swap on Linux).
     pub fn memory_footprint() -> Option<u64> {
         #[cfg(target_os = "macos")]
         return metrics::phys_footprint_bytes().ok();
         #[cfg(windows)]
         return memory_guard::windows::footprint();
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(target_os = "linux")]
+        return memory_guard::linux::footprint();
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         None
     }
 
@@ -729,6 +740,8 @@ impl Platform {
             // working set is returned to standby as well.
             memory_guard::windows::trim_working_set();
         }
+        #[cfg(target_os = "linux")]
+        memory_guard::linux::release_heap_pages();
     }
 
     /// True when Option is held at native launch, before window creation.
@@ -761,10 +774,14 @@ impl Platform {
         {
             windows::run(options, Box::new(app))
         }
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(target_os = "linux")]
+        {
+            linux::run(options, Box::new(app))
+        }
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         {
             let _ = (options, app);
-            Err("Velocity's native platform requires macOS 14 or later".into())
+            Err("Velocity's native platform requires macOS 14+, Windows 10+ or Linux".into())
         }
     }
 }

@@ -3,23 +3,23 @@
 pub mod atlas;
 pub mod cache;
 pub mod fold;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub mod font;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod gpu;
 pub mod guides;
 pub mod invisibles;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod native;
 pub mod nine_slice;
 pub mod scene;
 pub mod selection;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub mod snapshot;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod timing;
 pub mod typography;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub use gpu::{FrameTimes, Renderer};
 
 /// Starts creating the first window's GPU device, shader pipeline and pipeline
@@ -33,7 +33,7 @@ pub fn prewarm_renderer(cache_dir: &std::path::Path) {
     #[cfg(not(windows))]
     let _ = cache_dir;
 }
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 pub mod font {
     /// Portable glyph layout record for headless cache tests.
     #[derive(Clone, Copy, Debug)]

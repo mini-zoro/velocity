@@ -204,19 +204,31 @@ impl Reporter {
         let profile = std::env::var_os("LOCALAPPDATA");
         #[cfg(not(windows))]
         let profile = std::env::var_os("HOME");
-        Self::in_directories(
+        Self::in_directories_with_xdg(
             mode,
             path,
             entered,
             std::env::var_os("VELOCITY_LOG_DIR").as_deref(),
+            std::env::var_os("XDG_CACHE_HOME").as_deref(),
             profile.as_deref(),
         )
     }
+    #[cfg(test)]
     fn in_directories(
         mode: Mode,
         path: Option<&Path>,
         entered: Instant,
         log_dir: Option<&OsStr>,
+        home: Option<&OsStr>,
+    ) -> Result<Self, String> {
+        Self::in_directories_with_xdg(mode, path, entered, log_dir, None, home)
+    }
+    fn in_directories_with_xdg(
+        mode: Mode,
+        path: Option<&Path>,
+        entered: Instant,
+        log_dir: Option<&OsStr>,
+        xdg_cache: Option<&OsStr>,
         home: Option<&OsStr>,
     ) -> Result<Self, String> {
         let epoch = SystemTime::now()
@@ -226,7 +238,9 @@ impl Reporter {
         let run_id = epoch.to_string();
         let path = match path {
             Some(path) => path.to_owned(),
-            None => default_output_path(&run_id, std::process::id(), log_dir, home)?,
+            None => {
+                default_output_path_with_xdg(&run_id, std::process::id(), log_dir, xdg_cache, home)?
+            }
         };
         if path.extension().is_none_or(|e| e != "jsonl") {
             return Err("--output must end in .jsonl".into());
@@ -292,15 +306,25 @@ impl Reporter {
     }
 }
 /// Runtime-only destination shared by interactive and automatic measurements.
+#[cfg(test)]
 fn default_output_path(
     run_id: &str,
     pid: u32,
     log_dir: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<PathBuf, String> {
-    Ok(log_directory(log_dir, home)?.join(format!("interactive-{run_id}-{pid}.jsonl")))
+    default_output_path_with_xdg(run_id, pid, log_dir, None, home)
 }
-#[cfg(any(target_os = "macos", windows))]
+fn default_output_path_with_xdg(
+    run_id: &str,
+    pid: u32,
+    log_dir: Option<&OsStr>,
+    xdg_cache: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, String> {
+    Ok(log_directory(log_dir, xdg_cache, home)?.join(format!("interactive-{run_id}-{pid}.jsonl")))
+}
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub fn memory_guard_log_path() -> Option<PathBuf> {
     let dir = std::env::var_os("VELOCITY_LOG_DIR");
     let home = std::env::var_os(if cfg!(windows) {
@@ -308,7 +332,7 @@ pub fn memory_guard_log_path() -> Option<PathBuf> {
     } else {
         "HOME"
     });
-    log_directory(dir.as_deref(), home.as_deref())
+    log_directory(dir.as_deref(), None, home.as_deref())
         .ok()
         .map(|p| p.join("memory-guard.log"))
 }
@@ -328,12 +352,13 @@ pub fn append_diagnostics(name: &str, lines: &[String]) {
 /// Where [`append_diagnostics`] writes, so a message can point the user at it.
 pub fn diagnostics_directory() -> Option<PathBuf> {
     let dir = std::env::var_os("VELOCITY_LOG_DIR");
+    let xdg_cache = std::env::var_os("XDG_CACHE_HOME");
     let home = std::env::var_os(if cfg!(windows) {
         "LOCALAPPDATA"
     } else {
         "HOME"
     });
-    log_directory(dir.as_deref(), home.as_deref()).ok()
+    log_directory(dir.as_deref(), xdg_cache.as_deref(), home.as_deref()).ok()
 }
 
 /// Rotated once past this size, so a diagnostic log never grows without bound.
@@ -367,14 +392,24 @@ fn one_line(message: &str) -> String {
         .take(2000)
         .collect()
 }
-fn log_directory(log_dir: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, String> {
+fn log_directory(
+    log_dir: Option<&OsStr>,
+    xdg_cache: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf, String> {
     #[cfg(windows)]
-    let default = || vel_config::paths::windows_log_dir(home);
-    #[cfg(not(windows))]
     let default = || {
+        let _ = xdg_cache;
+        vel_config::paths::windows_log_dir(home)
+    };
+    #[cfg(target_os = "macos")]
+    let default = || {
+        let _ = xdg_cache;
         home.filter(|p| !p.is_empty())
             .map(|p| Path::new(p).join("Library/Logs/Velocity"))
     };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let default = || vel_config::paths::linux_log_dir(None, xdg_cache, home);
     log_dir
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -394,10 +429,17 @@ fn memory_record(
     rss: Result<u64, String>,
     footprint: Result<u64, String>,
 ) -> Value {
+    let rss_method = if cfg!(windows) {
+        "GetProcessMemoryInfo.WorkingSetSize"
+    } else if cfg!(target_os = "linux") {
+        "/proc/self/statm.resident"
+    } else {
+        "task_info(MACH_TASK_BASIC_INFO).resident_size"
+    };
     json!({
         "kind":"memory", "phase":phase, "details":details,
         "rss_bytes":rss.as_ref().ok(), "rss_error":rss.err(),
-        "method":if cfg!(windows) { "GetProcessMemoryInfo.WorkingSetSize" } else { "task_info(MACH_TASK_BASIC_INFO).resident_size" },
+        "method":rss_method,
         "phys_footprint_bytes":footprint.as_ref().ok(), "phys_footprint_error":footprint.err(),
         "phys_footprint_method":"task_info(TASK_VM_INFO, REV1).phys_footprint"
     })
@@ -482,17 +524,32 @@ mod tests {
             resolve(Some("/tmp/log folder"), Some("/home/build")).unwrap(),
             Path::new("/tmp/log folder/interactive-123456-42.jsonl")
         );
-        assert_eq!(
-            resolve(None, Some("/Users/editor")).unwrap(),
-            Path::new("/Users/editor/Library/Logs/Velocity/interactive-123456-42.jsonl")
-        );
+        #[cfg(target_os = "macos")]
+        let expected_home =
+            Path::new("/Users/editor/Library/Logs/Velocity/interactive-123456-42.jsonl");
+        #[cfg(not(target_os = "macos"))]
+        let expected_home =
+            Path::new("/Users/editor/.cache/velocity/logs/interactive-123456-42.jsonl");
+        assert_eq!(resolve(None, Some("/Users/editor")).unwrap(), expected_home);
         assert_eq!(
             resolve(Some("/tmp/bench"), None).unwrap(),
             Path::new("/tmp/bench/interactive-123456-42.jsonl")
         );
         assert_eq!(
             resolve(Some(""), Some("/Users/editor")).unwrap(),
-            Path::new("/Users/editor/Library/Logs/Velocity/interactive-123456-42.jsonl")
+            expected_home
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            default_output_path_with_xdg(
+                "123456",
+                42,
+                None,
+                Some(OsStr::new("/var/cache/xdg")),
+                Some(OsStr::new("/Users/editor")),
+            )
+            .unwrap(),
+            Path::new("/var/cache/xdg/velocity/logs/interactive-123456-42.jsonl")
         );
         assert!(resolve(None, None).is_err());
     }
