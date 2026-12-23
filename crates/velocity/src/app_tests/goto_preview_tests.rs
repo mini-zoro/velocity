@@ -318,13 +318,17 @@ fn goto_preview_in_a_tabless_folder_window() {
     app.panels
         .add_folder(&mut app.workspace, root.to_owned())
         .unwrap();
+    let initial = app.workspace.tabs[0].sheet;
     app.scene();
-    assert!(app.workspace.is_empty() && app.tab_hits.is_empty());
+    assert!(app.workspace.is_empty());
+    assert_eq!(app.tab_hits.len(), 1);
+    assert_eq!(app.tab_hits[0].0, initial);
 
     goto(&mut app, "target", TARGET);
     let preview = app.workspace.tabs[app.workspace.active].sheet;
     let scene = app.scene();
-    assert!(app.tab_hits.is_empty(), "the preview must not add a tab");
+    assert_eq!(app.tab_hits.len(), 1, "the preview must not add a tab");
+    assert_eq!(app.tab_hits[0].0, initial);
     assert!(app.sheet_bounds.contains_key(&preview));
     assert!(
         scene
@@ -335,7 +339,9 @@ fn goto_preview_in_a_tabless_folder_window() {
     );
     key(&mut app, "escape");
     app.scene();
-    assert!(app.workspace.is_empty() && app.tab_hits.is_empty());
+    assert!(app.workspace.is_empty());
+    assert_eq!(app.tab_hits.len(), 1);
+    assert_eq!(app.tab_hits[0].0, initial);
     assert!(app.workspace.editor().text.is_empty());
 
     goto(&mut app, "target", TARGET);

@@ -1921,7 +1921,7 @@ impl App {
                 .len()
                 > 1;
         }
-        if self.workspace.is_empty() && matches!(name, "close" | "close_file") {
+        if self.workspace.is_empty() && matches!(name, "close" | "close_file" | "close_by_index") {
             return self.should_close_empty_window();
         }
         if let Some(state) = self.context_state(name, args) {
@@ -3774,7 +3774,7 @@ impl App {
             return Ok(());
         }
         if name == "new_file" {
-            return self.workspace.new_file();
+            return self.workspace.command_new_file();
         }
         if name == "reopen_last_file" {
             if self.workspace.reopen_last_file()? {
@@ -4173,7 +4173,7 @@ impl App {
         }
         let active = self.workspace.active;
         match name {
-            "new_file" => self.workspace.new_file()?,
+            "new_file" => self.workspace.command_new_file()?,
             "exit" => w.request_app_quit(),
             #[cfg(windows)]
             "next_window" | "prev_window" => w.cycle_editor_window(name == "next_window"),
@@ -5198,8 +5198,15 @@ impl App {
                     ..group_bounds
                 };
                 let strip_bounds = bar;
+                let empty_tab =
+                    self.workspace.is_empty() && group_index == self.workspace.workbench.active;
+                let empty_sheet = [self.workspace.tabs[0].sheet];
                 let preview = self.tab_preview_order(group_index, &group.sheets);
-                let tabs = preview.as_deref().unwrap_or(&group.sheets);
+                let tabs = match preview.as_deref() {
+                    Some(order) => order,
+                    None if empty_tab => &empty_sheet,
+                    None => &group.sheets,
+                };
                 let mut theme = self.workspace.themes.ui.borrow_mut();
                 let bar_path = [
                     vel_theme::Element::new("window", &[]),
@@ -5300,7 +5307,8 @@ impl App {
                     self.tab_hits.push((*sheet, hit));
                     self.tab_painted.push((*sheet, group_index, rect.x));
                     let paint = &mut chrome;
-                    let selected = group.selected.contains(sheet);
+                    let selected = group.selected.contains(sheet)
+                        || (empty_tab && *sheet == self.workspace.tabs[0].sheet);
                     let mut attrs = [""; 12];
                     let mut n = 0;
                     // The neighbour attributes let a theme drop the divider beside a card:

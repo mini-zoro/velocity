@@ -41,7 +41,12 @@ fn key(app: &mut App, chord: &str) {
 
 fn assert_tabless_editor(app: &mut App) {
     let scene = app.scene();
-    assert!(app.tab_hits.is_empty());
+    let sheet = app.workspace.tabs[0].sheet;
+    let untitled = app.workspace.ui.untitled.clone();
+    assert_eq!(app.tab_hits.len(), 1);
+    assert_eq!(app.tab_hits[0].0, sheet);
+    assert_eq!(app.tab_close_hits.len(), 1);
+    assert_eq!(app.tab_close_hits[0].0, sheet);
     assert!(
         app.workspace
             .workbench
@@ -57,16 +62,24 @@ fn assert_tabless_editor(app: &mut App) {
             .flat_map(|layer| &layer.text)
             .any(|run| run.text == "1")
     );
+    assert!(
+        scene
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.text)
+            .any(|run| run.text == untitled.as_ref())
+    );
     let nodes = app.accessible_tree().nodes;
     assert!(
         nodes
             .iter()
             .any(|n| n.role == Role::TextArea && n.editable && n.frame.width > 0.)
     );
+    assert!(nodes.iter().any(|n| n.role == Role::TabGroup));
     assert!(
-        !nodes
+        nodes
             .iter()
-            .any(|n| matches!(n.role, Role::Tab | Role::TabGroup))
+            .any(|n| n.role == Role::Tab && n.selected && n.label == untitled.as_ref())
     );
 }
 
@@ -181,17 +194,66 @@ fn new_file_and_close_last_tab_keep_the_empty_editor_editable() {
     key(&mut app, "super+n");
     app.scene();
     assert!(!app.workspace.is_empty());
-    assert_eq!(app.tab_hits.len(), 1);
+    assert_eq!(app.workspace.tabs.len(), 2);
+    assert_eq!(app.tab_hits.len(), 2);
     assert!(!reuse_startup(&app));
     let (window, docs) = app.capture_session_window().unwrap();
-    assert_eq!((window.sheets.len(), docs.len()), (1, 1));
+    assert_eq!((window.sheets.len(), docs.len()), (2, 2));
+    key(&mut app, "super+w");
+    app.scene();
+    assert!(!app.workspace.is_empty());
+    assert_eq!(app.tab_hits.len(), 1);
     key(&mut app, "super+w");
     assert!(!app.empty_close_requested);
     assert_tabless_editor(&mut app);
     app.workspace
         .apply_user_preference("close_windows_when_empty", Some(json!(true)));
-    key(&mut app, "super+w");
+    let close_rect = app.tab_close_hits[0].1;
+    let center = Point {
+        x: close_rect.x + close_rect.width / 2.,
+        y: close_rect.y + close_rect.height / 2.,
+    };
+    for kind in [MouseKind::Down, MouseKind::Up] {
+        app.handle_mouse_event(
+            None,
+            MouseEvent {
+                position: center,
+                kind,
+                button: 0,
+                click_count: 1,
+                modifiers: Modifiers::default(),
+                timestamp: 0.,
+            },
+        );
+    }
     assert!(app.empty_close_requested);
+}
+
+#[test]
+fn renaming_initial_untitled_tab_promotes_it_before_file_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("opened.txt");
+    std::fs::write(&file, "opened\n").unwrap();
+    let mut app = app(startup(None, None), sessions(None));
+    app.scene();
+    app.run_named(None, crate::app::tab_rename::RENAME_TAB, &json!({}));
+    app.handle_text_input(
+        None,
+        TextInput::Insert {
+            text: "notes.md".into(),
+            replacement: None,
+        },
+    );
+    app.tab_rename_command(None, Command::Newline);
+    assert!(!app.workspace.is_empty());
+    assert_eq!(app.workspace.tabs[0].name(), "notes.md");
+    app.open_received_paths(std::slice::from_ref(&file))
+        .unwrap();
+    app.scene();
+    assert_eq!(app.workspace.tabs.len(), 2);
+    assert_eq!(app.tab_hits.len(), 2);
+    assert_eq!(app.workspace.tabs[0].name(), "notes.md");
+    assert_eq!(app.workspace.tabs[1].name(), "opened.txt");
 }
 
 #[test]

@@ -66,8 +66,15 @@ impl App {
             });
         }
         if Self::is_tab_close(name) {
+            let enabled = if self.workspace.is_empty()
+                && matches!(name, "close" | "close_file" | "close_by_index")
+            {
+                self.should_close_empty_window()
+            } else {
+                !self.tab_close_sheets(name, args).is_empty()
+            };
             return Some(vel_config::ui::CommandState {
-                enabled: !self.tab_close_sheets(name, args).is_empty(),
+                enabled,
                 ..Default::default()
             });
         }

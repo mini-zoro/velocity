@@ -51,12 +51,14 @@ impl App {
                             *frame,
                         );
                         node.region = Some(Region::Tabs);
-                        node.selected = self
-                            .workspace
-                            .workbench
-                            .groups
-                            .iter()
-                            .any(|g| g.selected.contains(sheet));
+                        node.selected = (self.workspace.is_empty()
+                            && *sheet == self.workspace.tabs[0].sheet)
+                            || self
+                                .workspace
+                                .workbench
+                                .groups
+                                .iter()
+                                .any(|g| g.selected.contains(sheet));
                         node.activation = Some((
                             Point {
                                 x: frame.x + frame.width / 2.,
