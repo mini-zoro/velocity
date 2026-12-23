@@ -57,14 +57,14 @@ impl Face {
         let cloned = vel_platform::fonts::is_mobile_asset_path(path)
             .then(|| vel_platform::fonts::map_private_clone(path, files))
             .flatten();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let cloned = None;
         #[cfg(target_os = "macos")]
         let snapshot = match cloned {
             Some(_) => None,
             None => snapshot::mobile_asset_face(path, name, native.as_deref(), outlines)?,
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let snapshot = {
             let _ = outlines;
             None
@@ -85,6 +85,14 @@ impl Face {
         };
         #[cfg(windows)]
         let font = named();
+        #[cfg(target_os = "linux")]
+        let font = named().or_else(|| {
+            collection.fonts().find(|f| {
+                f.localized_strings().any(|s| {
+                    matches!(s.id(), StringId::Full | StringId::Family) && s.to_string() == name
+                })
+            })
+        });
         #[cfg(target_os = "macos")]
         let font = if face_snapshot {
             // Already identified the exact face on the opened file descriptor.
@@ -193,7 +201,13 @@ pub struct UiRun {
 const SHAPED_BYTES: usize = 4 * 1024 * 1024;
 const CHOICE_BYTES: usize = 2 * 1024 * 1024;
 const CHOICE_KEYS: usize = 8192;
-const DEFAULT_FONT: &str = if cfg!(windows) { "Consolas" } else { "Menlo" };
+const DEFAULT_FONT: &str = if cfg!(windows) {
+    "Consolas"
+} else if cfg!(target_os = "linux") {
+    "monospace"
+} else {
+    "Menlo"
+};
 type ShapeKey = (
     String,
     u32,
@@ -459,7 +473,7 @@ impl FontStore {
             let (path, name, native) = native::font_location(requested)?;
             (path, name, Some(native))
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let (path, name, native) = {
             let (path, name, native) = native::font_location(requested)?;
             (path, name, Some(native))
@@ -545,7 +559,7 @@ impl FontStore {
                         &d.postscript_name,
                         #[cfg(target_os = "macos")]
                         d.native.map(vel_platform::fonts::CascadeFont::into_native),
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "linux"))]
                         Some(d.clone()),
                     ) {
                         Ok(face)
@@ -736,7 +750,7 @@ impl FontStore {
     /// Font identities, raster fallback counts and diagnostics.
     fn metadata(&self) -> Value {
         let root = &self.roots[&self.primary];
-        let rasterizer = if cfg!(windows) {
+        let rasterizer = if cfg!(any(windows, target_os = "linux")) {
             "swash"
         } else {
             "swash with CoreText fallback when a glyph has no swash image"
@@ -821,7 +835,7 @@ impl FontStore {
                     &d.postscript_name,
                     #[cfg(target_os = "macos")]
                     d.native.map(vel_platform::fonts::CascadeFont::into_native),
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     Some(d.clone()),
                     &mut self.files,
                     false,
@@ -1156,7 +1170,7 @@ impl FontStore {
             }
             return Some(image);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         return None;
         #[cfg(target_os = "macos")]
         {
@@ -1519,7 +1533,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod shaping_and_cache_tests {
     use super::*;
     fn fixture() -> Fonts {
@@ -1636,7 +1650,7 @@ mod shaping_and_cache_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod fallback_mock_tests {
     use super::*;
     /// Hang guard: stops a wait that would otherwise never end. It is not a latency
@@ -2173,5 +2187,107 @@ mod snapshot_and_fallback_tests {
                 assert!(!fonts.fallback_pending(), "{text} requested again");
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_font_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const HANG_GUARD: Duration = Duration::from_secs(30);
+
+    #[test]
+    fn shared_linux_fonts_deduplicate_primary_and_keep_ui_family_distinct() {
+        let mut first = Fonts::load_shared().unwrap();
+        let mut second = Fonts::load_shared().unwrap();
+        let mut ui = Fonts::load_shared_named("system-ui").unwrap();
+        assert!(Rc::ptr_eq(&first.store, &second.store));
+        assert!(Rc::ptr_eq(&first.store, &ui.store));
+        assert_eq!(first.primary, second.primary);
+
+        let before = first.shape("Velocity", 13.);
+        assert_eq!(before.len(), 8);
+        assert!((before[2].x - first.cell * 2.).abs() < 0.001);
+        let bigger = second.shape("Velocity", 26.);
+        assert!((bigger[2].x - 2. * before[2].x).abs() < 0.001);
+
+        let ui_run = ui.shape_ui("Open Folder", "system-ui", 13., Default::default());
+        assert_eq!(ui_run.glyphs.len(), 11);
+        assert!(ui_run.advance > 0.);
+    }
+
+    #[test]
+    fn linux_bold_variant_cjk_fallback_and_replaceable_user_font_work_headlessly() {
+        let mut fonts = Fonts::load().unwrap();
+        let regular = fonts.shape_styled("Mono", 16., crate::scene::FontStyle::default());
+        let bold = fonts.shape_styled(
+            "Mono",
+            16.,
+            crate::scene::FontStyle {
+                bold: true,
+                italic: false,
+            },
+        );
+        assert_eq!(regular.len(), 4);
+        assert_eq!(bold.len(), 4);
+        assert!(
+            fonts
+                .rasterize(regular[0].face, regular[0].id, 16., 0)
+                .is_some()
+        );
+        assert!(fonts.rasterize(bold[0].face, bold[0].id, 16., 0).is_some());
+
+        if vel_platform::fonts::font_named("Noto Sans CJK SC").is_some() {
+            let sample = "a你好";
+            let _ = fonts.shape(sample, 20.);
+            let deadline = Instant::now() + HANG_GUARD;
+            while fonts.fallback_pending() {
+                assert!(Instant::now() < deadline);
+                fonts.poll_fallbacks();
+                std::thread::park_timeout(Duration::from_millis(2));
+            }
+            let shaped = fonts.shape(sample, 20.);
+            assert!(
+                shaped.iter().all(|g| g.id != 0),
+                "shaped={shaped:?} meta={}",
+                fonts.metadata()
+            );
+            assert!(shaped.iter().any(|g| g.face != 0));
+            for g in &shaped[1..] {
+                assert!(fonts.rasterize(g.face, g.id, 20., 0).is_some());
+            }
+        }
+
+        // User font files outside `/usr/share/fonts` are snapshotted into Owned memory
+        // so in-place truncation or replacement never corrupts shaping.
+        let temp = std::env::temp_dir().join(format!(
+            "velocity-linux-user-font-{}-{}.ttf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/ligature-fixture.ttf");
+        std::fs::copy(fixture, &temp).unwrap();
+        let mut user_fonts = Fonts::load_file(&temp, "VelocityFixture-Regular").unwrap();
+        let before = user_fonts.shape("->x", 13.);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&temp)
+            .unwrap();
+        user_fonts.store.borrow_mut().shaped.clear();
+        let after = user_fonts.shape("->x", 13.);
+        assert_eq!(
+            before.iter().map(|g| g.id).collect::<Vec<_>>(),
+            after.iter().map(|g| g.id).collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            &*user_fonts.store.borrow().faces[0].bytes,
+            vel_platform::fonts::FontData::Owned(_)
+        ));
+        std::fs::remove_file(temp).unwrap();
     }
 }

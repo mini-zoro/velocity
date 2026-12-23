@@ -23,6 +23,36 @@ const WINDOWS_MODIFIERS: [(u8, &str, char, &str); 4] = [
     (4, "shift", ' ', "Shift"),
     (1, "super", ' ', "Win"),
 ];
+// Linux shares Windows' modifier order and maps physical Ctrl to Velocity's
+// logical Command bit, while spelling bit 1 as Super.
+const LINUX_MODIFIERS: [(u8, &str, char, &str); 4] = [
+    (8, "ctrl", ' ', "Ctrl"),
+    (2, "alt", ' ', "Alt"),
+    (4, "shift", ' ', "Shift"),
+    (1, "super", ' ', "Super"),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum PlatformSyntax {
+    #[default]
+    Mac,
+    Windows,
+    Linux,
+}
+
+impl PlatformSyntax {
+    const fn ctrl_is_primary(self) -> bool {
+        matches!(self, Self::Windows | Self::Linux)
+    }
+
+    const fn modifiers(self) -> [(u8, &'static str, char, &'static str); 4] {
+        match self {
+            Self::Mac => MODIFIERS,
+            Self::Windows => WINDOWS_MODIFIERS,
+            Self::Linux => LINUX_MODIFIERS,
+        }
+    }
+}
 
 /// A normalized chord, including modifier-only taps and named/keypad keys.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -35,13 +65,17 @@ pub struct Key {
 impl Key {
     /// Parses public Sublime key syntax without hardware-specific keycodes.
     pub fn parse(input: &str) -> Result<Self, String> {
-        Self::parse_syntax(input, false)
+        Self::parse_syntax(input, PlatformSyntax::Mac)
     }
     /// Parses Windows resource syntax into the editor's logical modifier bits.
     pub fn parse_windows(input: &str) -> Result<Self, String> {
-        Self::parse_syntax(input, true)
+        Self::parse_syntax(input, PlatformSyntax::Windows)
     }
-    fn parse_syntax(input: &str, windows: bool) -> Result<Self, String> {
+    /// Parses Linux resource syntax into the editor's logical modifier bits.
+    pub fn parse_linux(input: &str) -> Result<Self, String> {
+        Self::parse_syntax(input, PlatformSyntax::Linux)
+    }
+    fn parse_syntax(input: &str, syntax: PlatformSyntax) -> Result<Self, String> {
         let input = input.to_lowercase();
         let mut modifiers = 0;
         let (prefix, name) = if input == "+" {
@@ -54,10 +88,11 @@ impl Key {
         if name.is_empty() {
             return Err(format!("empty key in {input}"));
         }
+        let pc = syntax.ctrl_is_primary();
         for modifier in prefix.split('+').filter(|s| !s.is_empty()) {
             modifiers |= match modifier {
                 "ctrl" | "control" => {
-                    if windows {
+                    if pc {
                         8
                     } else {
                         1
@@ -66,14 +101,14 @@ impl Key {
                 "alt" | "option" => 2,
                 "shift" => 4,
                 "super" | "command" | "cmd" => {
-                    if windows {
+                    if pc {
                         1
                     } else {
                         8
                     }
                 }
                 "primary" => {
-                    if windows || cfg!(target_os = "macos") {
+                    if pc || cfg!(target_os = "macos") {
                         8
                     } else {
                         1
@@ -82,9 +117,12 @@ impl Key {
                 _ => return Err(format!("unknown modifier {modifier}")),
             };
         }
-        let name = match (windows, name) {
-            (true, "ctrl" | "control" | "primary") => "super",
-            (true, "super" | "command" | "cmd") => "win",
+        let name = match (syntax, name) {
+            (PlatformSyntax::Windows | PlatformSyntax::Linux, "ctrl" | "control" | "primary") => {
+                "super"
+            }
+            (PlatformSyntax::Windows, "super" | "command" | "cmd") => "win",
+            (PlatformSyntax::Linux, "super" | "command" | "cmd") => "meta",
             _ => name,
         };
         Ok(Self::from_parts(name, modifiers))
@@ -342,7 +380,7 @@ struct RawBinding {
 fn parse_binding(
     mut raw: RawBinding,
     origin: Option<Arc<str>>,
-    windows: bool,
+    syntax: PlatformSyntax,
 ) -> Result<Binding, String> {
     if raw.keys.is_empty() {
         return Err("key sequence may not be empty".into());
@@ -354,7 +392,7 @@ fn parse_binding(
         keys: raw
             .keys
             .iter()
-            .map(|k| Key::parse_syntax(k, windows))
+            .map(|k| Key::parse_syntax(k, syntax))
             .collect::<Result<_, _>>()?,
         invocation: raw.invocation,
         context: raw.context,
@@ -386,13 +424,20 @@ pub struct Keymap {
     nodes: Arc<Vec<Node>>,
     pending: usize,
     app_context: HashMap<String, Value>,
-    windows: bool,
+    syntax: PlatformSyntax,
 }
 impl Keymap {
     /// Loads Windows key syntax and displays Windows key names.
     pub fn windows() -> Self {
         Self {
-            windows: true,
+            syntax: PlatformSyntax::Windows,
+            ..Self::default()
+        }
+    }
+    /// Loads Linux key syntax and displays Windows-ordered Linux key names.
+    pub fn linux() -> Self {
+        Self {
+            syntax: PlatformSyntax::Linux,
             ..Self::default()
         }
     }
@@ -405,9 +450,9 @@ impl Keymap {
     /// Most recent unconditional binding hint for an invocation (including arguments).
     /// Uses native key glyphs on macOS and spelled-out modifiers elsewhere.
     pub fn hint(&self, invocation: &Invocation) -> Option<String> {
-        let mac = cfg!(target_os = "macos") && !self.windows;
+        let mac = cfg!(target_os = "macos") && self.syntax == PlatformSyntax::Mac;
         self.hint_binding(invocation)
-            .map(|b| format_hint(&b.keys, mac, self.windows, if mac { " " } else { ", " }))
+            .map(|b| format_hint(&b.keys, mac, self.syntax, if mac { " " } else { ", " }))
     }
     /// Display-only shortcut for a sequence AppKit cannot register as a key equivalent.
     pub fn menu_sequence_hint(&self, invocation: &Invocation) -> Option<String> {
@@ -416,8 +461,8 @@ impl Keymap {
             .map(|b| {
                 format_hint(
                     &b.keys,
-                    cfg!(target_os = "macos") && !self.windows,
-                    self.windows,
+                    cfg!(target_os = "macos") && self.syntax == PlatformSyntax::Mac,
+                    self.syntax,
                     ", ",
                 )
             })
@@ -440,7 +485,7 @@ impl Keymap {
     /// menu cannot describe a sequence. Resource and argument precedence follows
     /// <https://www.sublimetext.com/docs/key_bindings.html>.
     pub fn menu_shortcut(&self, command: &str, args: &Value) -> Option<String> {
-        let format = |key| menu_chord(key, self.windows);
+        let format = |key| menu_chord(key, self.syntax);
         let matches = |binding: &Binding| {
             binding.invocation.command == command && binding.invocation.args == *args
         };
@@ -459,7 +504,7 @@ impl Keymap {
                 let [key] = binding.keys.as_slice() else {
                     continue;
                 };
-                let eligible = if self.windows {
+                let eligible = if self.syntax.ctrl_is_primary() {
                     key.modifiers & 1 == 0
                         && (key.modifiers & (8 | 2) != 0
                             || key.name.strip_prefix('f').is_some_and(|n| {
@@ -490,7 +535,7 @@ impl Keymap {
         let raw: Vec<RawBinding> = serde_json::from_value(doc.value).map_err(|e| e.to_string())?;
         let parsed = raw
             .into_iter()
-            .map(|raw| parse_binding(raw, None, self.windows))
+            .map(|raw| parse_binding(raw, None, self.syntax))
             .collect::<Result<Vec<_>, _>>()?;
         self.add(parsed);
         Ok(())
@@ -512,7 +557,7 @@ impl Keymap {
         for (n, value) in list.iter().enumerate() {
             let binding = serde_json::from_value(value.clone())
                 .map_err(|e| e.to_string())
-                .and_then(|raw: RawBinding| parse_binding(raw, Some(origin.clone()), self.windows));
+                .and_then(|raw: RawBinding| parse_binding(raw, Some(origin.clone()), self.syntax));
             match binding {
                 Ok(binding) if allowed(&binding.invocation) => entries.push(binding),
                 Ok(_) => skipped += 1,
@@ -596,9 +641,9 @@ impl Keymap {
             .copied()
             .or_else(|| self.nodes[0].children.get(key).copied());
         let Some(node) = next else {
-            // A Windows chord such as Ctrl+K, Ctrl+B also works when Ctrl is
+            // A Windows/Linux chord such as Ctrl+K, Ctrl+B also works when Ctrl is
             // released and pressed again between the two keystrokes.
-            if self.windows
+            if self.syntax.ctrl_is_primary()
                 && self.pending != 0
                 && key.modifiers == 0
                 && matches!(key.name.as_str(), "shift" | "ctrl" | "alt" | "super")
@@ -675,13 +720,9 @@ fn windows_chords_survive_repressing_the_modifier() {
     );
 }
 
-fn menu_chord(key: &Key, windows: bool) -> String {
+fn menu_chord(key: &Key, syntax: PlatformSyntax) -> String {
     let mut chord = String::new();
-    for (bit, name, _, _) in if windows {
-        WINDOWS_MODIFIERS
-    } else {
-        MODIFIERS
-    } {
+    for (bit, name, _, _) in syntax.modifiers() {
         if key.modifiers & bit != 0 {
             chord.push_str(name);
             chord.push('+');
@@ -691,17 +732,13 @@ fn menu_chord(key: &Key, windows: bool) -> String {
     chord
 }
 
-fn format_hint(keys: &[Key], mac: bool, windows: bool, separator: &str) -> String {
+fn format_hint(keys: &[Key], mac: bool, syntax: PlatformSyntax, separator: &str) -> String {
     let mut hint = String::new();
     for (i, key) in keys.iter().enumerate() {
         if i != 0 {
             hint.push_str(separator);
         }
-        for (bit, _, symbol, name) in if windows {
-            WINDOWS_MODIFIERS
-        } else {
-            MODIFIERS
-        } {
+        for (bit, _, symbol, name) in syntax.modifiers() {
             if key.modifiers & bit != 0 {
                 if mac {
                     hint.push(symbol);
@@ -801,15 +838,101 @@ fn mac_hints_share_the_menu_modifier_order() {
         ("f5", "f5", "F5"),
     ] {
         let key = Key::parse(binding).unwrap();
-        assert_eq!(menu_chord(&key, false), menu);
-        assert_eq!(format_hint(&[key], true, false, " "), hint);
+        assert_eq!(menu_chord(&key, PlatformSyntax::Mac), menu);
+        assert_eq!(format_hint(&[key], true, PlatformSyntax::Mac, " "), hint);
     }
     let keys = [
         Key::parse("super+k").unwrap(),
         Key::parse("super+b").unwrap(),
     ];
-    assert_eq!(format_hint(&keys, true, false, " "), "⌘K ⌘B");
-    assert_eq!(format_hint(&keys, true, false, ", "), "⌘K, ⌘B");
+    assert_eq!(format_hint(&keys, true, PlatformSyntax::Mac, " "), "⌘K ⌘B");
+    assert_eq!(
+        format_hint(&keys, true, PlatformSyntax::Mac, ", "),
+        "⌘K, ⌘B"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn linux_resources_use_ctrl_primary_and_windows_modifier_order() {
+    let mut keys = Keymap::linux();
+    keys.append(
+        r#"[
+        {"keys":["ctrl+shift+p"],"command":"palette"},
+        {"keys":["primary+p"],"command":"goto"},
+        {"keys":["ctrl+q"],"command":"exit"},
+        {"keys":["ctrl+,"],"command":"show_settings"},
+        {"keys":["f3"],"command":"find_next"},
+        {"keys":["super+p"],"command":"super_key"},
+        {"keys":["ctrl+k","ctrl+b"],"command":"toggle_side_bar"}
+    ]"#,
+    )
+    .unwrap();
+    let settings = Settings::default();
+    let ctx = SettingsContext(&settings);
+    assert_eq!(
+        Key::parse_linux("control+p").unwrap(),
+        Key::from_parts("p", 8)
+    );
+    assert_eq!(
+        Key::parse_linux("primary+p").unwrap(),
+        Key::from_parts("p", 8)
+    );
+    assert_eq!(
+        Key::parse_linux("super+p").unwrap(),
+        Key::from_parts("p", 1)
+    );
+    assert_ne!(Key::parse_linux("super"), Key::parse_linux("ctrl"));
+    assert!(
+        matches!(keys.resolve(&Key::from_parts("p", 8), &ctx), Resolution::Command(i) if i.command == "goto")
+    );
+    assert!(
+        matches!(keys.resolve(&Key::from_parts("p", 12), &ctx), Resolution::Command(i) if i.command == "palette")
+    );
+    assert_eq!(
+        keys.menu_shortcut("exit", &empty_args()).as_deref(),
+        Some("ctrl+q")
+    );
+    assert_eq!(
+        keys.menu_shortcut("show_settings", &empty_args())
+            .as_deref(),
+        Some("ctrl+,")
+    );
+    assert_eq!(
+        keys.menu_shortcut("find_next", &empty_args()).as_deref(),
+        Some("f3")
+    );
+    assert_eq!(keys.menu_shortcut("super_key", &empty_args()), None);
+    let palette = Invocation {
+        command: "palette".into(),
+        args: empty_args(),
+    };
+    assert_eq!(keys.hint(&palette).as_deref(), Some("Ctrl+Shift+P"));
+    let super_inv = Invocation {
+        command: "super_key".into(),
+        args: empty_args(),
+    };
+    assert_eq!(keys.hint(&super_inv).as_deref(), Some("Super+P"));
+    let sidebar = Invocation {
+        command: "toggle_side_bar".into(),
+        args: empty_args(),
+    };
+    assert_eq!(
+        keys.menu_sequence_hint(&sidebar).as_deref(),
+        Some("Ctrl+K, Ctrl+B")
+    );
+    // Chord prefix survives repressing Ctrl on Linux as well.
+    assert_eq!(
+        keys.resolve(&Key::parse_linux("ctrl+k").unwrap(), &ctx),
+        Resolution::Pending
+    );
+    assert_eq!(
+        keys.resolve(&Key::from_parts("super", 0), &ctx),
+        Resolution::Pending
+    );
+    assert!(
+        matches!(keys.resolve(&Key::parse_linux("ctrl+b").unwrap(), &ctx), Resolution::Command(i) if i.command == "toggle_side_bar")
+    );
 }
 
 #[cfg(test)]

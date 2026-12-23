@@ -268,6 +268,10 @@ def read_sites(shipped):
                 add(guard.lstrip("!"), path)
     for suffix in ("*.sublime-keymap", "*.sublime-mousemap"):
         for path in packages.rglob(suffix):
+            # Default (Linux).sublime-keymap mirrors Default (Windows).sublime-keymap's
+            # setting.* contexts; skip it so docs/settings.md stays identical.
+            if path.name == "Default (Linux).sublime-keymap":
+                continue
             for binding in jsonc(path.read_text(encoding="utf-8-sig")):
                 for context in binding.get("context", ()):
                     name = context["key"]

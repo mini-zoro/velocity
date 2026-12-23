@@ -58,6 +58,11 @@
     "platform": "Windows"
   },
   {
+    "caption": "Open Containing Folder",
+    "command": "reveal_in_finder",
+    "platform": "Linux"
+  },
+  {
     "caption": "-"
   },
   {

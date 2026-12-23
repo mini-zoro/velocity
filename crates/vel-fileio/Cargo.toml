@@ -22,7 +22,6 @@ tempfile = "=3.27.0"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs", "process"] }
 serde_json = "=1.0.157"
-[target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.101.0", features = ["Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_UI_Shell"] }
