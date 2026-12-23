@@ -103,10 +103,10 @@ fn snapshot_roots() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     #[cfg(target_os = "linux")]
     {
-        const TMPFS_MAGIC: i64 = 0x0102_1994;
-        let is_tmpfs = |dir: &PathBuf| {
+        const TMPFS_MAGIC: u64 = 0x0102_1994;
+        let is_tmpfs = |dir: &std::path::Path| {
             rustix::fs::statfs(dir)
-                .map(|stat| stat.f_type as i64 == TMPFS_MAGIC)
+                .map(|stat| u64::try_from(stat.f_type).is_ok_and(|ty| ty == TMPFS_MAGIC))
                 .unwrap_or(false)
         };
         let mut candidates = Vec::new();
