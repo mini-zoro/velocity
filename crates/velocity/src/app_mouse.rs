@@ -110,7 +110,7 @@ impl App {
         self.panels.primary_click = event.modifiers.command();
         self.panels.alternate_click = event.modifiers.option();
         if event.kind == MouseKind::Move {
-            // Hover feedback for the theme-drawn tab close and tab-bar buttons.
+            // Hover feedback for the theme-drawn tab close, tab-bar, and view toggle buttons.
             let close = self
                 .tab_close_hits
                 .iter()
@@ -121,9 +121,18 @@ impl App {
                 .iter()
                 .find(|(_, _, rect)| vel_ui::contains(*rect, event.position))
                 .map(|(group, class, _)| (*group, *class));
-            if close != self.hovered_close || button != self.hovered_tab_button {
+            let open_as = self
+                .open_as_hits
+                .iter()
+                .find(|(_, _, rect)| vel_ui::contains(*rect, event.position))
+                .map(|(sheet, _, _)| *sheet);
+            if close != self.hovered_close
+                || button != self.hovered_tab_button
+                || open_as != self.hovered_open_as
+            {
                 self.hovered_close = close;
                 self.hovered_tab_button = button;
+                self.hovered_open_as = open_as;
                 if let Some(w) = w {
                     w.request_frame();
                 }
@@ -494,6 +503,23 @@ impl App {
             }
             self.workspace.active = index;
             self.sync_active_view();
+        }
+        if event.kind == MouseKind::Down
+            && event.button == 0
+            && let Some((sheet, mode, _)) = self
+                .open_as_hits
+                .iter()
+                .find(|(_, _, rect)| vel_ui::contains(*rect, event.position))
+                .copied()
+        {
+            let command = match mode {
+                crate::open_requests::OpenAs::Text => "open_as_text",
+                crate::open_requests::OpenAs::Image => "open_as_image",
+            };
+            self.hovered_open_as = None;
+            self.run_named(w, command, &json!({"_context_sheet": sheet}));
+            self.named_changed(w, false);
+            return;
         }
         if event.kind == MouseKind::Down
             && !self

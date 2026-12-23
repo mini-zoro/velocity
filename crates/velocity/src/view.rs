@@ -237,6 +237,9 @@ struct SelectionCache {
 #[derive(Debug)]
 pub struct View {
     pub(crate) image_preview: crate::open_requests::ImagePreview,
+    pub(crate) open_as_action: Option<crate::open_requests::OpenAs>,
+    pub(crate) open_as_hovered: bool,
+    open_as_button_rect: Option<Rect>,
     pub profile: Option<SceneProfile>,
     units: HashMap<u64, CachedLine>,
     wrapped_line: Option<WrappedLine>,
@@ -685,9 +688,120 @@ impl View {
             intersection(rect, clip),
         );
     }
+    pub(crate) fn open_as_button_rect(&self) -> Option<Rect> {
+        self.open_as_button_rect
+    }
+    fn binary_footer_height(&self, e: &Editor) -> f64 {
+        if e.binary.is_some()
+            && self.image_preview.image().is_none()
+            && self.open_as_action == Some(crate::open_requests::OpenAs::Image)
+        {
+            (24. * vel_ui::theme::ui_scale(&e.settings)).round()
+        } else {
+            0.
+        }
+    }
+    fn paint_binary_footer(
+        &mut self,
+        e: &Editor,
+        colors: SheetColors,
+        view: Rect,
+        footer: Rect,
+        caption: &str,
+        chrome: &mut Layer,
+    ) {
+        let s = vel_ui::theme::ui_scale(&e.settings);
+        let (background, foreground) = (colors.background, colors.foreground);
+        let mix = |amount: f32| -> Color {
+            std::array::from_fn(|i| {
+                if i == 3 {
+                    1.
+                } else {
+                    background[i] + (foreground[i] - background[i]) * amount
+                }
+            })
+        };
+        fill(chrome, footer, view, colors.line);
+        fill(
+            chrome,
+            Rect {
+                height: 1.,
+                ..footer
+            },
+            view,
+            mix(0.12),
+        );
+        let mut theme = e.theme.borrow_mut();
+        let path = [
+            vel_theme::Element::new("window", &[]),
+            vel_theme::Element::new("label_control", &[]),
+        ];
+        let mut label = theme.style(e.ui_id(0xE303), &vel_theme::ElementPath(&path), &e.settings);
+        label.foreground = colors.muted;
+        if let Some(action) = self.open_as_action {
+            let action_text = e.translations.tr(match action {
+                crate::open_requests::OpenAs::Text => "Open as Text",
+                crate::open_requests::OpenAs::Image => "Open as Image",
+            });
+            let mut button_label =
+                theme.style(e.ui_id(0xE305), &vel_theme::ElementPath(&path), &e.settings);
+            button_label.foreground = colors.foreground;
+            let button_height = (18. * s).round().min((footer.height - 4. * s).max(0.));
+            let max_width = (footer.width - 16. * s).max(0.);
+            if button_height >= 10. * s && max_width >= 24. * s {
+                let button_width = (theme.advance(&button_label, &action_text) + 16. * s)
+                    .ceil()
+                    .min(max_width);
+                let rect = Rect {
+                    x: (footer.x + footer.width - 8. * s - button_width).round(),
+                    y: (footer.y + (footer.height - button_height) / 2.).round(),
+                    width: button_width,
+                    height: button_height,
+                };
+                chrome.surfaces.push(Surface::CssBox(CssBox {
+                    rect,
+                    clip: footer,
+                    background: mix(if self.open_as_hovered { 0.14 } else { 0.07 }),
+                    radii: [(4. * s) as f32; 4],
+                    borders: [BorderEdge {
+                        color: mix(if self.open_as_hovered { 0.34 } else { 0.20 }),
+                        width: 1.,
+                    }; 4],
+                }));
+                let inner_width = (rect.width - 12. * s).max(0.);
+                let text_width = theme.advance(&button_label, &action_text).min(inner_width);
+                theme.text_fit(
+                    chrome,
+                    &button_label,
+                    &action_text,
+                    rect.x + (rect.width - text_width) / 2.,
+                    rect.y + (rect.height + f64::from(button_label.size) * 0.7) / 2.,
+                    inner_width,
+                    rect,
+                );
+                self.open_as_button_rect = Some(rect);
+            }
+        }
+        let caption_x = footer.x + 12. * s;
+        let caption_width = match self.open_as_button_rect {
+            Some(button) => (button.x - caption_x - 8. * s).max(0.),
+            None => (footer.width - 24. * s).max(0.),
+        };
+        if caption_width > 0. && !caption.is_empty() {
+            theme.text_fit(
+                chrome,
+                &label,
+                caption,
+                caption_x,
+                footer.y + (footer.height + f64::from(label.size) * 0.7) / 2.,
+                caption_width,
+                footer,
+            );
+        }
+    }
     /// An image file: the picture centred and scaled down to fit, on a checkerboard that shows
     /// its transparency, framed by a hairline, above a footer with its size and zoom.
-    fn image_scene(&self, e: &Editor, image: &Arc<Image>) -> Scene {
+    fn image_scene(&mut self, e: &Editor, image: &Arc<Image>) -> Scene {
         let colors = self.sheet_colors(e);
         let s = vel_ui::theme::ui_scale(&e.settings);
         let footer_height = (24. * s).round();
@@ -790,16 +904,6 @@ impl View {
             height: view.height - area.height,
             ..view
         };
-        fill(&mut chrome, footer, view, colors.line);
-        fill(
-            &mut chrome,
-            Rect {
-                height: 1.,
-                ..footer
-            },
-            view,
-            mix(0.12),
-        );
         let bytes = e.binary.as_ref().map(|b| b.view.len_bytes());
         let tr = &e.translations;
         let separator = tr.tr(" · ");
@@ -817,22 +921,7 @@ impl View {
         }
         caption.push_str(&separator);
         caption.push_str(&format!("{}%", (scale * 100.).round()));
-        let mut theme = e.theme.borrow_mut();
-        let path = [
-            vel_theme::Element::new("window", &[]),
-            vel_theme::Element::new("label_control", &[]),
-        ];
-        let mut label = theme.style(e.ui_id(0xE303), &vel_theme::ElementPath(&path), &e.settings);
-        label.foreground = colors.muted;
-        theme.text_fit(
-            &mut chrome,
-            &label,
-            &caption,
-            footer.x + 12. * s,
-            footer.y + (footer.height + f64::from(label.size) * 0.7) / 2.,
-            footer.width - 24. * s,
-            footer,
-        );
+        self.paint_binary_footer(e, colors, view, footer, &caption, &mut chrome);
         Scene {
             background,
             layers: vec![layer, picture, chrome],
@@ -842,11 +931,16 @@ impl View {
         self.apply_style(e);
         let snapshot = e.binary.as_ref().expect("binary tab");
         let colors = self.sheet_colors(e);
-        let clip = Rect {
+        let footer_height = self.binary_footer_height(e);
+        let view = Rect {
             x: 0.,
             y: self.tab_height,
             width: self.size.width,
             height: (self.size.height - self.tab_height).max(0.),
+        };
+        let clip = Rect {
+            height: (view.height - footer_height).max(0.),
+            ..view
         };
         let first = (self.scroll_y / self.line_height + 1e-8).floor().max(0.) as u64;
         let end = (first + self.rows() as u64 + 2).min(snapshot.view.len_rows());
@@ -854,8 +948,8 @@ impl View {
         // Sheets are composed into the window scene without their own background: paint the
         // paper explicitly (light hex views were dark-on-dark).
         layer.surfaces.push(Surface::Fill(SolidRect {
-            rect: clip,
-            clip,
+            rect: view,
+            clip: view,
             color: colors.background,
             radius: 0.,
         }));
@@ -967,6 +1061,23 @@ impl View {
             layers: vec![layer, note],
         };
         self.paint_scrollbar(e, &mut scene);
+        if footer_height > 0. {
+            let bytes = snapshot.view.len_bytes();
+            let caption = if bytes < 1_000 {
+                e.translations
+                    .tr_fmt("{count} bytes", &[("count", bytes.to_string())])
+            } else {
+                file_size(bytes)
+            };
+            let footer = Rect {
+                y: clip.y + clip.height,
+                height: view.height - clip.height,
+                ..view
+            };
+            let mut chrome = Layer::default();
+            self.paint_binary_footer(e, colors, view, footer, &caption, &mut chrome);
+            scene.layers.push(chrome);
+        }
         scene
     }
     /// Installs known primary metrics; absent/pending font state retains the last valid grid.
@@ -1077,6 +1188,9 @@ impl View {
     pub fn new(size: Size, cell: f64, ascent: f64) -> Self {
         Self {
             image_preview: Default::default(),
+            open_as_action: None,
+            open_as_hovered: false,
+            open_as_button_rect: None,
             profile: std::env::var_os("VELOCITY_REVIEW_PROFILE").map(|_| SceneProfile::default()),
             units: HashMap::new(),
             wrapped_line: None,
@@ -1854,7 +1968,8 @@ impl View {
     fn max_scroll_y(&self, e: &Editor) -> f64 {
         // The empty margin leaves the last line visible, including at fraction 1.
         // https://docs.sublimetext.io/reference/settings.html#visual-settings
-        let viewport = (self.size.height - self.tab_height - 8.).max(0.);
+        let viewport =
+            (self.size.height - self.tab_height - self.binary_footer_height(e) - 8.).max(0.);
         (self.total(e) as f64 * self.line_height - viewport
             + e.preferences.scroll_past_end * (viewport - self.line_height).max(0.))
         .max(0.)
@@ -2541,6 +2656,7 @@ impl View {
         }
     }
     fn scene_impl<const BUILD_INPUT: bool>(&mut self, e: &Editor, input: &[Range<usize>]) -> Scene {
+        self.open_as_button_rect = None;
         let mut phase = self.profile.as_ref().map(|_| Instant::now());
         if let Some(image) = self.image_preview.image() {
             return self.image_scene(e, &image);
@@ -3989,7 +4105,7 @@ impl View {
     }
     fn paint_scrollbar(&mut self, e: &Editor, scene: &mut Scene) {
         let ui_scale = vel_ui::theme::ui_scale(&e.settings);
-        let height = (self.size.height - self.tab_height).max(1.);
+        let height = (self.size.height - self.tab_height - self.binary_footer_height(e)).max(1.);
         let content = height + self.max_scroll_y(e);
         if content <= height {
             self.scroll_bar = Rect::default();
@@ -5023,6 +5139,44 @@ mod tests {
             assert!(f64::from(caption.baseline) > picture.y + picture.height);
             assert!(f64::from(caption.baseline) <= size.1);
         }
+    }
+    #[test]
+    fn image_footer_toggle_button_stays_clear_of_caption() {
+        let e = Editor::new(Text::new());
+        let mut v = View::new(
+            Size {
+                width: 480.,
+                height: 320.,
+            },
+            8.,
+            12.,
+        );
+        v.image_preview.set_test_image(Arc::new(Image {
+            logical_size: [360., 220.],
+            id: 9 | (1 << 63),
+            width: 2,
+            height: 2,
+            rgba: vec![0; 16].into(),
+        }));
+        v.open_as_action = Some(crate::open_requests::OpenAs::Text);
+        let scene = v.scene(&e);
+        let button = v.open_as_button_rect().expect("toggle button rect");
+        assert!(button.x + button.width <= 480.);
+        assert!(button.y + button.height <= 320.);
+        let label = scene
+            .layers
+            .iter()
+            .flat_map(|l| &l.text)
+            .find(|r| r.text == "Open as Text")
+            .expect("button label");
+        assert!(f64::from(label.x) >= button.x);
+        let caption = scene
+            .layers
+            .iter()
+            .flat_map(|l| &l.text)
+            .find(|r| r.text.contains("360 × 220 pixels"))
+            .expect("footer caption");
+        assert!(f64::from(caption.x) < button.x);
     }
     /// Invisible characters are rounded chips with the code point; a selection covering them
     /// spans the labels' full width.

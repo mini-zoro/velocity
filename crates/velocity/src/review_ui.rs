@@ -286,6 +286,16 @@ impl Panels {
             workspace.editor_mut().set_caret(byte, false);
         }
         let editor = workspace.editor();
+        if editor.binary.is_some() {
+            if let Some(path) = &workspace.tabs[workspace.active].path {
+                self.review.items.extend(
+                    self.git_items(workspace, path, false)
+                        .into_iter()
+                        .filter(|item| item.invocation.command != "git_line_history"),
+                );
+            }
+            return;
+        }
         let row = editor.text.byte_to_line(byte);
         let hunk_args = json!({"_context_byte":byte,"_context_version":editor.revision});
         let annotations = editor.annotations.borrow();

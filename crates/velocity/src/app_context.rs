@@ -65,6 +65,21 @@ impl App {
                 ..Default::default()
             });
         }
+        if matches!(name, "open_as_image" | "open_as_text")
+            && args["_context_menu"].as_str() == Some("editor")
+        {
+            let enabled = args["_context_sheet"]
+                .as_u64()
+                .map_or(Some(self.workspace.active), |sheet| {
+                    self.workspace.sheet_index(sheet)
+                })
+                .is_some_and(|target| self.workspace.can_open_as(target, image_open_as(name)));
+            return Some(vel_config::ui::CommandState {
+                enabled,
+                visible: enabled,
+                ..Default::default()
+            });
+        }
         if Self::is_tab_close(name) {
             let enabled = if self.workspace.is_empty()
                 && matches!(name, "close" | "close_file" | "close_by_index")

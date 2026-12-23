@@ -861,6 +861,177 @@ mod tests {
         );
         assert!(a.view.image_preview.image().is_none());
     }
+    #[test]
+    fn image_and_hex_footer_toggle_button_and_canvas_context_menu() {
+        use crate::open_requests::OpenAs;
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("icon.png");
+        write_png(&png);
+        let bin = dir.path().join("data.bin");
+        std::fs::write(&bin, [0u8, 0xff, 1, 2, 3, 4]).unwrap();
+        let txt = dir.path().join("notes.txt");
+        std::fs::write(&txt, "hello world\n").unwrap();
+
+        let mut a = clean_tabs(1, 1000., 1., true);
+        open_path(&mut a, &png);
+        settle_images(&mut a);
+        assert!(a.view.image_preview.image().is_some());
+        let sheet = a.workspace.tabs[a.workspace.active].sheet;
+        let scene = a.scene();
+        assert!(
+            scene
+                .layers
+                .iter()
+                .flat_map(|l| &l.text)
+                .any(|r| r.text == "Open as Text")
+        );
+        let &(hit_sheet, mode, button) = a
+            .open_as_hits
+            .iter()
+            .find(|(id, _, _)| *id == sheet)
+            .expect("image footer toggle button");
+        assert_eq!(hit_sheet, sheet);
+        assert_eq!(mode, OpenAs::Text);
+        let tree = a.accessible_tree();
+        assert!(tree.nodes.iter().any(|n| {
+            n.role == vel_platform::accessibility::Role::Button && n.label == "Open as Text"
+        }));
+
+        // Hover highlights the toggle button.
+        let center = Point {
+            x: button.x + button.width / 2.,
+            y: button.y + button.height / 2.,
+        };
+        a.handle_mouse_event(
+            None,
+            MouseEvent {
+                button: 0,
+                kind: MouseKind::Move,
+                position: center,
+                click_count: 0,
+                modifiers: Modifiers(0),
+                timestamp: 0.,
+            },
+        );
+        assert_eq!(a.hovered_open_as, Some(sheet));
+
+        // Canvas right-click exposes Open as Text and hides Open as Image.
+        let canvas = Point {
+            x: a.content.x + a.content.width / 2.,
+            y: a.content.y + a.content.height / 2.,
+        };
+        let image_menu = a.headless_context_menu(canvas);
+        let open_text = image_menu
+            .iter()
+            .find(|m| m.command.as_deref() == Some("open_as_text"))
+            .expect("canvas context menu open_as_text");
+        assert!(a.command_enabled("open_as_text", &open_text.args));
+        assert!(
+            !image_menu
+                .iter()
+                .any(|m| m.command.as_deref() == Some("open_as_image"))
+        );
+
+        // Clicking the footer button switches to hex view.
+        a.handle_mouse_event(
+            None,
+            MouseEvent {
+                button: 0,
+                kind: MouseKind::Down,
+                position: center,
+                click_count: 1,
+                modifiers: Modifiers(0),
+                timestamp: 0.,
+            },
+        );
+        settle_images(&mut a);
+        assert!(a.view.image_preview.image().is_none());
+        assert!(a.workspace.editor().binary.is_some());
+        assert_eq!(
+            a.workspace.tabs[a.workspace.active].open_as(),
+            Some(OpenAs::Text)
+        );
+
+        // Hex view of the image shows Open as Image button and canvas context menu item.
+        let hex_menu = a.headless_context_menu(canvas);
+        let open_image = hex_menu
+            .iter()
+            .find(|m| m.command.as_deref() == Some("open_as_image"))
+            .expect("canvas context menu open_as_image");
+        assert!(a.command_enabled("open_as_image", &open_image.args));
+        assert!(
+            !hex_menu
+                .iter()
+                .any(|m| m.command.as_deref() == Some("open_as_text"))
+        );
+        a.workspace.settings.set(
+            vel_config::settings::Layer::User,
+            "ui_language",
+            json!("zh-Hans"),
+        );
+        a.workspace.sync_ui_language();
+        let hex_scene = a.scene();
+        assert!(
+            hex_scene
+                .layers
+                .iter()
+                .flat_map(|l| &l.text)
+                .any(|r| r.text == "以图像方式打开")
+        );
+        let &(_, hex_mode, hex_button) = a
+            .open_as_hits
+            .iter()
+            .find(|(id, _, _)| *id == sheet)
+            .expect("hex footer toggle button");
+        assert_eq!(hex_mode, OpenAs::Image);
+
+        // Clicking the hex footer button switches back to image preview.
+        a.handle_mouse_event(
+            None,
+            MouseEvent {
+                button: 0,
+                kind: MouseKind::Down,
+                position: Point {
+                    x: hex_button.x + hex_button.width / 2.,
+                    y: hex_button.y + hex_button.height / 2.,
+                },
+                click_count: 1,
+                modifiers: Modifiers(0),
+                timestamp: 0.,
+            },
+        );
+        settle_images(&mut a);
+        assert!(a.view.image_preview.image().is_some());
+        assert_eq!(
+            a.workspace.tabs[a.workspace.active].open_as(),
+            Some(OpenAs::Image)
+        );
+        let back_scene = a.scene();
+        assert!(
+            back_scene
+                .layers
+                .iter()
+                .flat_map(|l| &l.text)
+                .any(|r| r.text == "以文本方式打开")
+        );
+
+        // Non-image binary files do not display a footer toggle button.
+        open_path(&mut a, &bin);
+        settle_images(&mut a);
+        assert!(a.workspace.editor().binary.is_some());
+        assert!(a.open_as_hits.is_empty());
+
+        // Plain text files hide both open_as entries in the editor context menu.
+        open_path(&mut a, &txt);
+        settle_images(&mut a);
+        assert!(a.open_as_hits.is_empty());
+        let text_menu = a.headless_context_menu(canvas);
+        assert!(
+            !text_menu
+                .iter()
+                .any(|m| matches!(m.command.as_deref(), Some("open_as_image" | "open_as_text")))
+        );
+    }
     /// Image tabs are named by the file, before and after decoding, whether or not they
     /// were ever shown; only an image whose decode failed (and whose bytes are shown) says
     /// "[hex]". The failure note goes away with the document it was shown for.
