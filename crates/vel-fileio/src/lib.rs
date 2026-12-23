@@ -3,6 +3,8 @@
 pub mod atomic;
 mod decoding;
 mod identity;
+#[allow(unsafe_code)]
+mod mapped;
 mod save;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -520,6 +522,40 @@ fn load_cancellable(
     while let Some(attempt) = plan.next() {
         let file = regular::read(path)?;
         let total = file.metadata().map_err(|e| e.to_string())?.len();
+        if total >= mapped::min_bytes() {
+            match mapped::load_sync(
+                &file,
+                total,
+                &attempt,
+                options.default_line_ending,
+                progress,
+                cancel,
+            ) {
+                Ok(Some((decoded, prefix))) => {
+                    if !plan.read_matches_decision(options, &prefix)? {
+                        continue;
+                    }
+                    progress(Progress { read: total, total });
+                    let loaded = finish_decoding(
+                        path,
+                        options,
+                        plan.facts.clone(),
+                        &attempt,
+                        decoded,
+                    )?;
+                    if plan.accept(options, &attempt, &loaded)? {
+                        return Ok(loaded);
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(mapped::SyncError::InvalidData(msg)) => {
+                    failure = msg;
+                    continue;
+                }
+                Err(mapped::SyncError::Other(msg)) => return Err(msg),
+            }
+        }
         let mut raw = identity::DigestReader::new(BufReader::with_capacity(128 * 1024, file));
         let mut ignored = vec![0; attempt.skip];
         raw.read_exact(&mut ignored).map_err(|e| e.to_string())?;

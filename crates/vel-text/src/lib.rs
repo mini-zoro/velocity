@@ -57,6 +57,27 @@ pub struct Edit<'a> {
     pub text: &'a str,
 }
 
+/// Immutable, UTF-8-validated backing storage for zero-copy rope leaves.
+///
+/// Implementations (such as a private read-only memory-mapped snapshot) must
+/// return the exact same UTF-8 slice for the lifetime of the value.
+pub trait Backing:
+    AsRef<str> + Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe + fmt::Debug + 'static
+{
+}
+
+impl<
+    T: AsRef<str>
+        + Send
+        + Sync
+        + std::panic::UnwindSafe
+        + std::panic::RefUnwindSafe
+        + fmt::Debug
+        + 'static,
+> Backing for T
+{
+}
+
 /// A persistent B-tree rope containing valid UTF-8. Cloning is O(1).
 #[derive(Clone)]
 pub struct Text {
@@ -83,6 +104,22 @@ impl Text {
         builder.push(s);
         Self {
             root: builder.finish(),
+        }
+    }
+    /// Builds a balanced zero-copy tree referencing an immutable UTF-8 backing.
+    ///
+    /// Untouched regions read directly from `backing` without copying text into
+    /// the Rust heap or allocating leaf line-offset tables. Edits materialize
+    /// only the touched leaf.
+    pub fn from_backing(backing: Arc<dyn Backing>) -> Self {
+        Self {
+            root: tree::from_backing(backing),
+        }
+    }
+    /// Concatenates two texts in O(log n), sharing unchanged subtrees.
+    pub fn concat(&self, other: &Self) -> Self {
+        Self {
+            root: tree::concat(&self.root, &other.root),
         }
     }
     /// Loads with a bounded pipeline of UTF-8 leaf builders (up to four workers).

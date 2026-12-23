@@ -1,7 +1,7 @@
 //! Original implementation of a copy-on-write B-tree; no third-party rope code is copied.
 use std::{io, sync::Arc};
 mod progressive;
-pub(crate) use progressive::from_reader_snapshots;
+pub(crate) use progressive::{concat, from_reader_snapshots};
 
 #[cfg(not(test))]
 pub(crate) const CHUNK: usize = 6144;
@@ -9,6 +9,10 @@ pub(crate) const CHUNK: usize = 6144;
 pub(crate) const CHUNK: usize = 128;
 const FANOUT: usize = 32;
 const EDIT_CHUNK: usize = CHUNK * 4;
+#[cfg(not(test))]
+const MAPPED_CHUNK: usize = 64 * 1024;
+#[cfg(test)]
+const MAPPED_CHUNK: usize = 512;
 #[cfg(not(test))]
 const FILL: usize = 4096;
 #[cfg(test)]
@@ -102,8 +106,30 @@ pub(crate) enum Kind {
 #[derive(Clone, Debug)]
 pub(crate) enum Leaf {
     Flat(Flat),
+    Mapped(Mapped),
     Patched(Patched),
     Spliced(Spliced),
+}
+
+// Zero-copy slice into an immutable UTF-8 backing (for example a private
+// read-only memory map). Keeps large files off the Rust heap and avoids
+// per-leaf LF offset tables; edits materialize only the touched leaf.
+#[derive(Clone, Debug)]
+pub(crate) struct Mapped {
+    backing: Arc<dyn crate::Backing>,
+    range: std::ops::Range<usize>,
+}
+
+impl Mapped {
+    #[inline]
+    fn as_str(&self) -> &str {
+        &self.backing.as_ref().as_ref()[self.range.clone()]
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.range.len()
+    }
 }
 
 // Batch typing shares the untouched flat allocation and copies only bounded
@@ -306,6 +332,7 @@ impl Spliced {
                 ];
                 (&p.original, &scratch)
             }
+            Leaf::Mapped(_) => return None,
             Leaf::Spliced(s) => (&s.original, &s.pieces),
         };
         let Kind::Leaf(Leaf::Flat(flat)) = &original.kind else {
@@ -554,7 +581,7 @@ impl Patched {
 impl Leaf {
     fn part_count(&self) -> usize {
         match self {
-            Self::Flat(_) => 1,
+            Self::Flat(_) | Self::Mapped(_) => 1,
             Self::Patched(_) => 3,
             Self::Spliced(s) => s.pieces.len(),
         }
@@ -562,6 +589,7 @@ impl Leaf {
     fn part(&self, index: usize) -> &str {
         match self {
             Self::Flat(s) => s,
+            Self::Mapped(m) => m.as_str(),
             Self::Patched(p) => {
                 let Kind::Leaf(Self::Flat(original)) = &p.original.kind else {
                     unreachable!("patched leaves retain exactly one flat leaf")
@@ -620,6 +648,7 @@ impl Leaf {
     fn len(&self) -> usize {
         match self {
             Self::Flat(s) => s.len(),
+            Self::Mapped(m) => m.len(),
             Self::Patched(p) => p.original.summary.bytes - p.range.len() + p.len as usize,
             Self::Spliced(s) => s.pieces.last().expect("nonempty pieces").end.bytes,
         }
@@ -673,6 +702,9 @@ impl Leaf {
     fn seek(&self, offset: usize, metric: Metric) -> (&str, Summary) {
         if let Self::Flat(s) = self {
             return (s, Summary::default());
+        }
+        if let Self::Mapped(m) = self {
+            return (m.as_str(), Summary::default());
         }
         if let Self::Spliced(s) = self {
             let i = s
@@ -1048,10 +1080,87 @@ fn find_leaf(mut node: &Node, mut offset: usize, metric: Metric) -> (&Leaf, Summ
     }
 }
 
+pub(crate) fn from_backing(backing: Arc<dyn crate::Backing>) -> Arc<Node> {
+    let text = backing.as_ref().as_ref();
+    if text.is_empty() {
+        return Node::leaf(String::new());
+    }
+    let mut ranges = Vec::with_capacity(text.len().div_ceil(MAPPED_CHUNK));
+    let mut at = 0;
+    let min_tail = CHUNK / 2;
+    while at < text.len() {
+        let remaining = text.len() - at;
+        let len = if remaining <= MAPPED_CHUNK {
+            remaining
+        } else if remaining < MAPPED_CHUNK + min_tail {
+            let mid = text.floor_char_boundary(at + remaining / 2) - at;
+            if mid >= min_tail && remaining - mid <= MAPPED_CHUNK {
+                mid
+            } else {
+                text.floor_char_boundary(at + MAPPED_CHUNK) - at
+            }
+        } else {
+            text.floor_char_boundary(at + MAPPED_CHUNK) - at
+        };
+        ranges.push(at..at + len);
+        at += len;
+    }
+    let workers = if text.len() >= 4 * 1024 * 1024 {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+    } else {
+        1
+    };
+    let summaries: Vec<Summary> = if workers <= 1 {
+        ranges
+            .iter()
+            .map(|r| Summary::of(&text[r.clone()]))
+            .collect()
+    } else {
+        let chunk_len = ranges.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = ranges
+                .chunks(chunk_len)
+                .map(|slice| {
+                    scope.spawn(move || {
+                        slice
+                            .iter()
+                            .map(|r| Summary::of(&text[r.clone()]))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::with_capacity(ranges.len());
+            for handle in handles {
+                out.extend(handle.join().expect("backing summary worker"));
+            }
+            out
+        })
+    };
+    let mut nodes: Vec<Arc<Node>> = ranges
+        .into_iter()
+        .zip(summaries)
+        .map(|(range, summary)| {
+            Arc::new(Node {
+                summary,
+                height: 0,
+                kind: Kind::Leaf(Leaf::Mapped(Mapped {
+                    backing: backing.clone(),
+                    range,
+                })),
+            })
+        })
+        .collect();
+    repair(&mut nodes);
+    root_from_nodes(nodes)
+}
+
 pub(crate) fn seek(node: &Node, offset: usize, metric: Metric) -> (&str, Summary) {
     let (leaf, before, offset) = find_leaf(node, offset, metric);
     match leaf {
         Leaf::Flat(s) => (s, before),
+        Leaf::Mapped(m) => (m.as_str(), before),
         _ => {
             let (s, part) = leaf.seek(offset, metric);
             (s, before.plus(part))
@@ -1184,6 +1293,7 @@ pub(crate) fn equal(a: &Arc<Node>, b: &Arc<Node>) -> bool {
     }
     match (&a.kind, &b.kind) {
         (Kind::Leaf(Leaf::Flat(a)), Kind::Leaf(Leaf::Flat(b))) => a.text == b.text,
+        (Kind::Leaf(Leaf::Mapped(a)), Kind::Leaf(Leaf::Mapped(b))) => a.as_str() == b.as_str(),
         (Kind::Branch(a), Kind::Branch(b))
             if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.end == b.end) =>
         {
@@ -1228,6 +1338,7 @@ pub(crate) fn line_index_bytes(root: &Arc<Node>) -> usize {
         }
         match &node.kind {
             Kind::Leaf(Leaf::Flat(leaf)) => leaf.newlines.data.len(),
+            Kind::Leaf(Leaf::Mapped(_)) => 0,
             Kind::Leaf(Leaf::Patched(p)) => visit(&p.original, seen),
             Kind::Leaf(Leaf::Spliced(s)) => visit(&s.original, seen),
             Kind::Branch(children) => children.iter().map(|c| visit(&c.node, seen)).sum(),
@@ -1263,7 +1374,7 @@ pub(crate) fn storage_excluding(root: &Arc<Node>, shared: Option<&Arc<Node>>) ->
                     mark(&child.node, seen, strings);
                 }
             }
-            Kind::Leaf(Leaf::Flat(_)) => {}
+            Kind::Leaf(Leaf::Flat(_) | Leaf::Mapped(_)) => {}
         }
     }
     fn visit(
@@ -1278,6 +1389,7 @@ pub(crate) fn storage_excluding(root: &Arc<Node>, shared: Option<&Arc<Node>>) ->
         let own = std::mem::size_of::<Node>() + 2 * std::mem::size_of::<usize>();
         own + match &node.kind {
             Kind::Leaf(Leaf::Flat(s)) => s.text.capacity() + s.newlines.data.len(),
+            Kind::Leaf(Leaf::Mapped(_)) => 0,
             Kind::Leaf(Leaf::Patched(p)) => visit(&p.original, seen, strings),
             Kind::Leaf(Leaf::Spliced(s)) => {
                 s.pieces.capacity() * std::mem::size_of::<Piece>()
@@ -1397,6 +1509,25 @@ pub(crate) fn line_range(root: &Node, line: usize) -> (usize, usize) {
         };
         let end = if let Some(lf) = s.newlines.get(next) {
             before.bytes + lf
+        } else if line == root.summary.newlines {
+            root.summary.bytes
+        } else {
+            line_to_byte(root, line + 1) - 1
+        };
+        (start, end)
+    } else if let Leaf::Mapped(m) = leaf {
+        let s = m.as_str();
+        let start_local = if line == 0 {
+            0
+        } else {
+            memchr::memchr_iter(b'\n', s.as_bytes())
+                .nth(local)
+                .expect("newline summary")
+                + 1
+        };
+        let start = before.bytes + start_local;
+        let end = if let Some(rel) = memchr::memchr(b'\n', &s.as_bytes()[start_local..]) {
+            start + rel
         } else if line == root.summary.newlines {
             root.summary.bytes
         } else {
@@ -1601,6 +1732,7 @@ fn edit_node(node: &mut Arc<Node>, start: usize, batch: &mut Batch<'_, '_>) -> C
         let owned;
         let old = match old {
             Leaf::Flat(s) => &**s,
+            Leaf::Mapped(m) => m.as_str(),
             _ => {
                 owned = old.flatten();
                 &owned
@@ -1783,6 +1915,7 @@ fn single(node: &mut Arc<Node>, start: usize, edit: &crate::Edit<'_>, is_root: b
             let owned;
             let original = match old {
                 Leaf::Flat(s) => &**s,
+                Leaf::Mapped(m) => m.as_str(),
                 _ => {
                     owned = old.flatten();
                     &owned
@@ -1942,7 +2075,7 @@ impl<'a> Cursor<'a> {
         false
     }
     fn step(&mut self, forward: bool) -> bool {
-        if !matches!(self.leaf, Leaf::Flat(_)) && self.step_part(forward) {
+        if !matches!(self.leaf, Leaf::Flat(_) | Leaf::Mapped(_)) && self.step_part(forward) {
             return true;
         }
         let Some(level) = self
@@ -1971,10 +2104,10 @@ impl<'a> Cursor<'a> {
         let Kind::Leaf(leaf) = &node.kind else {
             unreachable!()
         };
-        let (part, text) = if let Leaf::Flat(flat) = leaf {
-            (0, &**flat)
-        } else {
-            leaf.edge_part(forward)
+        let (part, text) = match leaf {
+            Leaf::Flat(flat) => (0, &**flat),
+            Leaf::Mapped(mapped) => (0, mapped.as_str()),
+            _ => leaf.edge_part(forward),
         };
         self.text = text;
         self.leaf = leaf;
@@ -2002,10 +2135,10 @@ pub(crate) fn assert_invariants(root: &Node) {
                 }
                 assert!(
                     s.len()
-                        <= if matches!(s, Leaf::Spliced(_)) {
-                            EDIT_CHUNK
-                        } else {
-                            CHUNK
+                        <= match s {
+                            Leaf::Spliced(_) => EDIT_CHUNK,
+                            Leaf::Mapped(_) => MAPPED_CHUNK,
+                            Leaf::Flat(_) | Leaf::Patched(_) => CHUNK,
                         }
                 );
                 // A scalar can straddle the ideal midpoint by at most three bytes.

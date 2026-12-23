@@ -158,6 +158,78 @@ pub fn load_on_workers(
             let mut failure = "invalid encoded text".to_owned();
             while let Some(attempt) = plan.next() {
                 let file = super::regular::read(&path)?;
+                let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+                if file_len >= super::mapped::min_bytes() {
+                    let mut emit = |mut snapshot: LoadSnapshot| {
+                        snapshot.progress.read = counter.load(Ordering::Relaxed);
+                        if !attempt.verify_legacy_revision {
+                            publish(snapshot);
+                        }
+                    };
+                    let mapped_result = super::mapped::load_progressive(
+                        &file,
+                        total,
+                        &attempt,
+                        &LoadOptions::default(),
+                        options.default_line_ending,
+                        &counter,
+                        &cancellation,
+                        &mut emit,
+                    );
+                    match mapped_result {
+                        Ok(Some((decoded, prefix))) => {
+                            if plan.read_matches_decision(&options, &prefix)? {
+                                let loaded = super::finish_decoding(
+                                    &path,
+                                    &options,
+                                    plan.facts.clone(),
+                                    &attempt,
+                                    decoded,
+                                )?;
+                                if plan.accept(&options, &attempt, &loaded)? {
+                                    return Ok(loaded);
+                                }
+                            }
+                            counter.store(0, Ordering::Relaxed);
+                            publish(LoadSnapshot {
+                                text: vel_text::Text::new(),
+                                progress: vel_largefile::Progress {
+                                    read: 0,
+                                    total: Some(total),
+                                },
+                                metrics: Default::default(),
+                            });
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(LoadError::DecodeRequired) => {
+                            counter.store(0, Ordering::Relaxed);
+                            publish(LoadSnapshot {
+                                text: vel_text::Text::new(),
+                                progress: vel_largefile::Progress {
+                                    read: 0,
+                                    total: Some(total),
+                                },
+                                metrics: Default::default(),
+                            });
+                            continue;
+                        }
+                        Err(LoadError::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {
+                            failure = error.to_string();
+                            counter.store(0, Ordering::Relaxed);
+                            publish(LoadSnapshot {
+                                text: vel_text::Text::new(),
+                                progress: vel_largefile::Progress {
+                                    read: 0,
+                                    total: Some(total),
+                                },
+                                metrics: Default::default(),
+                            });
+                            continue;
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
                 let mut raw = super::identity::DigestReader::new(file);
                 raw.read_exact(&mut vec![0; attempt.skip])
                     .map_err(|e| e.to_string())?;

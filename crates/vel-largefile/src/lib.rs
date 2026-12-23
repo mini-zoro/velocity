@@ -5,6 +5,7 @@
 mod hex;
 mod line;
 mod load;
+mod mapped;
 mod policy;
 
 pub use hex::{ContentKind, HexRow, HexView, detect_content, detect_utf16};
@@ -13,4 +14,5 @@ pub use load::{
     Cancellation, LoadError, LoadOptions, LoadSnapshot, LoadTask, Loaded, Progress, load_utf8,
     stream_utf8,
 };
+pub use mapped::{MappedFile, MappedSlice};
 pub use policy::{DocumentMetrics, FeaturePolicy, HighlightMode, LargeDocumentPolicy};
