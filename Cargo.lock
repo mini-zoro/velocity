@@ -4311,7 +4311,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "vel-buffer"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -4331,7 +4331,7 @@ dependencies = [
 
 [[package]]
 name = "vel-build"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "globset",
  "libc",
@@ -4348,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "vel-color-scheme"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "csscolorparser",
  "fnv",
@@ -4361,7 +4361,7 @@ dependencies = [
 
 [[package]]
 name = "vel-commands"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde_json",
  "vel-buffer",
@@ -4371,7 +4371,7 @@ dependencies = [
 
 [[package]]
 name = "vel-complete"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -4385,7 +4385,7 @@ dependencies = [
 
 [[package]]
 name = "vel-config"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "proptest",
  "regex",
@@ -4401,7 +4401,7 @@ dependencies = [
 
 [[package]]
 name = "vel-crash"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -4409,7 +4409,7 @@ dependencies = [
 
 [[package]]
 name = "vel-diff"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "imara-diff",
  "proptest",
@@ -4421,7 +4421,7 @@ dependencies = [
 
 [[package]]
 name = "vel-export"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -4436,7 +4436,7 @@ dependencies = [
 
 [[package]]
 name = "vel-fileio"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "encoding_rs",
@@ -4458,7 +4458,7 @@ dependencies = [
 
 [[package]]
 name = "vel-git"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "gix",
  "notify",
@@ -4469,7 +4469,7 @@ dependencies = [
 
 [[package]]
 name = "vel-highlight"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "fnv",
  "proptest",
@@ -4485,7 +4485,7 @@ dependencies = [
 
 [[package]]
 name = "vel-i18n"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "objc2-foundation 0.3.2",
  "vel-config",
@@ -4494,7 +4494,7 @@ dependencies = [
 
 [[package]]
 name = "vel-index"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "bincode",
  "blake3",
@@ -4521,7 +4521,7 @@ dependencies = [
 
 [[package]]
 name = "vel-largefile"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "libc",
  "memchr",
@@ -4535,11 +4535,11 @@ dependencies = [
 
 [[package]]
 name = "vel-mailbox"
-version = "1.0.1"
+version = "1.1.0"
 
 [[package]]
 name = "vel-minihtml"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "html-escape",
@@ -4552,7 +4552,7 @@ dependencies = [
 
 [[package]]
 name = "vel-packages"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "semver",
  "serde",
@@ -4566,14 +4566,14 @@ dependencies = [
 
 [[package]]
 name = "vel-pathcase"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "vel-platform"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -4601,7 +4601,7 @@ dependencies = [
 
 [[package]]
 name = "vel-regex"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "aho-corasick",
  "fnv",
@@ -4617,7 +4617,7 @@ dependencies = [
 
 [[package]]
 name = "vel-render"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "bytemuck",
  "memmap2",
@@ -4638,7 +4638,7 @@ dependencies = [
 
 [[package]]
 name = "vel-scope"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -4646,7 +4646,7 @@ dependencies = [
 
 [[package]]
 name = "vel-search"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "grep-matcher",
  "grep-regex",
@@ -4669,7 +4669,7 @@ dependencies = [
 
 [[package]]
 name = "vel-session"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "blake3",
  "libc",
@@ -4685,7 +4685,7 @@ dependencies = [
 
 [[package]]
 name = "vel-snippet"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "quick-xml 0.42.0",
  "thiserror 2.0.21",
@@ -4698,7 +4698,7 @@ dependencies = [
 
 [[package]]
 name = "vel-spell"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "proptest",
  "serde_json",
@@ -4718,7 +4718,7 @@ dependencies = [
 
 [[package]]
 name = "vel-syntax"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "bincode",
  "blake3",
@@ -4743,7 +4743,7 @@ dependencies = [
 
 [[package]]
 name = "vel-text"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "crop",
  "libc",
@@ -4757,7 +4757,7 @@ dependencies = [
 
 [[package]]
 name = "vel-theme"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "fnv",
  "png",
@@ -4770,7 +4770,7 @@ dependencies = [
 
 [[package]]
 name = "vel-ui"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "fnv",
@@ -4792,7 +4792,7 @@ dependencies = [
 
 [[package]]
 name = "vel-update"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "ed25519-dalek",
  "libc",
@@ -4809,7 +4809,7 @@ dependencies = [
 
 [[package]]
 name = "vel-vintage"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "proptest",
  "regex",
@@ -4820,7 +4820,7 @@ dependencies = [
 
 [[package]]
 name = "velocity"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "bincode",
  "blake3",
