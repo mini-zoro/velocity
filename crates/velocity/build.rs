@@ -51,23 +51,47 @@ fn main() -> io::Result<()> {
         bincode::serialize_into(&mut index, &set).map_err(io::Error::other)?;
         index.flush()?;
     }
-    let mut out = BufWriter::new(fs::File::create(out.join("shipped.rs"))?);
-    writeln!(out, "static SHIPPED: &[File] = &[")?;
+    let mut blobs = Vec::new();
+    let mut deferred_defs = Vec::new();
+    let mut entries = Vec::new();
     for (name, path) in files {
         if name.ends_with(".py") {
-            writeln!(
-                out,
+            entries.push(format!(
                 "File {{ path: {name:?}, data: None, meta: Meta::None }},"
-            )?;
+            ));
             continue;
         }
         let absolute = path.canonicalize()?;
-        let data = format!(
-            "Some(include_bytes!({:?}))",
-            absolute.to_str().expect("UTF-8 corpus path")
-        );
+        let raw = fs::read(&path)?;
+        // Keep `.tmPreferences` (read during startup) and tiny files raw; compress
+        // everything else into one packed blob decoded lazily per resource on first use.
+        let data = if !name.ends_with(".tmPreferences") && raw.len() >= 512 {
+            let compressed = vel_syntax::compress_bytes(&raw);
+            if compressed.len() + 64 < raw.len() {
+                let id = deferred_defs.len();
+                let start = blobs.len();
+                blobs.extend_from_slice(&compressed);
+                let end = blobs.len();
+                deferred_defs.push(format!(
+                    "static BLOB_{id}: vel_config::resources::DeferredBytes = vel_config::resources::DeferredBytes::new(SHIPPED_BLOBS, {start}, {end}, decode_shipped);"
+                ));
+                format!("Some(Data::Deferred(&BLOB_{id}, || BLOB_{id}.get()))")
+            } else {
+                format!(
+                    "Some(Data::Raw(include_bytes!({:?})))",
+                    absolute.to_str().expect("UTF-8 corpus path")
+                )
+            }
+        } else {
+            format!(
+                "Some(Data::Raw(include_bytes!({:?})))",
+                absolute.to_str().expect("UTF-8 corpus path")
+            )
+        };
         let meta = if name.ends_with(".sublime-snippet") {
-            match SnippetFile::parse(&fs::read_to_string(&path)?) {
+            let text = String::from_utf8(raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            match SnippetFile::parse(&text) {
                 Ok(s) => format!(
                     "Meta::Snippet {{ scope: {:?}, trigger: {:?}, description: {:?} }}",
                     s.scope, s.tab_trigger, s.description
@@ -75,7 +99,9 @@ fn main() -> io::Result<()> {
                 Err(e) => format!("Meta::Invalid({:?})", e.to_string()),
             }
         } else if name.ends_with(".sublime-completions") || name.ends_with(".sublime-settings") {
-            match Document::parse(&fs::read_to_string(&path)?) {
+            let text = String::from_utf8(raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            match Document::parse(&text) {
                 Ok(doc) if name.ends_with(".sublime-completions") => {
                     let parent = doc.value["scope"].as_str().unwrap_or("");
                     let mut scopes = vec![parent];
@@ -98,10 +124,24 @@ fn main() -> io::Result<()> {
         } else {
             "Meta::None".into()
         };
+        entries.push(format!(
+            "File {{ path: {name:?}, data: {data}, meta: {meta} }},"
+        ));
+    }
+    fs::write(out.join("shipped-blobs.bin"), &blobs)?;
+    let mut out = BufWriter::new(fs::File::create(out.join("shipped.rs"))?);
+    if !deferred_defs.is_empty() {
         writeln!(
             out,
-            "File {{ path: {name:?}, data: {data}, meta: {meta} }},"
+            "static SHIPPED_BLOBS: &[u8] = include_bytes!(\"shipped-blobs.bin\");"
         )?;
+        for def in deferred_defs {
+            writeln!(out, "{def}")?;
+        }
+    }
+    writeln!(out, "static SHIPPED: &[File] = &[")?;
+    for entry in entries {
+        writeln!(out, "{entry}")?;
     }
     writeln!(out, "];")?;
     out.flush()

@@ -3842,6 +3842,14 @@ impl View {
         } else {
             1.
         };
+        let block = e.command_mode()
+            || e.settings.bool("block_caret", false)
+            || e.preferences.caret_style == "block";
+        let overlay_caret = self.focused && !block && self.drop_caret.is_none();
+        if overlay_caret {
+            carets.caret_overlay = true;
+            carets.caret_opacity = alpha;
+        }
         // Carets are ordered: those on one row share its display columns.
         let mut caret_row = None;
         for r in visible_carets {
@@ -3851,13 +3859,12 @@ impl View {
             }
             let caret = self.drawn_caret_in(e, r.b, &mut caret_row);
             let mut color = global("caret");
-            color[3] *= alpha * if e.command_mode() { 0.45 } else { 1. };
+            if !overlay_caret {
+                color[3] *= alpha * if e.command_mode() { 0.45 } else { 1. };
+            }
             if self.focused || self.show_inactive_caret {
                 // Block fills share the text background pass, below glyphs. Thin
                 // insertion carets retain their existing foreground layer.
-                let block = e.command_mode()
-                    || e.settings.bool("block_caret", false)
-                    || e.preferences.caret_style == "block";
                 if block && !e.command_mode() && alpha > 0. {
                     for (i, run) in layer.text.iter().enumerate().filter(|(_, run)| {
                         run.baseline as f64 >= caret.y
@@ -3879,9 +3886,7 @@ impl View {
                 } else {
                     &mut carets
                 };
-                if (e.command_mode()
-                    || e.settings.bool("block_caret", false)
-                    || e.preferences.caret_style == "block")
+                if block
                     && scheme.block_caret_corner_radius() > 0.
                     && scheme.block_caret_corner_style() != vel_color_scheme::CornerStyle::Square
                 {

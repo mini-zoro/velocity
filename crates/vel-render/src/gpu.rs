@@ -120,6 +120,8 @@ pub struct Renderer {
     screen: wgpu::Buffer,
     screen_bind: wgpu::BindGroup,
     prepared_generation: Option<u64>,
+    prepared_scale: f32,
+    caret_slots: Vec<(usize, f32)>,
     instances: wgpu::Buffer,
     capacity: u64,
     small_frames: u32,
@@ -347,6 +349,8 @@ impl Renderer {
             screen,
             screen_bind,
             prepared_generation: None,
+            prepared_scale: 0.,
+            caret_slots: Vec::new(),
             instances,
             capacity,
             small_frames: 0,
@@ -386,12 +390,16 @@ impl Renderer {
             bytemuck::cast_slice(&[width as f32, height as f32, 0., 0.]),
         );
         self.offscreen = None;
+        self.caret_slots.clear();
+        self.prepared_generation = None;
     }
     /// Resets shared atlas placements and drops this renderer's shaped layouts.
     pub fn reset_fonts(&mut self) {
         self.gpu.atlas.borrow_mut().reset(false);
         self.gpu.trim_layouts();
         self.invalidate_prepared();
+        self.caret_slots.clear();
+        self.prepared_generation = None;
     }
     /// A prepared first frame no longer represents this window's font settings.
     /// Layout entries are keyed by font identity and fallback generation.
@@ -408,6 +416,8 @@ impl Renderer {
         if capacity < self.capacity && self.gpu.check_device().is_ok() {
             self.instances = make_instances(&self.gpu.device, capacity);
             self.capacity = capacity;
+            self.caret_slots.clear();
+            self.prepared_generation = None;
         }
         self.data
             .shrink_to((self.capacity as usize) / size_of::<Instance>());
@@ -440,9 +450,15 @@ impl Renderer {
             };
             if bytes > 0 {
                 self.invalidate_prepared();
+                self.caret_slots.clear();
+                self.prepared_generation = None;
             }
             bytes
         };
+        if pressure && atlas_bytes > 0 {
+            self.caret_slots.clear();
+            self.prepared_generation = None;
+        }
         // In-flight commands keep their resources until completion. Reap what
         // has already finished, never wait for a drawable or for the device.
         let _ = self.gpu.device.poll(wgpu::PollType::Poll);
@@ -511,6 +527,8 @@ impl Renderer {
         let mut layouts = gpu.layouts.borrow_mut();
         self.data.clear();
         self.batches.clear();
+        self.caret_slots.clear();
+        self.prepared_scale = scale;
         self.minimap_batches = 0..0;
         self.background = scene.background;
         for (layer_index, layer) in scene.layers.iter().enumerate() {
@@ -637,10 +655,16 @@ impl Renderer {
 
             let first = self.data.len() as u32;
             for r in &layer.rects {
+                let mut color = r.color;
+                if layer.caret_overlay {
+                    let base_alpha = color[3];
+                    color[3] = base_alpha * layer.caret_opacity;
+                    self.caret_slots.push((self.data.len(), base_alpha));
+                }
                 let mut q = quad(
                     r.rect,
                     r.clip,
-                    r.color,
+                    color,
                     scale,
                     [r.radius.max(0.) * scale, 0., 0., 0.],
                     PrimitiveKind::Rect,
@@ -1047,6 +1071,41 @@ impl Renderer {
         self.prepare(scene, fonts, scale)?;
         self.draw(false, query)
     }
+    /// Whether the last prepared GPU instance buffer can be reused in place for
+    /// a caret-opacity-only frame at `scale`.
+    pub fn can_render_caret_opacity(&self, scale: f32) -> bool {
+        self.surface.is_some()
+            && self.offscreen.is_none()
+            && !self.caret_slots.is_empty()
+            && self.prepared_scale.to_bits() == scale.to_bits()
+            && self.prepared_generation == Some(self.gpu.atlas.borrow().generation())
+    }
+    /// Updates only the recorded caret overlay instance alphas in the existing
+    /// GPU buffer without rebuilding the scene or re-uploading static instances.
+    fn patch_caret_opacity(&mut self, opacity: f32) -> Result<(), String> {
+        self.gpu.check_device()?;
+        let stride = size_of::<Instance>() as u64;
+        for &(index, base_alpha) in &self.caret_slots {
+            let instance = &mut self.data[index];
+            instance.color[3] = base_alpha * opacity;
+            self.gpu.queue.write_buffer(
+                &self.instances,
+                index as u64 * stride,
+                bytemuck::bytes_of(instance),
+            );
+        }
+        Ok(())
+    }
+    /// Renders a caret-blink-only frame by patching only the caret overlay
+    /// instances in the cached GPU buffer.
+    pub fn render_caret_opacity(
+        &mut self,
+        opacity: f32,
+        query: Option<u32>,
+    ) -> Result<Option<FrameTimes>, String> {
+        self.patch_caret_opacity(opacity)?;
+        self.draw(false, query)
+    }
     /// Submits nothing but this frame's staged buffer and texture writes. Without a
     /// drawable (a minimized or fully covered window) the frame is dropped after
     /// `prepare`, and wgpu keeps each write's staging buffer until some submission
@@ -1224,9 +1283,12 @@ impl Renderer {
         scene: &Scene,
         fonts: &mut Fonts,
         scale: f32,
-        [width, height]: [u32; 2],
+        size: [u32; 2],
     ) -> Result<Vec<u8>, String> {
         self.prepare(scene, fonts, scale)?;
+        self.read_prepared_rgba(size)
+    }
+    fn read_prepared_rgba(&mut self, [width, height]: [u32; 2]) -> Result<Vec<u8>, String> {
         let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen readback"),
             size: wgpu::Extent3d {

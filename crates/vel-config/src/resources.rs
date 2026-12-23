@@ -1,19 +1,59 @@
 //! Package resources with zip/loose overrides and deterministic User-last order.
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs,
+    fmt, fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 const MAX_LOOSE_DEPTH: usize = 32;
 const MAX_LOOSE_ENTRIES: usize = 50_000;
+/// Shipped embedded bytes decoded on first access and cached for the process lifetime.
+pub struct DeferredBytes {
+    blobs: &'static [u8],
+    start: usize,
+    end: usize,
+    decode: fn(&[u8]) -> Box<[u8]>,
+    decoded: OnceLock<Box<[u8]>>,
+}
+impl DeferredBytes {
+    /// Creates a lazy embedded payload backed by a slice of a static compressed blob.
+    pub const fn new(
+        blobs: &'static [u8],
+        start: usize,
+        end: usize,
+        decode: fn(&[u8]) -> Box<[u8]>,
+    ) -> Self {
+        Self {
+            blobs,
+            start,
+            end,
+            decode,
+            decoded: OnceLock::new(),
+        }
+    }
+    /// Returns the decoded payload, decompressing at most once.
+    pub fn get(&self) -> &[u8] {
+        self.decoded
+            .get_or_init(|| (self.decode)(&self.blobs[self.start..self.end]))
+    }
+}
+impl fmt::Debug for DeferredBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeferredBytes")
+            .field("compressed_len", &(self.end - self.start))
+            .field("decoded", &self.decoded.get().is_some())
+            .finish()
+    }
+}
 /// Backing bytes of a package resource. Image files from archives and loose folders are
 /// shared with UI consumers instead of being copied into a second map.
 #[derive(Clone, Debug)]
 pub enum ResourceBytes {
     /// Shipped embedded data, borrowed from the binary.
     Static(&'static [u8]),
+    /// Shipped compressed data, decompressed on first read into a static slot.
+    Deferred(&'static DeferredBytes),
     /// Non-image resource data owned by the resource map.
     Owned(Vec<u8>),
     /// Image resource data shared by reference.
@@ -32,6 +72,7 @@ impl ResourceBytes {
         match self {
             Self::Shared(bytes) => Arc::clone(bytes),
             Self::Static(bytes) => Arc::from(*bytes),
+            Self::Deferred(bytes) => Arc::from(bytes.get()),
             Self::Owned(bytes) => Arc::from(bytes.as_slice()),
         }
     }
@@ -41,6 +82,7 @@ impl std::ops::Deref for ResourceBytes {
     fn deref(&self) -> &[u8] {
         match self {
             Self::Static(bytes) => bytes,
+            Self::Deferred(bytes) => bytes.get(),
             Self::Owned(bytes) => bytes,
             Self::Shared(bytes) => bytes,
         }
@@ -121,6 +163,23 @@ impl Resources {
             Resource {
                 path: path.into(),
                 bytes: ResourceBytes::Static(bytes),
+                origin,
+                tier: Tier::Shipped,
+            },
+        );
+    }
+    /// Registers compressed shipped data without opening a file or decompressing at startup.
+    pub fn insert_embedded_deferred(
+        &mut self,
+        path: &str,
+        bytes: &'static DeferredBytes,
+        origin: PathBuf,
+    ) {
+        self.entries.insert(
+            path.into(),
+            Resource {
+                path: path.into(),
+                bytes: ResourceBytes::Deferred(bytes),
                 origin,
                 tier: Tier::Shipped,
             },

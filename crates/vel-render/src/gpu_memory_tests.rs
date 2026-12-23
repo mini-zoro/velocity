@@ -564,3 +564,74 @@ fn idle_trim_keeps_small_atlas_and_releases_bloated_atlas() {
     let _ = renderer.render_rgba(&small, &mut fonts, 1.).unwrap();
     assert!(renderer.memory_cache_bytes().0 <= super::IDLE_ATLAS_SHRINK_BYTES);
 }
+
+#[test]
+fn caret_opacity_patch_matches_full_scene_rebuild_pixel_for_pixel() {
+    let Ok(mut renderer) = Renderer::offscreen(64, 32) else {
+        return;
+    };
+    let mut fonts = Fonts::load().unwrap();
+    let clip = Rect {
+        x: 0.,
+        y: 0.,
+        width: 64.,
+        height: 32.,
+    };
+    let make_scene = |opacity: f32| Scene {
+        background: [0.1, 0.1, 0.15, 1.],
+        layers: vec![
+            Layer {
+                rects: vec![SolidRect {
+                    rect: Rect {
+                        x: 4.,
+                        y: 4.,
+                        width: 20.,
+                        height: 20.,
+                    },
+                    clip,
+                    radius: 0.,
+                    color: [0.2, 0.5, 0.8, 1.],
+                }]
+                .into(),
+                ..Default::default()
+            },
+            Layer {
+                caret_overlay: true,
+                caret_opacity: opacity,
+                rects: vec![SolidRect {
+                    rect: Rect {
+                        x: 30.,
+                        y: 6.,
+                        width: 2.,
+                        height: 18.,
+                    },
+                    clip,
+                    radius: 0.,
+                    color: [1., 1., 1., 0.9],
+                }]
+                .into(),
+                ..Default::default()
+            },
+        ],
+    };
+
+    // Prepare once at full opacity, then patch to 0.0, 0.5, and 1.0 without calling prepare().
+    let initial = make_scene(1.);
+    let full_1 = renderer.render_rgba(&initial, &mut fonts, 1.).unwrap();
+    let full_0 = {
+        let mut r = Renderer::offscreen(64, 32).unwrap();
+        r.render_rgba(&make_scene(0.), &mut fonts, 1.).unwrap()
+    };
+    let full_half = {
+        let mut r = Renderer::offscreen(64, 32).unwrap();
+        r.render_rgba(&make_scene(0.5), &mut fonts, 1.).unwrap()
+    };
+    assert_ne!(full_1, full_0);
+    assert_eq!(renderer.caret_slots.len(), 1);
+
+    for (opacity, expected) in [(0.0_f32, &full_0), (0.5, &full_half), (1.0, &full_1)] {
+        renderer.patch_caret_opacity(opacity).unwrap();
+        let patched = renderer.read_prepared_rgba([64, 32]).unwrap();
+        assert_eq!(&patched, expected, "mismatch at opacity {opacity}");
+    }
+}

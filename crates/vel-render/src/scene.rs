@@ -154,6 +154,11 @@ pub struct Layer {
     pub contours: Vec<crate::selection::Contour>,
     /// Marks the overview layer for isolated GPU timestamp measurements.
     pub minimap: bool,
+    /// Marks a caret-only overlay layer whose rect alphas can be patched in
+    /// place on caret-blink frames without rebuilding the scene.
+    pub caret_overlay: bool,
+    /// Opacity multiplier applied to `rects` when `caret_overlay` is true.
+    pub caret_opacity: f32,
     /// Shadows behind other primitives.
     pub shadows: Vec<Shadow>,
     /// Selection, gutter, caret and rounded panels.
