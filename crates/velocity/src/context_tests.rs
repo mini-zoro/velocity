@@ -99,6 +99,14 @@ fn reveal_in_finder_uses_the_platform_file_manager_name() {
             .any(|caption| caption == "Reveal in Explorer")
     );
     assert!(!windows.iter().any(|caption| caption == "Reveal in Finder"));
+    let linux = captions("Linux");
+    assert!(
+        linux
+            .iter()
+            .any(|caption| caption == "Open Containing Folder")
+    );
+    assert!(!linux.iter().any(|caption| caption == "Reveal in Finder"));
+    assert!(!linux.iter().any(|caption| caption == "Reveal in Explorer"));
 }
 
 #[test]

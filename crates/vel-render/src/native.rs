@@ -1,11 +1,13 @@
 //! CoreText discovery and bitmap fallback, adapted from the P0 prototype.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub type NativeFont = vel_platform::fonts::FontDescriptor;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn font_location(name: &str) -> Result<(std::path::PathBuf, String, NativeFont), String> {
-    let face = vel_platform::fonts::font_named(name)
-        .ok_or_else(|| format!("Windows font family {name} is unavailable"))?;
+    let face = vel_platform::fonts::font_named(name).ok_or_else(|| {
+        let platform = if cfg!(windows) { "Windows" } else { "Linux" };
+        format!("{platform} font family {name} is unavailable")
+    })?;
     Ok((face.path.clone(), face.postscript_name.clone(), face))
 }
 #[cfg(target_os = "macos")]
@@ -144,8 +146,8 @@ pub fn font_variation(_: &NativeFont) -> Vec<(u32, f32)> {
     Vec::new()
 }
 
-/// Resolves file-backed weights and styles from the Windows system font set.
-#[cfg(windows)]
+/// Resolves file-backed weights and styles from the system font set.
+#[cfg(any(windows, target_os = "linux"))]
 pub fn font_variant(
     original: &NativeFont,
     style: crate::scene::FontStyle,

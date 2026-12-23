@@ -21,7 +21,7 @@ pub use crate::images::remote::enable as enable_remote_images;
 pub struct Metrics {
     images: crate::images::Images,
     cache: RefCell<HashMap<u64, (String, TextStyle, TextMetrics)>>,
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     native: RefCell<Option<vel_render::font::Fonts>>,
 }
 impl std::fmt::Debug for Metrics {
@@ -37,7 +37,7 @@ impl Metrics {
     }
     pub(crate) fn trim_caches(&self) -> usize {
         *self.cache.borrow_mut() = HashMap::new();
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         if let Some(fonts) = self.native.borrow_mut().as_mut() {
             fonts.trim_shaping();
         }
@@ -57,7 +57,7 @@ impl Metrics {
     /// Polls completed image decodes and reports whether layouts should be invalidated.
     pub fn poll_images(&self) -> bool {
         let changed = self.images.poll() | remote::poll();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self
             .native
             .borrow_mut()
@@ -71,7 +71,7 @@ impl Metrics {
     }
     /// Whether the host should schedule a bounded worker poll.
     pub fn images_pending(&self) -> bool {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self
             .native
             .borrow()
@@ -83,12 +83,12 @@ impl Metrics {
         self.images.pending() || remote::pending()
     }
     /// Whether native text shaping has been explicitly initialized.
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     pub fn native_enabled(&self) -> bool {
         self.native.borrow().is_some()
     }
     /// Enables the existing native font/fallback stack. Never called by headless modes/tests.
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     pub fn enable_native(&self) -> Result<(), String> {
         let mut fonts = vel_render::font::Fonts::load_shared()?;
         fonts.shape_ui("M世界 👋", "system-ui", 12., FontStyle::default());
@@ -96,8 +96,8 @@ impl Metrics {
         self.cache.borrow_mut().clear();
         Ok(())
     }
-    /// Releases native font resources when a Windows handler becomes a reopen template.
-    #[cfg(windows)]
+    /// Releases native font resources when a Windows/Linux handler becomes a reopen template.
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn disable_native(&self) {
         self.native.borrow_mut().take();
         self.cache.borrow_mut().clear();
@@ -126,7 +126,7 @@ impl FontMetrics for Metrics {
         {
             return *metrics;
         }
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         let native = self.native.borrow_mut().as_mut().map(|fonts| {
             let run = fonts.shape_ui(
                 text,
@@ -148,9 +148,9 @@ impl FontMetrics for Metrics {
             ascent: style.font_size * 0.8,
             descent: style.font_size * 0.2,
         };
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         let metrics = native.unwrap_or_else(estimate);
-        #[cfg(not(any(target_os = "macos", windows)))]
+        #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
         let metrics = estimate();
         let mut cache = self.cache.borrow_mut();
         if cache.len() >= 4096 {

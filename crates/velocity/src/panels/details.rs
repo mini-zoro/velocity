@@ -2258,7 +2258,7 @@ mod tests {
     fn every_quick_panel_paints_a_localized_footer_with_platform_keys() {
         let (mut w, mut p) = setup("text");
         p.message = "stale find message".into();
-        let (enter, escape, split) = if cfg!(windows) {
+        let (enter, escape, split) = if cfg!(any(windows, target_os = "linux")) {
             ("Enter", "Esc", "Ctrl+Enter")
         } else {
             ("↩", "⎋", "⌘↩ / ⌃↩")

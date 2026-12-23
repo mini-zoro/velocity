@@ -62,12 +62,19 @@ fn rotate(path: &Path) -> io::Result<File> {
 }
 
 pub fn log_path(endpoint: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
     let dir = std::env::var_os("VELOCITY_LOG_DIR")
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Logs/Velocity"))
-        })
-        .ok_or_else(|| io::Error::other("GUI logging needs HOME or VELOCITY_LOG_DIR"))?;
+        });
+    #[cfg(not(target_os = "macos"))]
+    let dir = vel_config::paths::linux_log_dir(
+        std::env::var_os("VELOCITY_LOG_DIR").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    );
+    let dir = dir.ok_or_else(|| io::Error::other("GUI logging needs HOME or VELOCITY_LOG_DIR"))?;
     let dir = std::path::absolute(dir)?;
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let profile = endpoint
@@ -132,7 +139,8 @@ pub fn gui_command(exe: &Path, log: io::Result<PathBuf>) -> io::Result<Command> 
     }
     // Snapshot first: no directory iteration or allocation after fork. Newly
     // created stdio and the Command exec-error pipe already use close-on-exec.
-    let inherited_fds: Vec<i32> = fs::read_dir("/dev/fd")?
+    let inherited_fds: Vec<i32> = fs::read_dir("/dev/fd")
+        .or_else(|_| fs::read_dir("/proc/self/fd"))?
         .filter_map(|item| item.ok()?.file_name().to_str()?.parse().ok())
         .filter(|&fd| fd > libc::STDERR_FILENO)
         .collect();

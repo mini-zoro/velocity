@@ -39,3 +39,12 @@ windows-sys = { version = "=0.101.0", features = [
     "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
+fontdb = "=0.24.0"
+raw-window-handle = "=0.6.2"
+rfd = { version = "=0.18.0", default-features = false, features = ["gtk3"] }
+softbuffer = { version = "=0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+swash = "=0.2.10"
+winit = { version = "=0.30.13", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "rwh_06"] }

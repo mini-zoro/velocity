@@ -1,7 +1,7 @@
 //! Headless kernel process clocks, resident size and physical footprint.
 //! Adapted from Velocity’s macOS P0 prototype.
 use std::time::SystemTime;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Read the kernel's process birth time, including loader work before Rust main.
@@ -41,9 +41,22 @@ pub fn process_birth() -> Result<SystemTime, String> {
             .ok_or("invalid process birth time")?;
         Ok(UNIX_EPOCH + Duration::from_nanos(ticks * 100))
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
     {
-        Err("process birth measurement requires macOS".into())
+        let proc_stat = std::fs::read_to_string("/proc/stat").map_err(|e| e.to_string())?;
+        let self_stat = std::fs::read_to_string("/proc/self/stat").map_err(|e| e.to_string())?;
+        // SAFETY: `sysconf(_SC_CLK_TCK)` is a thread-safe POSIX query taking no pointers.
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        let clk_tck = u64::try_from(ticks)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| format!("invalid _SC_CLK_TCK ({ticks})"))?;
+        parse_linux_process_birth(&proc_stat, &self_stat, clk_tck)
+            .ok_or_else(|| "could not parse /proc/stat or /proc/self/stat".into())
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    {
+        Err("process birth measurement requires macOS, Windows or Linux".into())
     }
 }
 /// Current resident size, not the high-water RSS returned by getrusage.
@@ -86,9 +99,25 @@ pub fn rss_bytes() -> Result<u64, String> {
         }
         Ok(counters.WorkingSetSize as u64)
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
     {
-        Err("RSS measurement requires macOS task_info".into())
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query taking no pointers.
+        let page_raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if let Ok(page_size) = u64::try_from(page_raw)
+            && page_size > 0
+            && let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+            && let Some(bytes) = parse_linux_statm_rss(&statm, page_size)
+        {
+            return Ok(bytes);
+        }
+        let status = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+        parse_linux_status_kib(&status, "VmRSS:")
+            .map(|kib| kib.saturating_mul(1024))
+            .ok_or_else(|| "VmRSS unavailable in /proc/self/status".into())
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    {
+        Err("RSS measurement requires macOS, Windows or Linux".into())
     }
 }
 
@@ -145,6 +174,79 @@ pub fn thread_cpu() -> Result<Duration, String> {
     }
     let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
     Ok(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_process_birth(proc_stat: &str, self_stat: &str, clk_tck: u64) -> Option<SystemTime> {
+    if clk_tck == 0 {
+        return None;
+    }
+    let btime: u64 = proc_stat.lines().find_map(|line| {
+        let rest = line.strip_prefix("btime ")?;
+        rest.split_whitespace().next()?.parse().ok()
+    })?;
+    // `comm` is enclosed in parentheses and may contain spaces or nested parens.
+    let after_comm = self_stat.get(self_stat.rfind(')')? + 1..)?;
+    // Field 3 (`state`) is token 0 after `)`; field 22 (`starttime`) is token 19.
+    let start_ticks: u64 = after_comm.split_whitespace().nth(19)?.parse().ok()?;
+    let secs = start_ticks / clk_tck;
+    let nanos = ((start_ticks % clk_tck) as u128 * 1_000_000_000 / u128::from(clk_tck)) as u32;
+    Some(UNIX_EPOCH + Duration::from_secs(btime.saturating_add(secs)) + Duration::new(0, nanos))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_statm_rss(statm: &str, page_size: u64) -> Option<u64> {
+    let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    resident_pages.checked_mul(page_size)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_status_kib(status: &str, prefix: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix(prefix)?;
+        rest.split_whitespace().next()?.parse().ok()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_rusage(who: libc::c_int) -> Result<libc::rusage, String> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: `usage` points to a valid writable `libc::rusage` for `getrusage`.
+    if unsafe { libc::getrusage(who, usage.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: Successful `getrusage` initializes the full `rusage` struct.
+    Ok(unsafe { usage.assume_init() })
+}
+
+#[cfg(target_os = "linux")]
+fn rusage_cpu_duration(usage: &libc::rusage) -> Duration {
+    let part = |tv: libc::timeval| {
+        Duration::from_secs(tv.tv_sec.max(0) as u64)
+            + Duration::from_micros(tv.tv_usec.max(0) as u64)
+    };
+    part(usage.ru_utime) + part(usage.ru_stime)
+}
+
+/// High-water resident set size reported by `getrusage(RUSAGE_SELF)` on Linux, in bytes.
+#[cfg(target_os = "linux")]
+pub fn peak_rss_bytes() -> Result<u64, String> {
+    let usage = linux_rusage(libc::RUSAGE_SELF)?;
+    Ok((usage.ru_maxrss.max(0) as u64).saturating_mul(1024))
+}
+
+/// Total user and kernel CPU time for the Linux process via `getrusage`.
+#[cfg(target_os = "linux")]
+pub fn process_cpu_ms() -> Result<f64, String> {
+    let usage = linux_rusage(libc::RUSAGE_SELF)?;
+    Ok(rusage_cpu_duration(&usage).as_secs_f64() * 1000.)
+}
+
+/// Total user and kernel CPU time for the calling Linux thread via `getrusage`.
+#[cfg(target_os = "linux")]
+pub fn thread_cpu() -> Result<Duration, String> {
+    let usage = linux_rusage(libc::RUSAGE_THREAD)?;
+    Ok(rusage_cpu_duration(&usage))
 }
 
 // Stable TASK_VM_INFO revision 1 prefix from the macOS SDK's mach/task_info.h.
@@ -264,11 +366,10 @@ fn checked_footprint(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(target_os = "macos", windows))]
     use super::*;
     #[test]
     fn kernel_readings_are_plausible_without_gpu() {
-        #[cfg(any(target_os = "macos", windows))]
+        #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
         {
             let birth = process_birth().unwrap();
             let age = SystemTime::now().duration_since(birth).unwrap();
@@ -276,7 +377,37 @@ mod tests {
             assert!(rss_bytes().unwrap() > 0);
             #[cfg(target_os = "macos")]
             assert!(phys_footprint_bytes().unwrap() > 0);
+            #[cfg(target_os = "linux")]
+            {
+                assert!(peak_rss_bytes().unwrap() >= rss_bytes().unwrap() / 2);
+                assert!(process_cpu_ms().unwrap() >= 0.);
+                assert!(thread_cpu().is_ok());
+            }
         }
+    }
+
+    #[test]
+    fn linux_proc_parsers_handle_nested_comm_parens_and_missing_fields() {
+        let proc_stat = "cpu  10 0 20 1000\nbtime 1700000000\nprocesses 42\n";
+        // Field 1: pid, Field 2: comm with spaces & parens, Field 3: 'R', Fields 4..21: 18 zeros, Field 22: 250 ticks.
+        let self_stat = "9876 (velocity (worker) 1) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 250 99999 128\n";
+        let birth = parse_linux_process_birth(proc_stat, self_stat, 100).unwrap();
+        assert_eq!(
+            birth,
+            UNIX_EPOCH + Duration::from_secs(1_700_000_002) + Duration::from_millis(500)
+        );
+        assert!(parse_linux_process_birth(proc_stat, self_stat, 0).is_none());
+        assert!(parse_linux_process_birth("cpu 1 2\n", self_stat, 100).is_none());
+
+        assert_eq!(
+            parse_linux_statm_rss("1024 256 128 10 0 120 0\n", 4096),
+            Some(256 * 4096)
+        );
+        assert_eq!(parse_linux_statm_rss("1024\n", 4096), None);
+        assert_eq!(
+            parse_linux_status_kib("Name:\tvelocity\nVmRSS:\t   12345 kB\n", "VmRSS:"),
+            Some(12345)
+        );
     }
 
     #[cfg(target_os = "macos")]

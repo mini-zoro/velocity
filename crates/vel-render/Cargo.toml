@@ -31,6 +31,11 @@ pollster = "=1.0.1"
 raw-window-handle = "=0.6.2"
 wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "wgsl", "std", "parking_lot"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+pollster = "=1.0.1"
+raw-window-handle = "=0.6.2"
+wgpu = { version = "=30.0.2", default-features = false, features = ["vulkan", "gles", "wgsl", "std", "parking_lot"] }
+
 [dev-dependencies]
 # Internal resource counters for the GPU memory regression tests only.
 wgpu = { version = "=30.0.2", default-features = false, features = ["counters"] }

@@ -47,6 +47,7 @@ pub(crate) enum Style {
 pub(crate) enum Platform {
     Macos,
     Windows,
+    Linux,
 }
 
 impl Platform {
@@ -54,6 +55,7 @@ impl Platform {
         match self {
             Self::Macos => cfg!(target_os = "macos"),
             Self::Windows => cfg!(windows),
+            Self::Linux => cfg!(target_os = "linux"),
         }
     }
 }
@@ -252,8 +254,10 @@ pub(super) fn expand_label(label: &'static str, tr: &vel_i18n::Translator) -> St
     if label.contains("{file_manager}") {
         let manager = if cfg!(windows) {
             tr.tr("File Explorer")
-        } else {
+        } else if cfg!(target_os = "macos") {
             tr.tr("Finder")
+        } else {
+            tr.tr("File Manager")
         };
         tr.tr_fmt(label, &[("file_manager", manager.into_owned())])
     } else {
@@ -263,7 +267,20 @@ pub(super) fn expand_label(label: &'static str, tr: &vel_i18n::Translator) -> St
 
 /// Resolves the key and system names in a description for the platform being built.
 pub(crate) fn platform_text(text: &str) -> String {
+    #[cfg(target_os = "linux")]
+    return platform_text_linux(text);
+    #[cfg(not(target_os = "linux"))]
     platform_text_for(text, cfg!(windows))
+}
+
+/// `{alt}`, `{command}` and `{os}` read Alt, Ctrl, Linux on Linux, in every language.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn platform_text_linux(text: &str) -> String {
+    [("{alt}", "Alt"), ("{command}", "Ctrl"), ("{os}", "Linux")]
+        .into_iter()
+        .fold(text.to_owned(), |text, (token, name)| {
+            text.replace(token, name)
+        })
 }
 
 /// `{alt}`, `{command}` and `{os}` read Option, Command, macOS on a Mac and Alt, Ctrl,
@@ -307,14 +324,14 @@ pub(super) fn catalog(key: &str) -> Option<bool> {
     }
 }
 
-/// Windows names its default key bindings file for the platform, like the menu does.
+/// Windows and Linux name their default key bindings file for the platform, like the menu does.
 pub(crate) fn platform_args(args: &Value) -> Value {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         let mut args = args.clone();
-        crate::workspace::use_windows_keymap_paths(&mut args);
+        crate::workspace::use_platform_keymap_paths(&mut args);
         args
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     args.clone()
 }
