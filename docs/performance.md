@@ -267,7 +267,8 @@ snapshots of the document (about half a second after the close; 150 ms for a
 close of 8 MiB or more) and until input has been quiet for 750 ms; closes within
 two seconds coalesce, and a continuous burst releases at least every two seconds.
 Every cache trim the watchdog performs returns the working set as well, and the
-Windows watchdog engages above 96 MiB plus twice the loaded document bytes.
+Windows and Linux watchdogs engage above 96 MiB plus twice the loaded document
+bytes (with a 30 s background cadence).
 Closing a window runs the same release for its surface and frame buffers. A
 document that is in no workbench group is never painted, so a trim also asks its
 highlighter to drop the memoized line transitions behind the already computed
