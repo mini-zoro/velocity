@@ -5,7 +5,7 @@ use std::{
     hash::{Hash, Hasher},
     sync::Arc,
 };
-const LAYOUT_BYTES: usize = 4 * 1024 * 1024;
+const LAYOUT_BYTES: usize = 2 * 1024 * 1024;
 /// Font size and font-set identity affecting layout.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct LayoutStyle {
@@ -39,21 +39,28 @@ impl Cached {
 pub struct LineLayoutCache {
     entries: HashMap<(u64, LayoutStyle), usize>,
     slots: Vec<Cached>,
+    free: Vec<usize>,
     oldest: Option<usize>,
     newest: Option<usize>,
     maximum: usize,
     bytes: usize,
+    budget: usize,
 }
 impl LineLayoutCache {
     /// Creates a cache with a bounded number of visible/recent lines.
     pub fn new(maximum: usize) -> Self {
+        Self::with_budget(maximum, LAYOUT_BYTES)
+    }
+    fn with_budget(maximum: usize, budget: usize) -> Self {
         Self {
             entries: HashMap::new(),
             slots: Vec::new(),
+            free: Vec::new(),
             oldest: None,
             newest: None,
             maximum: maximum.max(1),
             bytes: 0,
+            budget,
         }
     }
     fn key(text: &str, style: LayoutStyle) -> (u64, LayoutStyle) {
@@ -75,23 +82,34 @@ impl LineLayoutCache {
     /// Inserts a shaped line; very long lines stay uncached to bound memory.
     pub fn insert(&mut self, text: &str, style: LayoutStyle, glyphs: Arc<[ShapedGlyph]>) {
         let charge = 256 + text.len() * 2 + size_of_val(glyphs.as_ref());
-        if text.len() > 16_384 || charge > LAYOUT_BYTES {
+        if text.len() > 16_384 || charge > self.budget {
             return;
         }
-        if self.bytes + charge > LAYOUT_BYTES {
-            *self = Self::new(self.maximum);
-        }
         let key = Self::key(text, style);
-        // Updating an existing key (including a hash collision) needs no eviction.
-        let slot = if let Some(&slot) = self.entries.get(&key) {
+        // Updating an existing key (including a hash collision) needs no eviction
+        // beyond reclaiming enough room for the replacement payload.
+        let mut reuse = None;
+        if let Some(&slot) = self.entries.get(&key) {
             self.bytes -= self.slots[slot].bytes();
             self.unlink(slot);
+            reuse = Some(slot);
+        }
+        while self.bytes + charge > self.budget {
+            let Some(slot) = self.evict_oldest() else {
+                break;
+            };
+            if reuse.is_none() {
+                reuse = Some(slot);
+            } else {
+                self.free.push(slot);
+            }
+        }
+        let slot = if let Some(slot) = reuse {
             slot
-        } else if self.slots.len() == self.maximum {
-            let slot = self.oldest.expect("a full cache has an oldest entry");
-            self.bytes -= self.slots[slot].bytes();
-            self.entries.remove(&self.slots[slot].key);
-            self.unlink(slot);
+        } else if self.entries.len() == self.maximum {
+            self.evict_oldest()
+                .expect("a full cache has an oldest entry")
+        } else if let Some(slot) = self.free.pop() {
             slot
         } else {
             self.slots.push(Cached {
@@ -106,11 +124,24 @@ impl LineLayoutCache {
         let entry = &mut self.slots[slot];
         entry.key = key;
         entry.text.clear();
+        if entry.text.capacity() > text.len().saturating_mul(2).max(256) {
+            entry.text.shrink_to(text.len());
+        }
         entry.text.push_str(text);
         entry.glyphs = glyphs;
         self.bytes += entry.bytes();
         self.entries.insert(key, slot);
         self.append(slot);
+    }
+    fn evict_oldest(&mut self) -> Option<usize> {
+        let slot = self.oldest?;
+        self.bytes -= self.slots[slot].bytes();
+        self.entries.remove(&self.slots[slot].key);
+        self.unlink(slot);
+        // Drop heap payloads immediately so evicted slots do not retain line strings.
+        self.slots[slot].text = String::new();
+        self.slots[slot].glyphs = Arc::from([]);
+        Some(slot)
     }
     fn unlink(&mut self, slot: usize) {
         let Cached { older, newer, .. } = self.slots[slot];
@@ -261,5 +292,28 @@ mod tests {
         cache.insert(&"x".repeat(16_385), style, Arc::from([]));
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.oldest, cache.newest);
+    }
+
+    #[test]
+    fn byte_budget_evicts_oldest_incrementally_instead_of_clearing_all() {
+        let style = LayoutStyle {
+            font_style: Default::default(),
+            px64: 832,
+            font_set: (0, 0),
+            font_epoch: 0,
+        };
+        // Fit two entries (~300 bytes each), then insert a third that exceeds the budget.
+        let mut cache = LineLayoutCache::with_budget(16, 700);
+        cache.insert("first-line-aaaa", style, Arc::from([]));
+        cache.insert("second-line-bbb", style, Arc::from([]));
+        assert_eq!(cache.len(), 2);
+        // Touch first so second becomes the oldest entry.
+        assert!(cache.get("first-line-aaaa", style).is_some());
+        cache.insert("third-line-cccc", style, Arc::from([]));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get("first-line-aaaa", style).is_some());
+        assert!(cache.get("third-line-cccc", style).is_some());
+        assert!(cache.get("second-line-bbb", style).is_none());
+        assert!(cache.storage_bytes() <= 700);
     }
 }

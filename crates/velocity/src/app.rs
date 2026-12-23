@@ -7006,6 +7006,7 @@ impl AppHandler for App {
             self.sessions.borrow_mut().active_window = Some(self.session_id);
         }
         let mut scheduled_fast_poll = false;
+        let mut caret_only_tick = false;
         if self.startup_done
             && matches!(
                 self.options.mode,
@@ -7146,6 +7147,22 @@ impl AppHandler for App {
             {
                 return Ok(());
             }
+            caret_only_tick = ctx.reason == FrameReason::Timer
+                && !changed
+                && !loading_before
+                && caret_due
+                && !animating
+                && self.options.mode == Mode::Interactive
+                && !self.settings_window
+                && self.workspace.settings_page.is_none()
+                && self.view.focused
+                && self.view.drop_caret.is_none()
+                && self.tab_press.is_none()
+                && self.tab_slides.is_none()
+                && self.tab_landing.is_none()
+                && self.drag_select.is_none()
+                && self.drag_text.is_none()
+                && self.font_face == self.workspace.editor().preferences.font_face;
             self.caret_deadline = caret_deadline;
         }
         if self.font_face != self.workspace.editor().preferences.font_face {
@@ -7442,6 +7459,32 @@ impl AppHandler for App {
             {
                 query = Some(b.completed as u32);
             }
+        }
+        if caret_only_tick
+            && !self.tab_slides_active(Instant::now())
+            && !self.workspace.themes.ui.borrow().metrics.images_pending()
+            && self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.can_render_caret_opacity(w.scale_factor() as f32))
+        {
+            let alpha = self
+                .view
+                .caret_opacity(self.workspace.editor(), Instant::now());
+            let result = self
+                .renderer
+                .as_mut()
+                .ok_or("renderer missing")?
+                .render_caret_opacity(alpha, query)?;
+            if let Some(times) = result {
+                self.record(w, times, ctx.received)?;
+            } else {
+                self.retries += 1;
+                if w.is_visible() {
+                    w.request_frame_at(Instant::now() + Duration::from_millis(16));
+                }
+            }
+            return Ok(());
         }
         self.follow_live_pointer(Some(w));
         self.catch_up_tab_drag(Some(w), Instant::now());

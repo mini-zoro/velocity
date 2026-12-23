@@ -75,3 +75,23 @@ mod dumps {
         bincode::deserialize(&bytes)
     }
 }
+
+/// Compresses static bytes with zlib for compact binary embedding.
+pub fn compress_bytes(input: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(input)
+        .expect("compressing bytes into memory");
+    encoder
+        .finish()
+        .expect("finishing zlib compression into memory")
+}
+
+/// Decompresses zlib bytes produced by [`compress_bytes`].
+pub fn decompress_bytes(input: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(input).read_to_end(&mut out)?;
+    Ok(out)
+}

@@ -110,7 +110,11 @@ pub fn text_rgba(
                 }
             }
             for r in &layer.rects {
-                fill(r.rect, r.clip, r.color, r.radius);
+                let mut color = r.color;
+                if layer.caret_overlay {
+                    color[3] *= layer.caret_opacity;
+                }
+                fill(r.rect, r.clip, color, r.radius);
             }
         }
         for contour in &layer.contours {

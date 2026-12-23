@@ -62,14 +62,14 @@ pub struct LargeDocumentPolicy {
 impl Default for LargeDocumentPolicy {
     fn default() -> Self {
         Self {
-            viewport_bytes: 64 * 1024 * 1024,
+            viewport_bytes: 32 * 1024 * 1024,
             viewport_lines: 1_000_000,
             long_line_bytes: 16 * 1024,
             max_highlight_line_bytes: 1024 * 1024,
-            indexing_bytes: 64 * 1024 * 1024,
+            indexing_bytes: 32 * 1024 * 1024,
             wrap_bytes: 16 * 1024 * 1024,
             spell_bytes: 16 * 1024 * 1024,
-            diff_bytes: 64 * 1024 * 1024,
+            diff_bytes: 32 * 1024 * 1024,
             minimap_lines: 10_000,
         }
     }

@@ -21,9 +21,35 @@ pub(crate) enum Meta {
     Extensions(&'static [&'static str]),
 }
 
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) enum Data {
+    Raw(&'static [u8]),
+    Deferred(
+        &'static vel_config::resources::DeferredBytes,
+        fn() -> &'static [u8],
+    ),
+}
+
+impl Data {
+    pub(crate) fn as_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Raw(bytes) => bytes,
+            Self::Deferred(deferred, _) => deferred.get(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn decode_shipped(compressed: &[u8]) -> Box<[u8]> {
+    vel_syntax::decompress_bytes(compressed)
+        .expect("decompressing build-time shipped resource")
+        .into_boxed_slice()
+}
+
 struct File {
     path: &'static str,
-    data: Option<&'static [u8]>,
+    data: Option<Data>,
     meta: Meta,
 }
 
@@ -31,14 +57,19 @@ include!(concat!(env!("OUT_DIR"), "/shipped.rs"));
 
 pub(crate) fn register(roots: &[PathBuf], resources: &mut Resources) {
     for file in SHIPPED {
-        if let Some(bytes) = file.data {
+        if let Some(data) = file.data {
             let relative = file.path.strip_prefix("Packages/").expect("manifest path");
             let origin = roots
                 .iter()
                 .map(|root| root.join(relative))
                 .find(|path| path.is_file())
                 .unwrap_or_else(|| roots[0].join(relative));
-            resources.insert_embedded(file.path, bytes, origin);
+            match data {
+                Data::Raw(bytes) => resources.insert_embedded(file.path, bytes, origin),
+                Data::Deferred(bytes, _) => {
+                    resources.insert_embedded_deferred(file.path, bytes, origin)
+                }
+            }
         } else {
             resources.insert_shipped_plugin(file.path);
         }
@@ -57,10 +88,10 @@ pub(crate) fn grammar_metadata() -> impl Iterator<Item = (&'static str, &'static
     SHIPPED
         .iter()
         .filter(|file| file.path.ends_with(".tmPreferences"))
-        .map(|file| (file.path, file.data.expect("metadata resource")))
+        .map(|file| (file.path, file.data.expect("metadata resource").as_bytes()))
 }
 
-pub(crate) fn metadata(resource: &Resource) -> Option<(Meta, &'static [u8])> {
+pub(crate) fn metadata(resource: &Resource) -> Option<(Meta, Data)> {
     if !resource.shipped() {
         return None;
     }
@@ -311,7 +342,8 @@ mod tests {
                 .map(|root| root.join(relative))
                 .find(|path| path.is_file())
                 .unwrap_or_else(|| roots[0].join(relative));
-            if let Some(bytes) = file.data {
+            if let Some(data) = file.data {
+                let bytes = data.as_bytes();
                 assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", file.path);
                 if let Meta::Snippet {
                     scope,

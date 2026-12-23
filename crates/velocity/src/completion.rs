@@ -56,7 +56,7 @@ impl SnippetEntry {
 }
 impl Catalog {
     pub fn load(resources: &Resources, messages: &mut Vec<String>) -> Arc<Self> {
-        use crate::shipped::{Meta, metadata};
+        use crate::shipped::{Data, Meta, metadata};
         let mut catalog = Self::default();
         for resource in resources.matching(".sublime-snippet") {
             let parsed = match metadata(resource) {
@@ -67,12 +67,12 @@ impl Catalog {
                         description,
                     },
                     xml,
-                )) => Ok(SnippetEntry::Shipped(Arc::new(ShippedSnippet::new(
-                    scope,
-                    trigger,
-                    description,
-                    xml,
-                )))),
+                )) => Ok(SnippetEntry::Shipped(Arc::new(match xml {
+                    Data::Raw(bytes) => ShippedSnippet::new(scope, trigger, description, bytes),
+                    Data::Deferred(_, load) => {
+                        ShippedSnippet::new_lazy(scope, trigger, description, load)
+                    }
+                }))),
                 Some((Meta::Invalid(e), _)) => Err(e.to_owned()),
                 _ => resource.text().and_then(|s| {
                     SnippetFile::parse(s)
@@ -90,8 +90,13 @@ impl Catalog {
         let mut engine = CompletionEngine::new();
         for resource in resources.matching(".sublime-completions") {
             match metadata(resource) {
-                Some((Meta::Completion(scopes), bytes)) => {
-                    engine.defer_shipped_completions(scopes, bytes);
+                Some((Meta::Completion(scopes), data)) => {
+                    match data {
+                        Data::Raw(bytes) => engine.defer_shipped_completions(scopes, bytes),
+                        Data::Deferred(_, load) => {
+                            engine.defer_shipped_completions_lazy(scopes, load)
+                        }
+                    }
                     continue;
                 }
                 Some((Meta::Invalid(e), _)) => {

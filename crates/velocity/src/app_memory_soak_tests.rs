@@ -1173,7 +1173,9 @@ fn memory_soak_wrapped_four_megabyte_line_peak() {
 fn memory_soak_close_during_word_analysis_recovers_promptly() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mid-analysis.txt");
-    write_word_fixture(&path, 50 * MIB as usize);
+    // Stay below the 32 MiB default `large_file.indexing_bytes` threshold so
+    // background word analysis actually starts for this large document.
+    write_word_fixture(&path, 24 * MIB as usize);
     let mut a = app();
     let base = settled(&mut a);
     let (entered, started) = std::sync::mpsc::channel();

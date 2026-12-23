@@ -503,3 +503,145 @@ fn images_tile_across_smaller_color_pages_and_keep_their_pixels() {
     // The two full-height tiles each need a page; the two short strips share a third.
     assert!(atlas["color_layers"].as_u64().unwrap() >= 3);
 }
+
+#[test]
+fn idle_trim_keeps_small_atlas_and_releases_bloated_atlas() {
+    let Some((mut renderer, mut fonts)) = renderer() else {
+        return;
+    };
+    // A single text page stays well below the 4 MiB idle shrink threshold.
+    let small = page(0);
+    let _ = renderer.render_rgba(&small, &mut fonts, 1.).unwrap();
+    let small_bytes = renderer.memory_cache_bytes().0;
+    assert!(small_bytes > 0 && small_bytes <= super::IDLE_ATLAS_SHRINK_BYTES);
+    assert_eq!(renderer.trim_memory(false).0, 0);
+    assert_eq!(renderer.memory_cache_bytes().0, small_bytes);
+
+    // Push the color atlas past 4 MiB (five distinct 500x500 images = 5 pages = 5 MiB).
+    let (width, height) = (500_u32, 500_u32);
+    let rgba: std::sync::Arc<[u8]> = vec![0x80_u8; (width * height * 4) as usize].into();
+    let clip = Rect {
+        x: 0.,
+        y: 0.,
+        width: 800.,
+        height: 600.,
+    };
+    let surfaces = (0..5_u64)
+        .map(|id| {
+            Surface::Image(ImageQuad {
+                image: std::sync::Arc::new(Image {
+                    logical_size: [width as f32, height as f32],
+                    id: 1000 + id,
+                    width,
+                    height,
+                    rgba: std::sync::Arc::clone(&rgba),
+                }),
+                source: [0., 0., width as f32, height as f32],
+                rect: Rect {
+                    x: 0.,
+                    y: 0.,
+                    width: f64::from(width),
+                    height: f64::from(height),
+                },
+                clip,
+                color: [1.; 4],
+            })
+        })
+        .collect();
+    let large = Scene {
+        background: [0.; 4],
+        layers: vec![Layer {
+            surfaces,
+            ..Default::default()
+        }],
+    };
+    let _ = renderer.render_rgba(&large, &mut fonts, 1.).unwrap();
+    let bloated_bytes = renderer.memory_cache_bytes().0;
+    assert!(bloated_bytes > super::IDLE_ATLAS_SHRINK_BYTES);
+    assert_eq!(renderer.trim_memory(false).0, bloated_bytes);
+    assert_eq!(renderer.memory_cache_bytes().0, 0);
+    // Subsequent rendering reallocates only what the small frame needs.
+    let _ = renderer.render_rgba(&small, &mut fonts, 1.).unwrap();
+    assert!(renderer.memory_cache_bytes().0 <= super::IDLE_ATLAS_SHRINK_BYTES);
+}
+
+#[test]
+fn caret_opacity_patch_matches_full_scene_rebuild_pixel_for_pixel() {
+    let Ok(mut renderer) = Renderer::offscreen(64, 32) else {
+        return;
+    };
+    let mut fonts = Fonts::load().unwrap();
+    let clip = Rect {
+        x: 0.,
+        y: 0.,
+        width: 64.,
+        height: 32.,
+    };
+    let make_scene = |opacity: f32| Scene {
+        background: [0.1, 0.1, 0.15, 1.],
+        layers: vec![
+            Layer {
+                rects: vec![SolidRect {
+                    rect: Rect {
+                        x: 4.,
+                        y: 4.,
+                        width: 20.,
+                        height: 20.,
+                    },
+                    clip,
+                    radius: 0.,
+                    color: [0.2, 0.5, 0.8, 1.],
+                }]
+                .into(),
+                ..Default::default()
+            },
+            Layer {
+                caret_overlay: true,
+                caret_opacity: opacity,
+                rects: vec![SolidRect {
+                    rect: Rect {
+                        x: 30.,
+                        y: 6.,
+                        width: 2.,
+                        height: 18.,
+                    },
+                    clip,
+                    radius: 0.,
+                    color: [1., 1., 1., 0.9],
+                }]
+                .into(),
+                ..Default::default()
+            },
+        ],
+    };
+
+    // Prepare once at full opacity, then patch to 0.0, 0.5, and 1.0 without calling prepare().
+    let initial = make_scene(1.);
+    let full_1 = renderer.render_rgba(&initial, &mut fonts, 1.).unwrap();
+    let full_0 = {
+        let mut r = Renderer::offscreen(64, 32).unwrap();
+        r.render_rgba(&make_scene(0.), &mut fonts, 1.).unwrap()
+    };
+    let full_half = {
+        let mut r = Renderer::offscreen(64, 32).unwrap();
+        r.render_rgba(&make_scene(0.5), &mut fonts, 1.).unwrap()
+    };
+    assert_ne!(full_1, full_0);
+    assert_eq!(renderer.caret_slots.len(), 1);
+    assert_eq!(
+        renderer.prepared_generation,
+        Some(renderer.gpu.atlas.borrow().generation())
+    );
+    assert_eq!(renderer.prepared_scale.to_bits(), 1.0_f32.to_bits());
+
+    for (opacity, expected) in [(0.0_f32, &full_0), (0.5, &full_half), (1.0, &full_1)] {
+        renderer.patch_caret_opacity(opacity).unwrap();
+        let patched = renderer.read_prepared_rgba([64, 32]).unwrap();
+        assert_eq!(&patched, expected, "mismatch at opacity {opacity}");
+    }
+    renderer.invalidate_prepared();
+    assert!(renderer.caret_slots.is_empty());
+    assert_eq!(renderer.prepared_generation, None);
+    assert_eq!(renderer.prepared_scale, 0.);
+    assert!(!renderer.can_render_caret_opacity(1.));
+}

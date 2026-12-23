@@ -137,7 +137,7 @@ pub(crate) fn from_reader_snapshots(
 
 // Join only the touching spines. Root occupancy is relaxed; repair before making
 // either old root a non-root child, preserving the ordinary editing invariants.
-pub(super) fn concat(left: &Arc<Node>, right: &Arc<Node>) -> Arc<Node> {
+pub(crate) fn concat(left: &Arc<Node>, right: &Arc<Node>) -> Arc<Node> {
     fn join(left: &Arc<Node>, right: &Arc<Node>) -> Vec<Arc<Node>> {
         if left.height == right.height {
             let mut nodes = vec![left.clone(), right.clone()];

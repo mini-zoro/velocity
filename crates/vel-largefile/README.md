@@ -68,14 +68,14 @@ integration setting names/defaults; lane A maps its effective settings into the 
 
 | Setting | Default | Result at/above threshold |
 |---|---:|---|
-| `large_file.viewport_bytes` | 67,108,864 | viewport highlighting; indexing/wrap/spelling/disk diff off |
+| `large_file.viewport_bytes` | 33,554,432 | viewport highlighting; indexing/wrap/spelling/disk diff off |
 | `large_file.viewport_lines` | 1,000,000 | same |
 | `large_file.long_line_bytes` | 16,384 | same, even in a small file |
 | `large_file.max_highlight_line_bytes` | 1,048,576 | hard syntax prefix limit in both full and viewport modes |
-| `large_file.indexing_bytes` | 67,108,864 | indexing off |
+| `large_file.indexing_bytes` | 33,554,432 | indexing off |
 | `large_file.wrap_bytes` | 16,777,216 | wrapping off by default |
 | `large_file.spell_bytes` | 16,777,216 | spelling off |
-| `large_file.diff_bytes` | 67,108,864 | disk diff off |
+| `large_file.diff_bytes` | 33,554,432 | disk diff off |
 | `large_file.minimap_lines` | 10,000 | sample every ceil(lines / limit) lines; zero permits at most one sample |
 
 Viewport parser settings are `ViewportOptions` in vel-highlight: `max_line_bytes=16384`

@@ -783,3 +783,77 @@ fn progressive_roots_share_valid_trees_and_stop_on_callback_errors() {
     assert_eq!(count, 1);
     assert_eq!(error.to_string(), "stop publication");
 }
+
+#[test]
+fn mapped_backing_supports_coordinates_edits_snapshots_and_low_heap() {
+    let source = "alpha βeta 中🦀\nline two\n".repeat(400);
+    let mapped = Text::from_backing(Arc::new(source.clone()));
+    let owned = Text::from(source.as_str());
+    tree::assert_invariants(&mapped.root);
+    assert_eq!(mapped, owned);
+    assert_eq!(mapped.line_index_bytes(), 0);
+    assert!(
+        mapped.estimated_storage_bytes() < source.len() / 2,
+        "mapped rope heap {} should stay well below source {}",
+        mapped.estimated_storage_bytes(),
+        source.len()
+    );
+    assert_eq!(mapped.len_bytes(), owned.len_bytes());
+    assert_eq!(mapped.len_chars(), owned.len_chars());
+    assert_eq!(mapped.len_utf16(), owned.len_utf16());
+    assert_eq!(mapped.len_lines(), owned.len_lines());
+    for line in [0, 1, 2, 17, 250, mapped.len_lines() - 1] {
+        let start = mapped.line_to_byte(line);
+        assert_eq!(start, owned.line_to_byte(line));
+        assert_eq!(mapped.line(line).to_string(), owned.line(line).to_string());
+        assert_eq!(mapped.byte_to_line(start), line);
+        assert_eq!(
+            mapped.byte_to_point(start),
+            Point {
+                row: line,
+                column: 0
+            }
+        );
+        assert_eq!(mapped.byte_to_char(start), owned.byte_to_char(start));
+        assert_eq!(mapped.byte_to_utf16(start), owned.byte_to_utf16(start));
+    }
+    let snapshot = mapped.clone();
+    let mut edited = mapped;
+    let mut expected = source.clone();
+    // Single edit in middle + multi-cursor edit + cross-leaf range deletion.
+    let mid = edited.line_to_byte(120);
+    edited.insert(mid, "INSERTED ");
+    expected.insert_str(mid, "INSERTED ");
+    tree::assert_invariants(&edited.root);
+    assert_eq!(edited.to_string(), expected);
+    assert_eq!(snapshot.to_string(), source);
+    let a = edited.line_to_byte(10);
+    let b = edited.line_to_byte(300);
+    let b_end = edited.line_to_byte(350);
+    edited.apply_edits(&[
+        Edit {
+            range: a..a + 5,
+            text: "A",
+        },
+        Edit {
+            range: b..b_end,
+            text: "B",
+        },
+    ]);
+    expected.replace_range(b..b_end, "B");
+    expected.replace_range(a..a + 5, "A");
+    tree::assert_invariants(&edited.root);
+    assert_eq!(edited.to_string(), expected);
+    // Untouched leaves stay mapped: total heap remains far below source size.
+    assert!(edited.estimated_storage_bytes() < source.len());
+    // Empty backing and concat preserve invariants.
+    let empty = Text::from_backing(Arc::new(String::new()));
+    assert!(empty.is_empty());
+    let joined = Text::from_backing(Arc::new("first\n".repeat(200)))
+        .concat(&Text::from_backing(Arc::new("second\n".repeat(200))));
+    tree::assert_invariants(&joined.root);
+    assert_eq!(
+        joined.to_string(),
+        format!("{}{}", "first\n".repeat(200), "second\n".repeat(200))
+    );
+}

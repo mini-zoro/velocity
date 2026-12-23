@@ -538,6 +538,28 @@ struct Resource {
     snippet_resource: bool,
 }
 
+#[derive(Clone, Copy)]
+enum ShippedBytes {
+    Raw(&'static [u8]),
+    Lazy(fn() -> &'static [u8]),
+}
+impl ShippedBytes {
+    fn as_slice(self) -> &'static [u8] {
+        match self {
+            Self::Raw(bytes) => bytes,
+            Self::Lazy(load) => load(),
+        }
+    }
+}
+impl std::fmt::Debug for ShippedBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Raw(bytes) => f.debug_tuple("Raw").field(&bytes.len()).finish(),
+            Self::Lazy(_) => f.write_str("Lazy(..)"),
+        }
+    }
+}
+
 /// A shipped snippet whose trigger and selector were inventoried at build time.
 #[derive(Debug)]
 pub struct ShippedSnippet {
@@ -547,7 +569,7 @@ pub struct ShippedSnippet {
     pub trigger: &'static str,
     /// Palette and completion label.
     pub description: &'static str,
-    xml: &'static [u8],
+    xml: ShippedBytes,
     parsed: std::sync::OnceLock<Option<SnippetFile>>,
 }
 impl ShippedSnippet {
@@ -562,14 +584,29 @@ impl ShippedSnippet {
             scope,
             trigger,
             description,
-            xml,
+            xml: ShippedBytes::Raw(xml),
+            parsed: Default::default(),
+        }
+    }
+    /// Registers metadata with a deferred byte loader that runs only on first parse.
+    pub fn new_lazy(
+        scope: &'static str,
+        trigger: &'static str,
+        description: &'static str,
+        load: fn() -> &'static [u8],
+    ) -> Self {
+        Self {
+            scope,
+            trigger,
+            description,
+            xml: ShippedBytes::Lazy(load),
             parsed: Default::default(),
         }
     }
     /// Parses once, on an eligible request.
     pub fn snippet(&self) -> Option<&SnippetFile> {
         self.parsed
-            .get_or_init(|| SnippetFile::parse(std::str::from_utf8(self.xml).ok()?).ok())
+            .get_or_init(|| SnippetFile::parse(std::str::from_utf8(self.xml.as_slice()).ok()?).ok())
             .as_ref()
     }
     /// Whether a request has materialized the body.
@@ -580,7 +617,7 @@ impl ShippedSnippet {
 
 #[derive(Clone, Debug)]
 enum ShippedSource {
-    Completions(&'static [u8]),
+    Completions(ShippedBytes),
     Snippet(Arc<ShippedSnippet>),
 }
 #[derive(Debug)]
@@ -593,7 +630,7 @@ impl Deferred {
         self.items.get_or_init(|| {
             let mut engine = CompletionEngine::new();
             let result = match &self.source {
-                ShippedSource::Completions(bytes) => std::str::from_utf8(bytes)
+                ShippedSource::Completions(bytes) => std::str::from_utf8(bytes.as_slice())
                     .ok()
                     .map(|source| engine.add_shipped_completions(source)),
                 ShippedSource::Snippet(snippet) => {
@@ -654,7 +691,21 @@ impl CompletionEngine {
     }
     /// Registers a bundled completion file, gated by its file and per-item selectors.
     pub fn defer_shipped_completions(&mut self, selectors: &[&'static str], source: &'static [u8]) {
-        self.add_deferred(selectors.to_vec(), ShippedSource::Completions(source));
+        self.add_deferred(
+            selectors.to_vec(),
+            ShippedSource::Completions(ShippedBytes::Raw(source)),
+        );
+    }
+    /// Registers a compressed bundled completion file whose bytes load only on first match.
+    pub fn defer_shipped_completions_lazy(
+        &mut self,
+        selectors: &[&'static str],
+        load: fn() -> &'static [u8],
+    ) {
+        self.add_deferred(
+            selectors.to_vec(),
+            ShippedSource::Completions(ShippedBytes::Lazy(load)),
+        );
     }
     /// Registers a bundled snippet with the same lazy body used by exact Tab and the palette.
     pub fn defer_shipped_snippet(&mut self, snippet: Arc<ShippedSnippet>) {

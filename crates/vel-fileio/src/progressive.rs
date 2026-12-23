@@ -1,7 +1,7 @@
 //! Progressive, normalized loading with streaming codec conversion and bounded snapshots.
 use super::{DecodeOptions, DecodeReader, LineEnding, Loaded, Progress};
 use std::{
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -157,7 +157,82 @@ pub fn load_on_workers(
             let mut plan = super::decoding::DecodePlan::new(&path, &options)?;
             let mut failure = "invalid encoded text".to_owned();
             while let Some(attempt) = plan.next() {
-                let file = super::regular::read(&path)?;
+                let mut file = super::regular::read(&path)?;
+                let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+                if file_len >= super::mapped::min_bytes() {
+                    let mut emit = |mut snapshot: LoadSnapshot| {
+                        snapshot.progress.read = counter.load(Ordering::Relaxed);
+                        if !attempt.verify_legacy_revision {
+                            publish(snapshot);
+                        }
+                    };
+                    let mapped_result = super::mapped::load_progressive(
+                        &file,
+                        total,
+                        &attempt,
+                        &LoadOptions::default(),
+                        options.default_line_ending,
+                        &counter,
+                        &cancellation,
+                        &mut emit,
+                    );
+                    match mapped_result {
+                        Ok(Some((decoded, prefix))) => {
+                            if plan.read_matches_decision(&options, &prefix)? {
+                                let loaded = super::finish_decoding(
+                                    &path,
+                                    &options,
+                                    plan.facts.clone(),
+                                    &attempt,
+                                    decoded,
+                                )?;
+                                if plan.accept(&options, &attempt, &loaded)? {
+                                    return Ok(loaded);
+                                }
+                            }
+                            counter.store(0, Ordering::Relaxed);
+                            publish(LoadSnapshot {
+                                text: vel_text::Text::new(),
+                                progress: vel_largefile::Progress {
+                                    read: 0,
+                                    total: Some(total),
+                                },
+                                metrics: Default::default(),
+                            });
+                            continue;
+                        }
+                        Ok(None) => {
+                            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                            counter.store(0, Ordering::Relaxed);
+                        }
+                        Err(LoadError::DecodeRequired) => {
+                            counter.store(0, Ordering::Relaxed);
+                            publish(LoadSnapshot {
+                                text: vel_text::Text::new(),
+                                progress: vel_largefile::Progress {
+                                    read: 0,
+                                    total: Some(total),
+                                },
+                                metrics: Default::default(),
+                            });
+                            continue;
+                        }
+                        Err(LoadError::Io(error)) if error.kind() == io::ErrorKind::InvalidData => {
+                            failure = error.to_string();
+                            counter.store(0, Ordering::Relaxed);
+                            publish(LoadSnapshot {
+                                text: vel_text::Text::new(),
+                                progress: vel_largefile::Progress {
+                                    read: 0,
+                                    total: Some(total),
+                                },
+                                metrics: Default::default(),
+                            });
+                            continue;
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
                 let mut raw = super::identity::DigestReader::new(file);
                 raw.read_exact(&mut vec![0; attempt.skip])
                     .map_err(|e| e.to_string())?;
@@ -378,15 +453,7 @@ impl<R: Read> Normalized<R> {
         }
     }
     fn ending(&self) -> LineEnding {
-        if self.counts == [0; 3] {
-            self.default_line_ending
-        } else if self.counts[1] > self.counts[0] && self.counts[1] >= self.counts[2] {
-            LineEnding::CrLf
-        } else if self.counts[2] > self.counts[0] && self.counts[2] > self.counts[1] {
-            LineEnding::Cr
-        } else {
-            LineEnding::Lf
-        }
+        super::choose_line_ending(self.counts, self.default_line_ending)
     }
 }
 impl<R: Read> Read for Normalized<R> {

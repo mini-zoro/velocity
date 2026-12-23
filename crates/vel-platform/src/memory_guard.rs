@@ -44,17 +44,20 @@ fn append_log(path: &Path, entry: &str) -> std::io::Result<()> {
     file.write_all(entry.as_bytes())
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(any(windows, target_os = "linux")), test))]
 const GIB: u64 = 1 << 30;
 /// macOS returns large blocks with allocator relief and keeps the looser
-/// ceiling. On Windows nothing gives freed pages back until an explicit trim,
-/// so the watchdog has to engage at a figure users actually see instead of
-/// waiting for a gigabyte of private commit.
-#[cfg(windows)]
-const BASE_CEILING: u64 = 512 * 1024 * 1024;
-#[cfg(not(windows))]
+/// ceiling. On Windows and Linux freed pages can stay retained in the process
+/// heap or per-thread arenas until an explicit trim, so the watchdog engages
+/// at a low target ceiling instead of waiting for a gigabyte of footprint.
+#[cfg(any(windows, target_os = "linux"))]
+const BASE_CEILING: u64 = 96 * 1024 * 1024;
+#[cfg(not(any(windows, target_os = "linux")))]
 const BASE_CEILING: u64 = GIB;
 const QUIET: Duration = Duration::from_millis(750);
+#[cfg(any(windows, target_os = "linux"))]
+const BACKGROUND: Duration = Duration::from_secs(30);
+#[cfg(not(any(windows, target_os = "linux")))]
 const BACKGROUND: Duration = Duration::from_secs(60);
 const SAMPLE: Duration = Duration::from_secs(30);
 const COOLDOWN: Duration = Duration::from_secs(5 * 60);
@@ -445,24 +448,25 @@ mod tests {
             guard.tick(start, true, || panic!("while typing"), || Some(0), Some),
             None
         );
+        let bg = BACKGROUND.as_secs();
         assert!(guard.due(secs(1)));
         assert_eq!(guard.tick(secs(1), false, || None, || Some(0), Some), None);
-        assert_eq!(guard.tick(secs(60), false, || None, || Some(0), Some), None);
+        assert_eq!(guard.tick(secs(bg), false, || None, || Some(0), Some), None);
         assert_eq!(
-            guard.tick(secs(61), false, || None, || Some(0), Some),
+            guard.tick(secs(bg + 1), false, || None, || Some(0), Some),
             Some(Request::Idle)
         );
         assert_eq!(
-            guard.tick(secs(121), false, || None, || Some(0), Some),
+            guard.tick(secs(bg * 2 + 1), false, || None, || Some(0), Some),
             None
         );
         guard.foreground(); // including a brief activation between polls
         assert_eq!(
-            guard.tick(secs(122), false, || None, || Some(0), Some),
+            guard.tick(secs(bg * 2 + 2), false, || None, || Some(0), Some),
             None
         );
         assert_eq!(
-            guard.tick(secs(182), false, || None, || Some(0), Some),
+            guard.tick(secs(bg * 3 + 2), false, || None, || Some(0), Some),
             Some(Request::Idle)
         );
     }
