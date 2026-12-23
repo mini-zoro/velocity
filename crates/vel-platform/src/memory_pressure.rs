@@ -1,6 +1,6 @@
 //! Opt-in, process-wide allocator relief for completed large document work.
 
-#[cfg(any(target_os = "macos", windows, test))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 use std::time::{Duration, Instant};
 
 /// Minimum logical size of a document or composite edit worth scheduling.
@@ -8,34 +8,34 @@ pub const LARGE_WORK_BYTES: usize = 1024 * 1024;
 
 /// A closed document below this size leaves too little to justify paging the
 /// process out; the next frame would fault the same pages back in.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 const CLOSE_RELEASE_BYTES: u64 = LARGE_WORK_BYTES as u64;
 /// Rate limit for close-driven releases, so closing tabs in a burst does not
 /// repeatedly evict a working set that is still being used.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 const CLOSE_RELEASE_COOLDOWN: Duration = Duration::from_secs(2);
 /// A close that released at least this much is worth an immediate release,
 /// even during the cooldown after an earlier close.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 const CLOSE_RELEASE_FORCE_BYTES: u64 = 8 * 1024 * 1024;
 /// How long a close waits before the OS-level release. Closing a tab drops the
 /// buffer synchronously, but the highlight, analysis and layout workers each
 /// hold their own snapshot until their next cancellation check; trimming before
 /// that point returns pages the process still holds, which is why Task Manager
 /// stayed at the peak after a close.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 const CLOSE_RELEASE_SETTLE: Duration = Duration::from_millis(500);
 /// A forced release still waits for a worker that was mid-line.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 const CLOSE_RELEASE_FORCE_SETTLE: Duration = Duration::from_millis(150);
 /// A continuous burst must still release regularly; the settle window waits for
 /// the newest close but never pushes one batch past this age.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 const CLOSE_RELEASE_MAX_DEFER: Duration = Duration::from_secs(2);
 
 /// Coalesces bytes released by closed tabs and decides when the OS should be
 /// asked for them back.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 #[derive(Default)]
 pub(crate) struct CloseRelease {
     pending: u64,
@@ -45,7 +45,7 @@ pub(crate) struct CloseRelease {
     last: Option<Instant>,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 impl CloseRelease {
     /// Records released bytes and schedules the deferred release. Bytes that
     /// stay pending during the cooldown go out with the next scheduled release.
@@ -133,13 +133,17 @@ pub fn request_close_release(held: usize, released: usize) {
     if enabled() {
         crate::memory_guard::windows::request_close_release(released);
     }
-    // Only the macOS pass is sized by the tab's own bytes; Windows decides
+    #[cfg(target_os = "linux")]
+    if enabled() {
+        crate::memory_guard::linux::request_close_release(released);
+    }
+    // Only the macOS pass is sized by the tab's own bytes; Windows and Linux decide
     // from the bytes the close released, and other platforms do nothing.
     #[cfg(not(target_os = "macos"))]
     let _ = held;
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::{
@@ -151,23 +155,23 @@ use std::{
 const QUIET_MS: u64 = 750;
 #[cfg(target_os = "macos")]
 const COOLDOWN_MS: u64 = 5_000;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 static ENABLED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static WORKER: OnceLock<Option<Worker>> = OnceLock::new();
 
 /// Enables interactive relief. macOS starts its allocator worker on demand;
-/// Windows may release after a tab closes. Does not start a worker itself.
+/// Windows and Linux may release after a tab closes. Does not start a worker itself.
 pub fn enable() {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     ENABLED.store(true, Ordering::Relaxed);
 }
 
 /// True in an interactive process where requests have an effect.
 pub fn enabled() -> bool {
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     return ENABLED.load(Ordering::Relaxed);
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
     false
 }
 
@@ -190,6 +194,10 @@ pub fn request_startup_release() {
     #[cfg(windows)]
     if enabled() {
         crate::memory_guard::windows::request_startup_release();
+    }
+    #[cfg(target_os = "linux")]
+    if enabled() {
+        crate::memory_guard::linux::request_startup_release();
     }
 }
 

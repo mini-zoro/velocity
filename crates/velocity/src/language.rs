@@ -764,11 +764,18 @@ impl Assets {
 /// corpus can be re-synced without deleting Velocity's own packages.
 pub(crate) fn packages_roots() -> Vec<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
-        && let Some(contents) = exe.parent().and_then(Path::parent)
+        && let Some(bin_dir) = exe.parent()
     {
-        let resources = contents.join("Resources/Syntaxes");
-        if resources.is_dir() {
-            return vec![resources];
+        if let Some(contents) = bin_dir.parent() {
+            let resources = contents.join("Resources/Syntaxes");
+            if contents.file_name() == Some(std::ffi::OsStr::new("Contents")) && resources.is_dir()
+            {
+                return vec![resources];
+            }
+        }
+        let portable = bin_dir.join("Resources/Syntaxes");
+        if bin_dir.join("Resources/build-info.json").is_file() && portable.is_dir() {
+            return vec![portable];
         }
     }
     vec![

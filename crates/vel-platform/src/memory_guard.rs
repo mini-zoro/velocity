@@ -1,7 +1,7 @@
 //! Process-wide memory maintenance on the native UI thread's existing poll ticks.
 use crate::{AppHandler, MemoryCacheBytes, MemoryPressure};
 use std::time::{Duration, Instant};
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -9,6 +9,9 @@ use std::{
     time::SystemTime,
 };
 
+#[cfg(target_os = "linux")]
+#[path = "memory_guard_linux.rs"]
+pub(crate) mod linux;
 #[cfg(target_os = "macos")]
 #[path = "memory_guard_macos.rs"]
 pub(crate) mod macos;
@@ -16,16 +19,16 @@ pub(crate) mod macos;
 #[path = "memory_guard_windows.rs"]
 pub(crate) mod windows;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 const LOG_BYTES: u64 = 64 * 1024;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub(crate) fn set_log_path(path: PathBuf) {
     let _ = LOG_PATH.set(path);
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 fn append_log(path: &Path, entry: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -117,7 +120,7 @@ impl Watchdog {
     /// An idle editor produces no messages, so without this instant the loop
     /// blocks indefinitely and neither the periodic sample nor the background
     /// trim ever runs.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn wake(&self, now: Instant) -> Option<Instant> {
         if self.pending.is_some() || self.next_tick.is_none() {
             // Queued pressure or a watchdog that never ticked is already due.
@@ -189,45 +192,45 @@ impl Watchdog {
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 thread_local! {
     static WATCHDOG: std::cell::RefCell<Watchdog> = std::cell::RefCell::default();
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub(crate) fn reset() {
     WATCHDOG.with_borrow_mut(|guard| *guard = Watchdog::default());
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub(crate) fn became_foreground() {
     WATCHDOG.with_borrow_mut(Watchdog::foreground);
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub(crate) fn note_input() {
     WATCHDOG.with_borrow_mut(|wd| wd.input = Some(Instant::now()));
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub(crate) fn queue_pressure(level: MemoryPressure) {
     WATCHDOG.with_borrow_mut(|wd| wd.pressure(level));
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub(crate) fn sum_documents(bytes: impl Iterator<Item = u64>) -> Option<u64> {
     bytes.reduce(u64::saturating_add)
 }
 
 /// When the watchdog next needs the event loop, so an idle editor still
-/// samples and trims. Windows drives the loop from its own message wait; macOS
-/// keeps a separate worker and does not need this.
-#[cfg(windows)]
+/// samples and trims. Windows and Linux drive the loop from their own message wait;
+/// macOS keeps a separate worker and does not need this.
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn next_wake(now: Instant) -> Option<Instant> {
     WATCHDOG.with_borrow(|wd| wd.wake(now))
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub(crate) fn service(
     now: Instant,
     can_dispatch: impl FnOnce() -> bool,
@@ -256,7 +259,7 @@ pub(crate) fn service(
     // when the footprint itself already crossed the document-adjusted ceiling.
     #[cfg(target_os = "macos")]
     let confirm_usage = |_| Some(macos::live_memory_bytes());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let confirm_usage = Some;
     let request = WATCHDOG.with_borrow_mut(|wd| {
         if dragging {
@@ -328,7 +331,7 @@ pub(crate) fn service(
     }
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub(crate) fn sum_caches(
     bytes: impl Iterator<Item = MemoryCacheBytes>,
 ) -> Option<MemoryCacheBytes> {
@@ -346,7 +349,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(any(target_os = "macos", windows))]
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
     fn memory_guard_log_rolls_over_at_its_size_limit() {
         let path = std::env::temp_dir().join(format!(
             "velocity-test-memory-guard-{}.log",
@@ -360,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn watchdog_wakes_an_idle_loop_only_when_it_has_work() {
         let start = Instant::now();
         let mut guard = Watchdog::default();

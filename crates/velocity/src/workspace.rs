@@ -1117,7 +1117,7 @@ fn load_palette(
     for resource in resources.matching(".sublime-commands") {
         match resource.text().and_then(ui::parse::<PaletteItem>) {
             Ok(mut items) => {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 if resource.path == "Packages/Default/Velocity.sublime-commands" {
                     items.retain(|item| {
                         !matches!(
@@ -1127,7 +1127,7 @@ fn load_palette(
                     });
                     for item in &mut items {
                         if item.invocation.command == "edit_settings" {
-                            use_windows_keymap_paths(&mut item.invocation.args);
+                            use_platform_keymap_paths(&mut item.invocation.args);
                         }
                     }
                 }
@@ -1204,10 +1204,12 @@ struct SchemeLoad {
 }
 
 fn load_keymap(resources: &Resources) -> KeymapLoad {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let mut keymap = Keymap::default();
     #[cfg(windows)]
     let mut keymap = Keymap::windows();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut keymap = Keymap::linux();
     let registry = Editor::command_registry();
     let known = |name: &str| name == "noop" || registry.kind(name).is_some();
     let mut unsupported: BTreeMap<String, (usize, usize)> = BTreeMap::new();
@@ -1215,11 +1217,11 @@ fn load_keymap(resources: &Resources) -> KeymapLoad {
     let mut messages = Vec::new();
     const LEGACY: &str = "Packages/User/Velocity.sublime-keymap";
     let keymaps = resources.matching(".sublime-keymap");
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     let mut keymaps = keymaps;
     // Public User naming: https://www.sublimetext.com/docs/key_bindings.html#user-bindings
     // Only macOS generated a legacy Velocity-named User file.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     if let Some(i) = keymaps.iter().position(|r| r.path == LEGACY) {
         let first_user = keymaps
             .iter()
@@ -1234,8 +1236,8 @@ fn load_keymap(resources: &Resources) -> KeymapLoad {
         let is_default = file == "Default.sublime-keymap" || file == PLATFORM_KEYMAP;
         let ours = package == "Default"
             && (file == "Velocity Vintage.sublime-keymap"
-                || (!cfg!(windows) && file == "Velocity.sublime-keymap"));
-        if !(is_default || ours || (!cfg!(windows) && resource.path == LEGACY)) {
+                || (cfg!(target_os = "macos") && file == "Velocity.sublime-keymap"));
+        if !(is_default || ours || (cfg!(target_os = "macos") && resource.path == LEGACY)) {
             if package == "User"
                 && !matches!(
                     file,
@@ -1494,12 +1496,14 @@ fn report_ignored_keymaps(old: &IgnoredKeymaps, new: &IgnoredKeymaps, reports: &
 
 const PLATFORM_KEYMAP: &str = if cfg!(windows) {
     "Default (Windows).sublime-keymap"
-} else {
+} else if cfg!(target_os = "macos") {
     "Default (OSX).sublime-keymap"
+} else {
+    "Default (Linux).sublime-keymap"
 };
 
-#[cfg(windows)]
-pub(crate) fn use_windows_keymap_paths(args: &mut Value) {
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn use_platform_keymap_paths(args: &mut Value) {
     if args["base_file"] == "${packages}/Default/Velocity.sublime-keymap"
         && args["user_file"] == "${packages}/User/Default (OSX).sublime-keymap"
     {
@@ -1508,13 +1512,13 @@ pub(crate) fn use_windows_keymap_paths(args: &mut Value) {
     }
 }
 
-#[cfg(windows)]
-fn adapt_windows_menu(items: &mut [MenuItem]) {
+#[cfg(any(windows, target_os = "linux"))]
+fn adapt_platform_menu(items: &mut [MenuItem]) {
     for item in items {
         if item.command.as_deref() == Some("edit_settings") {
-            use_windows_keymap_paths(&mut item.args);
+            use_platform_keymap_paths(&mut item.args);
         }
-        adapt_windows_menu(&mut item.children);
+        adapt_platform_menu(&mut item.children);
     }
 }
 // Diagnostics retain their resource paths; display names never establish provenance.
@@ -1852,8 +1856,10 @@ impl Configuration {
         crate::theme_ui::bundled(&mut resources);
         #[cfg(windows)]
         let platform_preferences = "Preferences (Windows).sublime-settings";
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         let platform_preferences = "Preferences (OSX).sublime-settings";
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let platform_preferences = "Preferences (Linux).sublime-settings";
         for (name, source) in [
             (
                 "Distraction Free.sublime-settings",
@@ -1867,7 +1873,7 @@ impl Configuration {
                 "Preferences.sublime-settings",
                 include_str!("../resources/Packages/Default/Preferences.sublime-settings"),
             ),
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             (
                 platform_preferences,
                 include_str!("../resources/Packages/Default/Preferences (OSX).sublime-settings"),
@@ -1879,7 +1885,12 @@ impl Configuration {
                     "../resources/Packages/Default/Preferences (Windows).sublime-settings"
                 ),
             ),
-            #[cfg(not(windows))]
+            #[cfg(not(any(target_os = "macos", windows)))]
+            (
+                platform_preferences,
+                include_str!("../resources/Packages/Default/Preferences (Linux).sublime-settings"),
+            ),
+            #[cfg(target_os = "macos")]
             (
                 "Velocity.sublime-keymap",
                 include_str!("../resources/Packages/Default/Velocity.sublime-keymap"),
@@ -1888,6 +1899,11 @@ impl Configuration {
             (
                 PLATFORM_KEYMAP,
                 include_str!("../resources/Packages/Default/Default (Windows).sublime-keymap"),
+            ),
+            #[cfg(not(any(target_os = "macos", windows)))]
+            (
+                PLATFORM_KEYMAP,
+                include_str!("../resources/Packages/Default/Default (Linux).sublime-keymap"),
             ),
             (
                 "Velocity Vintage.sublime-keymap",
@@ -2057,7 +2073,7 @@ impl Configuration {
             // bytes with the stamp of a concurrent atomic replacement.
             let _ = std::fs::create_dir_all(data.join("Packages/User"));
             let _ = std::fs::create_dir_all(data.join("Themes"));
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             for name in ["Preferences.sublime-settings", platform_preferences] {
                 // A same-tick sibling rename may leave the directory stamp
                 // unchanged. Observe these paths even before their first save.
@@ -2299,9 +2315,9 @@ impl Configuration {
             };
             match resource.text().and_then(ui::parse) {
                 Ok(mut items) => {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if resource.path == "Packages/Default/Main.sublime-menu" {
-                        adapt_windows_menu(&mut items);
+                        adapt_platform_menu(&mut items);
                     }
                     let package = resource.path.split('/').nth(1).unwrap_or_default();
                     *menu_unsupported.entry(package.to_owned()).or_default() +=
@@ -5456,13 +5472,19 @@ impl Workspace {
             std::env::var_os("VELOCITY_DATA_DIR").as_deref(),
             std::env::var_os("APPDATA").as_deref(),
         );
-        #[cfg(not(windows))]
-        std::env::var_os("VELOCITY_DATA_DIR")
+        #[cfg(target_os = "macos")]
+        return std::env::var_os("VELOCITY_DATA_DIR")
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os("HOME")
                     .map(|home| PathBuf::from(home).join("Library/Application Support/Velocity"))
-            })
+            });
+        #[cfg(not(any(target_os = "macos", windows)))]
+        vel_config::paths::linux_data_dir(
+            std::env::var_os("VELOCITY_DATA_DIR").as_deref(),
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+        )
     }
 }
 
@@ -5530,6 +5552,103 @@ mod tests {
                 "{sequence:?}"
             );
         }
+    }
+
+    #[test]
+    fn linux_default_shortcuts_resolve_with_their_expected_arguments() {
+        use vel_config::keymap::{Invocation, Key, SettingsContext};
+        let settings = Settings::default();
+        let context = SettingsContext(&settings);
+        let mut keys = Keymap::linux();
+        keys.append(include_str!(
+            "../resources/Packages/Default/Default (Linux).sublime-keymap"
+        ))
+        .unwrap();
+        let registry = Editor::command_registry();
+        for (sequence, command, args) in [
+            (&["ctrl+q"][..], "exit", json!({})),
+            (&["ctrl+,"], "show_settings", json!({})),
+            (
+                &["ctrl+k", "ctrl+,"],
+                "edit_settings",
+                json!({
+                    "base_file": "${packages}/Default/Preferences.sublime-settings",
+                    "default": "{\n\t$0\n}\n"
+                }),
+            ),
+            (&["ctrl+p"], "show_overlay", json!({"overlay": "goto"})),
+            (
+                &["ctrl+shift+p"],
+                "show_overlay",
+                json!({"overlay": "command_palette"}),
+            ),
+            (&["ctrl+s"], "save", json!({})),
+            (&["ctrl+d"], "find_under_expand", json!({})),
+            (&["ctrl+g"], "goto_line", json!({})),
+            (&["ctrl+y"], "redo_or_repeat", json!({})),
+            (&["ctrl+shift+z"], "redo", json!({})),
+            (&["ctrl+k", "ctrl+b"], "toggle_side_bar", json!({})),
+            (&["ctrl+k", "ctrl+s"], "save_all", json!({})),
+            (&["alt+1"], "select_by_index", json!({"index": 0})),
+            (&["alt+-"], "jump_back", json!({})),
+            (&["alt+shift+-"], "jump_forward", json!({})),
+        ] {
+            if !matches!(command, "exit" | "show_settings" | "edit_settings") {
+                assert!(registry.kind(command).is_some(), "{command}");
+            }
+            let (last, prefix) = sequence.split_last().unwrap();
+            for key in prefix {
+                assert_eq!(
+                    keys.resolve(&Key::parse_linux(key).unwrap(), &context),
+                    Resolution::Pending,
+                    "{sequence:?}"
+                );
+            }
+            assert_eq!(
+                keys.resolve(&Key::parse_linux(last).unwrap(), &context),
+                Resolution::Command(Invocation {
+                    command: command.into(),
+                    args
+                }),
+                "{sequence:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keymap_defaults_and_user_override() {
+        use vel_config::keymap::{Key, Resolution, SettingsContext};
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let mut defaults = Workspace::new_empty(Some(profile.clone()), None, false).unwrap();
+        assert_eq!(defaults.settings.editor().font_face, "Monospace");
+        assert_eq!(
+            defaults.keymap.resolve(
+                &Key::parse_linux("ctrl+q").unwrap(),
+                &SettingsContext(&defaults.settings),
+            ),
+            Resolution::Command(vel_config::keymap::Invocation {
+                command: "exit".into(),
+                args: json!({}),
+            })
+        );
+        std::fs::write(
+            profile.join("Packages/User/Default (Linux).sublime-keymap"),
+            r#"[{"keys":["ctrl+q"],"command":"save"}]"#,
+        )
+        .unwrap();
+        let mut overridden = Workspace::new_empty(Some(profile), None, false).unwrap();
+        assert_eq!(
+            overridden.keymap.resolve(
+                &Key::parse_linux("ctrl+q").unwrap(),
+                &SettingsContext(&overridden.settings),
+            ),
+            Resolution::Command(vel_config::keymap::Invocation {
+                command: "save".into(),
+                args: json!({}),
+            })
+        );
     }
 
     #[cfg(windows)]

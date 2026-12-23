@@ -60,7 +60,8 @@ type SurfaceContext = (
 );
 
 impl GpuContext {
-    pub(super) fn for_surface(
+    pub(super) fn for_surface<D>(
+        display: Option<D>,
         create_surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>, String>,
         configure: impl Fn(
             &wgpu::Surface<'static>,
@@ -79,7 +80,10 @@ impl GpuContext {
             CreationTimes,
         ),
         String,
-    > {
+    >
+    where
+        D: wgpu::rwh::HasDisplayHandle + std::fmt::Debug + Send + Sync + 'static,
+    {
         let existing = NATIVE.with_borrow(Weak::upgrade);
         #[cfg(windows)]
         if existing.is_none()
@@ -101,7 +105,7 @@ impl GpuContext {
                 gpu.instance.clone()
             }
             None => {
-                let instance = Self::make_instance();
+                let instance = Self::make_instance_with_display(display);
                 phase("wgpu_instance");
                 instance
             }
@@ -122,12 +126,13 @@ impl GpuContext {
             &adapter, &surface, timestamps, &mut times, &configure, phase,
         ) {
             Ok((parts, config)) => (adapter, surface, parts, config, None),
-            // Some drivers report a DX12 adapter that then cannot create a device
-            // or a swap chain. WARP, the software adapter that ships with Windows,
+            // Some drivers report a hardware adapter that then cannot create a device
+            // or a swap chain. Software rendering (WARP on Windows, lavapipe on Linux)
             // draws on the CPU: slower, but the editor opens instead of failing.
             // Only this failure path pays for the second attempt.
             Err(hardware)
-                if cfg!(windows) && adapter.get_info().device_type != wgpu::DeviceType::Cpu =>
+                if cfg!(any(windows, target_os = "linux"))
+                    && adapter.get_info().device_type != wgpu::DeviceType::Cpu =>
             {
                 let failed = format!("{}: {hardware}", adapter.get_info().name);
                 let both = |software: String| format!("{failed}; software rendering: {software}");
@@ -199,6 +204,13 @@ impl GpuContext {
     }
 
     fn make_instance() -> wgpu::Instance {
+        Self::make_instance_with_display(None::<NoDisplay>)
+    }
+
+    fn make_instance_with_display<D>(display: Option<D>) -> wgpu::Instance
+    where
+        D: wgpu::rwh::HasDisplayHandle + std::fmt::Debug + Send + Sync + 'static,
+    {
         wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: BACKEND,
             // Nothing here draws or dispatches indirectly, so wgpu's validation of
@@ -206,6 +218,7 @@ impl GpuContext {
             // buffers with every device (about 0.2 MiB of footprint, headless).
             flags: wgpu::InstanceFlags::from_build_config()
                 .difference(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL),
+            display: display.map(|d| Box::new(d) as _),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         })
     }
@@ -218,14 +231,17 @@ impl GpuContext {
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: surface,
-            // DX12 ranks CPU adapters behind hardware, but leaves WARP eligible.
-            // `software` asks for WARP itself after a hardware adapter failed.
+            // wgpu ranks CPU adapters (WARP, lavapipe) behind hardware, keeping them
+            // eligible when no hardware GPU exists. `software` explicitly forces the
+            // CPU fallback after a broken hardware driver failed device/surface setup.
             force_fallback_adapter: software,
             ..Default::default()
         }))
         .map_err(|e| {
             if cfg!(windows) {
                 format!("DX12 adapter (hardware or software): {e}")
+            } else if cfg!(target_os = "linux") {
+                format!("Linux Vulkan/GLES adapter (hardware or lavapipe software): {e}")
             } else {
                 e.to_string()
             }
@@ -458,8 +474,16 @@ impl DeviceObjects {
     ) -> Self {
         let cache_path = cache_dir.filter(|_| has_cache).map(|dir| {
             let info = adapter.get_info();
-            let key = wgpu::util::pipeline_cache_key(&info)
-                .unwrap_or_else(|| if cfg!(windows) { "dx12" } else { "metal" }.into());
+            let key = wgpu::util::pipeline_cache_key(&info).unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "dx12"
+                } else if cfg!(target_os = "linux") {
+                    "vulkan"
+                } else {
+                    "metal"
+                }
+                .into()
+            });
             dir.join(format!("{key}.bin"))
         });
         let cache_bytes = cache_path.as_ref().and_then(|p| {
@@ -673,6 +697,15 @@ fn prepare_gpu(cache_dir: &Path) -> Result<PreparedGpu, String> {
         pipeline,
         times,
     })
+}
+
+#[derive(Debug)]
+pub(super) struct NoDisplay;
+
+impl wgpu::rwh::HasDisplayHandle for NoDisplay {
+    fn display_handle(&self) -> Result<wgpu::rwh::DisplayHandle<'_>, wgpu::rwh::HandleError> {
+        Err(wgpu::rwh::HandleError::Unavailable)
+    }
 }
 
 struct DeviceParts {

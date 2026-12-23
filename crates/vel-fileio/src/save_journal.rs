@@ -1167,17 +1167,17 @@ enum Phase {
     Extend,
     #[cfg(test)]
     BeforeWrite,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     SmallCreated,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     SmallPreparing,
     #[cfg(test)]
     Write,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     Rollback,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     RollbackTail,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     RollbackWrite,
     Truncate,
     SyncTarget,
@@ -1185,7 +1185,7 @@ enum Phase {
     ArchivePublished,
     #[cfg(test)]
     DiskDigest,
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     ClonePrepared,
     #[cfg(test)]
     AfterSync,
@@ -1205,7 +1205,7 @@ fn fault(phase: Phase) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 fn has_fault(phase: Phase) -> bool {
     FAULT.with(|slot| slot.borrow().iter().any(|(p, _)| *p == phase))
 }

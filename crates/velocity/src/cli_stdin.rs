@@ -7,13 +7,22 @@ use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_CHAR as DEVICE;
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK as REGULAR, FILE_TYPE_PIPE as PIPE};
 #[cfg(unix)]
-const PIPE: u32 = libc::S_IFIFO as u32;
+type FileType = libc::mode_t;
+#[cfg(windows)]
+type FileType = u32;
 #[cfg(unix)]
-const REGULAR: u32 = libc::S_IFREG as u32;
+const PIPE: FileType = libc::S_IFIFO;
+#[cfg(unix)]
+const REGULAR: FileType = libc::S_IFREG;
 #[cfg(all(test, unix))]
-const DEVICE: u32 = libc::S_IFCHR as u32;
+const DEVICE: FileType = libc::S_IFCHR;
 
-fn wants_input(explicit: bool, has_files: bool, launch_services: bool, file_type: u32) -> bool {
+fn wants_input(
+    explicit: bool,
+    has_files: bool,
+    launch_services: bool,
+    file_type: FileType,
+) -> bool {
     explicit || (!has_files && !launch_services && [PIPE, REGULAR].contains(&file_type))
 }
 
@@ -31,7 +40,7 @@ pub fn read(
     let kind = unsafe {
         let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
         if libc::fstat(libc::STDIN_FILENO, stat.as_mut_ptr()) == 0 {
-            u32::from(stat.assume_init().st_mode & libc::S_IFMT)
+            stat.assume_init().st_mode & libc::S_IFMT
         } else {
             0
         }

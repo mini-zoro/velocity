@@ -56,5 +56,10 @@
     "caption": "Reveal in Explorer",
     "command": "reveal_in_finder",
     "platform": "Windows"
+  },
+  {
+    "caption": "Open Containing Folder",
+    "command": "reveal_in_finder",
+    "platform": "Linux"
   }
 ]

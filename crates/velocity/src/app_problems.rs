@@ -331,7 +331,10 @@ impl App {
                 Action::Reveal(_) if cfg!(windows) => {
                     UiText::tr("Reveal Session Backup in Explorer")
                 }
-                Action::Reveal(_) => UiText::tr("Reveal Session Backup in Finder"),
+                Action::Reveal(_) if cfg!(target_os = "macos") => {
+                    UiText::tr("Reveal Session Backup in Finder")
+                }
+                Action::Reveal(_) => UiText::tr("Reveal Session Backup in File Manager"),
                 Action::Console => UiText::tr("Show Console"),
             };
             entries.push(MenuEntry {
@@ -699,8 +702,10 @@ fn localized(tr: &vel_i18n::Translator, mut text: UiText) -> String {
 fn reveal_backup_label() -> UiText {
     if cfg!(windows) {
         UiText::tr("Show Backup in Explorer")
-    } else {
+    } else if cfg!(target_os = "macos") {
         UiText::tr("Show Backup in Finder")
+    } else {
+        UiText::tr("Show Backup in File Manager")
     }
 }
 

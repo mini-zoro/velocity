@@ -1,16 +1,16 @@
 //! The graphical User-preferences sheet. Nothing here is initialized by editor windows
 //! until the sheet is opened.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 #[path = "settings_ui_file.rs"]
 mod file;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 #[path = "settings_ui_pages.rs"]
 mod pages;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 #[path = "settings_ui_view.rs"]
 mod view;
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 mod model {
     use super::file::{FileSession, Issue, Mutation, Snapshot};
     pub(super) use super::pages::{self, Condition};
@@ -2661,21 +2661,42 @@ mod model {
                 contracts.len() + 1,
             );
         }
+
+        #[test]
+        fn linux_settings_copy_resolves_ctrl_alt_and_linux_names() {
+            assert_eq!(
+                pages::platform_text_linux("{command}+{alt} on {os}"),
+                "Ctrl+Alt on Linux"
+            );
+            let meta = Document::parse(METADATA).unwrap().value;
+            for (key, item) in meta.as_object().unwrap() {
+                let text = pages::platform_text_linux(item["description"].as_str().unwrap());
+                assert!(!text.contains('{'), "{key}: {text}");
+                for mac_word in ["Option", "Command", "Cmd", "⌘", "⌥"] {
+                    assert!(
+                        !text
+                            .split(|c: char| !c.is_alphanumeric() && c != '⌘' && c != '⌥')
+                            .any(|w| w == mac_word),
+                        "{key}: {text} names a Mac key on Linux"
+                    );
+                }
+            }
+        }
     }
 }
 
-#[cfg(any(target_os = "macos", all(windows, not(test))))]
+#[cfg(any(target_os = "macos", all(any(windows, target_os = "linux"), not(test))))]
 pub(crate) use model::Navigation;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
 pub(crate) use model::Page;
 #[cfg(target_os = "macos")]
 pub(crate) use model::Pane;
 #[cfg(all(target_os = "macos", test))]
 pub(crate) use model::source_text;
-#[cfg(any(target_os = "macos", all(windows, not(test))))]
+#[cfg(any(target_os = "macos", all(any(windows, target_os = "linux"), not(test))))]
 pub(crate) use pages::platform_args;
 #[cfg(all(target_os = "macos", test))]
 pub(crate) use pages::{pages as pages_for_tests, platform_text_for};
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 #[derive(Debug)]
 pub(crate) struct Page;

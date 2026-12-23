@@ -53,6 +53,8 @@ fn asset_names_and_origins_are_exact() {
         "Velocity-0.2.0-universal.app.zip",
         "Velocity-0.2.0-windows-x64-setup.exe",
         "Velocity-0.2.0-universal.dmg",
+        "Velocity-0.2.0-linux-x86_64.tar.gz",
+        "Velocity-0.2.0-linux-aarch64.tar.gz",
     ] {
         release.assets.push(Asset {
             name: name.into(),
@@ -62,6 +64,8 @@ fn asset_names_and_origins_are_exact() {
     for (platform, suffix) in [
         (Platform::Mac, "universal.app.zip"),
         (Platform::Windows, "windows-x64.zip"),
+        (Platform::Linux, "linux-x86_64.tar.gz"),
+        (Platform::LinuxArm64, "linux-aarch64.tar.gz"),
     ] {
         let client = Client::new("0.1.3", platform).unwrap();
         let name = platform.asset(&v("0.2.0"));
@@ -179,6 +183,14 @@ fn installer_offer_needs_the_signed_installer_asset() {
         mac.installer_asset(Source::GitHub, &release, &version, &sums, &signature, &keys)
             .is_none()
     );
+    for linux in [Platform::Linux, Platform::LinuxArm64] {
+        let client = Client::new("0.1.3", linux).unwrap();
+        assert!(
+            client
+                .installer_asset(Source::GitHub, &release, &version, &sums, &signature, &keys)
+                .is_none()
+        );
+    }
     let unlisted = format!("{}  Velocity-0.2.0-windows-x64.zip\n", hex(b"zip")).into_bytes();
     let unlisted_signature = key.sign(&unlisted).to_bytes().to_vec();
     assert!(
@@ -795,6 +807,103 @@ fn auto_source_falls_back_on_network_failure_and_empty_mirror() {
             panic!("expected GitHub fallback offer")
         };
         assert_eq!(offer.source, Source::GitHub);
+        thread.join().unwrap();
+    }
+}
+
+#[test]
+fn linux_platforms_select_arch_tarballs_and_require_manual_install() {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert_eq!(Platform::current(), Platform::Linux);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    assert_eq!(Platform::current(), Platform::LinuxArm64);
+    #[cfg(target_os = "macos")]
+    assert_eq!(Platform::current(), Platform::Mac);
+    #[cfg(windows)]
+    assert_eq!(Platform::current(), Platform::Windows);
+
+    assert!(Platform::Mac.supports_auto_replace());
+    assert!(Platform::Windows.supports_auto_replace());
+    assert!(!Platform::Linux.supports_auto_replace());
+    assert!(!Platform::LinuxArm64.supports_auto_replace());
+
+    for (platform, asset_name) in [
+        (Platform::Linux, "Velocity-0.2.0-linux-x86_64.tar.gz"),
+        (Platform::LinuxArm64, "Velocity-0.2.0-linux-aarch64.tar.gz"),
+    ] {
+        assert!(!platform.asset(&v("0.2.0")).ends_with("universal.app.zip"));
+        assert_eq!(platform.asset(&v("0.2.0")), asset_name);
+
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let key = SigningKey::from_bytes(&[13; 32]);
+        let tarball = b"fake linux tarball";
+        let (sums, sig) = signed(tarball, asset_name, &key);
+        let gh_asset = |name: &str| format!("/download/v0.2.0/{name}");
+        let assets = [asset_name, "SHA256SUMS", "SHA256SUMS.sig"].map(|name| {
+            serde_json::json!({
+                "name": name,
+                "browser_download_url": format!("{base}{}", gh_asset(name)),
+            })
+        });
+        let release = serde_json::json!({
+            "tag_name": "v0.2.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": assets,
+            "body": RELEASE_BODY,
+        });
+        let thread = spawn_loopback(
+            server,
+            vec![
+                LoopbackResponse {
+                    path: "/latest".into(),
+                    accept: None,
+                    status: 200,
+                    location: None,
+                    bytes: release.to_string().into_bytes(),
+                },
+                LoopbackResponse {
+                    path: gh_asset("SHA256SUMS"),
+                    accept: None,
+                    status: 200,
+                    location: None,
+                    bytes: sums,
+                },
+                LoopbackResponse {
+                    path: gh_asset("SHA256SUMS.sig"),
+                    accept: None,
+                    status: 200,
+                    location: None,
+                    bytes: sig,
+                },
+            ],
+        );
+        let data = tempfile::tempdir().unwrap();
+        let exe_dir = tempfile::tempdir().unwrap();
+        let fake_exe = exe_dir.path().join("velocity");
+        fs::write(&fake_exe, b"elf").unwrap();
+        let client = Client::new("0.1.3", platform)
+            .unwrap()
+            .with_fixture(base, key.verifying_key().to_bytes());
+        let mut state = State::load(data.path());
+        let Outcome::Available(offer) = client
+            .check(
+                data.path(),
+                &mut state,
+                UNIX_EPOCH + Duration::from_secs(10),
+                false,
+            )
+            .unwrap()
+        else {
+            panic!("expected Linux update offer");
+        };
+        assert_eq!(offer.platform, platform);
+        assert!(offer.asset_url.ends_with(asset_name));
+        assert_eq!(offer.notes(), format!("{RELEASES}/tag/v0.2.0"));
+        assert!(offer.installer.is_none());
+        let detect = crate::Install::detect(&fake_exe, platform, "0.1.3").unwrap_err();
+        assert_eq!(detect.reason, Reason::ManualInstall);
         thread.join().unwrap();
     }
 }
