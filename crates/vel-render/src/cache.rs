@@ -123,6 +123,9 @@ impl LineLayoutCache {
         let entry = &mut self.slots[slot];
         entry.key = key;
         entry.text.clear();
+        if entry.text.capacity() > text.len().saturating_mul(2).max(256) {
+            entry.text.shrink_to(text.len());
+        }
         entry.text.push_str(text);
         entry.glyphs = glyphs;
         self.bytes += entry.bytes();

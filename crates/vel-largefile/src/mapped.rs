@@ -47,7 +47,13 @@ impl MappedFile {
         })
     }
 
-    /// Maps an owned immutable private file read-only and retains the handle until after unmap.
+    /// Maps an owned immutable private file read-only.
+    ///
+    /// On Unix, the descriptor is closed immediately after `mmap` succeeds so
+    /// no writable handle to the private inode remains open (the kernel keeps
+    /// the unlinked inode alive until `munmap`). On Windows, the handle is
+    /// retained in `_guard` until after unmap so `FILE_FLAG_DELETE_ON_CLOSE`
+    /// cleans up the scratch file once unmapped.
     ///
     /// # Safety
     /// Same invariants as [`Self::from_immutable_file`].
@@ -55,10 +61,21 @@ impl MappedFile {
         // SAFETY: Caller guarantees the backing file is immutable for the
         // lifetime of `Self`, and `map` is declared before `_guard`.
         let map = unsafe { Mmap::map(&file)? };
-        Ok(Self {
-            map,
-            _guard: Box::new(file),
-        })
+        #[cfg(unix)]
+        {
+            drop(file);
+            Ok(Self {
+                map,
+                _guard: Box::new(()),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                map,
+                _guard: Box::new(file),
+            })
+        }
     }
 
     /// Raw mapped bytes.
@@ -191,6 +208,32 @@ mod tests {
         assert!(!dropped.load(Ordering::SeqCst));
         drop(text);
         assert!(dropped.load(Ordering::SeqCst));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn from_immutable_owned_reads_unlinked_file_after_descriptor_closes() {
+        let path = std::env::temp_dir().join(format!(
+            "vel-mapped-owned-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        ));
+        let content = "owned mapping survives fd close\n".repeat(2000);
+        {
+            let mut file = File::create(&path).unwrap();
+            file.write_all(content.as_bytes()).unwrap();
+        }
+        let file = File::open(&path).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&path).unwrap();
+        // SAFETY: Unique private file (unlinked on Unix before mapping).
+        let mapped = Arc::new(unsafe { MappedFile::from_immutable_owned(file) }.unwrap());
+        let slice = mapped.slice_utf8(0..mapped.len()).unwrap();
+        let text = Text::from_backing(Arc::new(slice));
+        assert_eq!(text.to_string(), content);
+        drop(text);
+        drop(mapped);
+        #[cfg(not(unix))]
         let _ = fs::remove_file(path);
     }
 }

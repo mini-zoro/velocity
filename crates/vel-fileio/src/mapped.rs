@@ -13,7 +13,7 @@
 //! affect the private snapshot (no `SIGBUS`), and atomic saves on Windows never
 //! conflict with an open mapping on the target path.
 use super::{
-    DecodeAttempt, DecodeReader, DecodedContent, LineEnding, Progress,
+    DecodeAttempt, DecodeReader, DecodedContent, LineEnding, Progress, choose_line_ending,
     decoding::PREFIX_BYTES,
     identity::{Digest, DigestReader},
     progressive::CheckedReader,
@@ -40,6 +40,7 @@ const BLOCK_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(test)]
 thread_local! {
     static TEST_MIN_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    static INJECT_SCRATCH_WRITE_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn min_bytes() -> u64 {
@@ -63,19 +64,51 @@ pub(crate) fn with_min_bytes<T>(bytes: u64, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+#[cfg(test)]
+fn with_injected_scratch_write_fail<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INJECT_SCRATCH_WRITE_FAIL.with(|c| c.set(self.0));
+        }
+    }
+    let prev = INJECT_SCRATCH_WRITE_FAIL.with(|c| c.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn scratch_write(writer: &mut BufWriter<File>, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    if INJECT_SCRATCH_WRITE_FAIL.with(std::cell::Cell::get) {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "injected scratch write failure",
+        ));
+    }
+    writer.write_all(bytes)
+}
+
 pub(crate) enum SyncError {
     InvalidData(String),
     Other(String),
 }
 
-/// Returns a disk-backed directory for private snapshot files.
+/// Returns candidate disk-backed directories for private snapshot files.
 ///
-/// On Linux, `/tmp` is frequently `tmpfs` (RAM-backed), so prefer a disk-backed
-/// cache directory or `/var/tmp` so mapped scratch files live on disk rather
-/// than consuming RAM/shmem.
-fn snapshot_root() -> PathBuf {
+/// On Linux, `/tmp` (and sometimes custom `XDG_CACHE_HOME` / `HOME`) may be
+/// mounted on `tmpfs` (RAM-backed). Skip `TMPFS_MAGIC` (`0x01021994`) mounts
+/// when disk-backed candidates exist, and try each candidate in order so an
+/// unwritable directory automatically falls through to the next candidate.
+fn snapshot_roots() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     #[cfg(target_os = "linux")]
     {
+        const TMPFS_MAGIC: i64 = 0x0102_1994;
+        let is_tmpfs = |dir: &PathBuf| {
+            rustix::fs::statfs(dir)
+                .map(|stat| stat.f_type as i64 == TMPFS_MAGIC)
+                .unwrap_or(false)
+        };
         let mut candidates = Vec::new();
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME")
             && !xdg.is_empty()
@@ -94,13 +127,27 @@ fn snapshot_root() -> PathBuf {
             }
         }
         candidates.push(PathBuf::from("/var/tmp"));
+        candidates.push(std::env::temp_dir());
         for dir in candidates {
-            if dir.is_dir() || std::fs::create_dir_all(&dir).is_ok() {
-                return dir;
+            if (dir.is_dir() || std::fs::create_dir_all(&dir).is_ok()) && !is_tmpfs(&dir) {
+                dirs.push(dir);
             }
         }
     }
-    std::env::temp_dir()
+    #[cfg(not(target_os = "linux"))]
+    {
+        dirs.push(std::env::temp_dir());
+    }
+    dirs
+}
+
+fn open_scratch_file() -> Option<File> {
+    for root in snapshot_roots() {
+        if let Ok(file) = tempfile::tempfile_in(&root) {
+            return Some(file);
+        }
+    }
+    None
 }
 
 /// Attempts an O(1) copy-on-write private snapshot of `source`, unlinked before
@@ -108,41 +155,56 @@ fn snapshot_root() -> PathBuf {
 fn try_cow_snapshot(source: &File) -> Option<Arc<MappedFile>> {
     #[cfg(target_os = "macos")]
     {
-        let root = snapshot_root();
-        let dir = File::open(&root).ok()?;
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".vel-map-");
-        let clone = builder
-            .make_in(&root, |path| {
+        for root in snapshot_roots() {
+            let Ok(dir) = File::open(&root) else {
+                continue;
+            };
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".vel-map-");
+            let Ok(clone) = builder.make_in(&root, |path| {
                 rustix::fs::fclonefileat(source, &dir, path, rustix::fs::CloneFlags::NOOWNERCOPY)
                     .map_err(io::Error::from)
-            })
-            .ok()?;
-        let cloned_file = File::open(clone.path()).ok()?;
-        // Unlink the directory entry immediately; the open descriptor and OS
-        // mapping keep the private CoW inode alive until unmapped.
-        drop(clone);
-        if cloned_file.metadata().ok()?.len() == 0 {
-            return None;
+            }) else {
+                continue;
+            };
+            let Ok(cloned_file) = File::open(clone.path()) else {
+                continue;
+            };
+            // Unlink the directory entry immediately; `from_immutable_owned` maps
+            // and closes the descriptor, leaving the unlinked CoW inode alive
+            // purely via the kernel VM mapping until `munmap`.
+            drop(clone);
+            if cloned_file.metadata().ok().is_none_or(|m| m.len() == 0) {
+                return None;
+            }
+            // SAFETY: `cloned_file` is an unlinked, read-only private CoW clone of
+            // `source`. No writer can open, modify, or truncate it.
+            if let Ok(mapped) = unsafe { MappedFile::from_immutable_owned(cloned_file) } {
+                return Some(Arc::new(mapped));
+            }
         }
-        // SAFETY: `cloned_file` is an unlinked, read-only private CoW clone of
-        // `source`. No writer can open, modify, or truncate it.
-        let mapped = unsafe { MappedFile::from_immutable_owned(cloned_file) }.ok()?;
-        Some(Arc::new(mapped))
+        None
     }
     #[cfg(all(target_os = "linux", not(any(target_arch = "sparc", target_arch = "sparc64"))))]
     {
-        let root = snapshot_root();
-        let dst = tempfile::tempfile_in(&root).ok()?;
-        rustix::fs::ioctl_ficlone(&dst, source).ok()?;
-        if dst.metadata().ok()?.len() == 0 {
-            return None;
+        for root in snapshot_roots() {
+            let Ok(dst) = tempfile::tempfile_in(&root) else {
+                continue;
+            };
+            if rustix::fs::ioctl_ficlone(&dst, source).is_err() {
+                continue;
+            }
+            if dst.metadata().ok().is_none_or(|m| m.len() == 0) {
+                return None;
+            }
+            // SAFETY: `dst` is an unlinked anonymous file whose extents were cloned
+            // from `source`; `from_immutable_owned` maps it read-only and closes
+            // the writable descriptor immediately after `mmap`.
+            if let Ok(mapped) = unsafe { MappedFile::from_immutable_owned(dst) } {
+                return Some(Arc::new(mapped));
+            }
         }
-        // SAFETY: `dst` is an unlinked anonymous file whose extents were cloned
-        // from `source`, and we move `dst` into the immutable guard without ever
-        // writing to it again.
-        let mapped = unsafe { MappedFile::from_immutable_owned(dst) }.ok()?;
-        Some(Arc::new(mapped))
+        None
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -177,18 +239,6 @@ fn utf8_block_end(bytes: &[u8], end: usize) -> usize {
         return end;
     }
     utf8_stream_valid_len(&bytes[..end])
-}
-
-fn choose_ending(counts: [u64; 3], default_line_ending: LineEnding) -> LineEnding {
-    if counts == [0; 3] {
-        default_line_ending
-    } else if counts[1] > counts[0] && counts[1] >= counts[2] {
-        LineEnding::CrLf
-    } else if counts[2] > counts[0] && counts[2] > counts[1] {
-        LineEnding::Cr
-    } else {
-        LineEnding::Lf
-    }
 }
 
 enum CowOutcome {
@@ -326,7 +376,7 @@ fn try_load_cow_lf_utf8(
     }
     mapped.finish_scan();
     let line_counts = [lf_count, 0, 0];
-    let ending = choose_ending(line_counts, default_line_ending);
+    let ending = choose_line_ending(line_counts, default_line_ending);
     Ok(CowOutcome::Loaded(
         DecodedContent {
             text,
@@ -367,13 +417,9 @@ fn load_via_normalized_scratch(
     publish: &mut Option<&mut dyn FnMut(LoadSnapshot)>,
     mut published_any: bool,
 ) -> Result<Option<(DecodedContent, Vec<u8>)>, LoadError> {
-    if source.seek(SeekFrom::Start(0)).is_err() {
+    source.seek(SeekFrom::Start(0)).map_err(LoadError::Io)?;
+    let Some(scratch) = open_scratch_file() else {
         return Ok(None);
-    }
-    let root = snapshot_root();
-    let scratch = match tempfile::tempfile_in(&root) {
-        Ok(file) => file,
-        Err(_) => return Ok(None),
     };
     let mut raw = DigestReader::new(BufReader::with_capacity(128 * 1024, source));
     let mut ignored = vec![0; attempt.skip];
@@ -416,7 +462,7 @@ fn load_via_normalized_scratch(
                 }
                 if pending_cr {
                     line_counts[2] += 1;
-                    if writer.write_all(b"\n").is_err() {
+                    if scratch_write(&mut writer, b"\n").is_err() {
                         return Ok(None);
                     }
                     update_metrics(&mut metrics, &mut line_bytes, b"\n");
@@ -465,7 +511,7 @@ fn load_via_normalized_scratch(
                 &out
             };
             if !normalized.is_empty() {
-                if writer.write_all(normalized).is_err() {
+                if scratch_write(&mut writer, normalized).is_err() {
                     return Ok(None);
                 }
                 written += normalized.len();
@@ -535,7 +581,7 @@ fn load_via_normalized_scratch(
                 }
             };
             let normalized = &buf[..n];
-            if writer.write_all(normalized).is_err() {
+            if scratch_write(&mut writer, normalized).is_err() {
                 return Ok(None);
             }
             written += n;
@@ -545,7 +591,7 @@ fn load_via_normalized_scratch(
                 if prefix_buf.len() >= BLOCK_BYTES
                     && let Some(emit) = publish.as_deref_mut()
                 {
-                    let valid = utf8_block_end(prefix_buf, prefix_buf.len());
+                    let valid = utf8_stream_valid_len(prefix_buf);
                     if let Ok(s) = std::str::from_utf8(&prefix_buf[..valid]) {
                         emit(LoadSnapshot {
                             text: Text::from(s),
@@ -607,7 +653,7 @@ fn load_via_normalized_scratch(
         });
     }
     let _ = published_any;
-    let ending = choose_ending(line_counts, default_line_ending);
+    let ending = choose_line_ending(line_counts, default_line_ending);
     Ok(Some((
         DecodedContent {
             text,
@@ -712,7 +758,7 @@ fn load_internal(
             }
         }
     }
-    load_via_normalized_scratch(
+    let outcome = load_via_normalized_scratch(
         file,
         total_hint,
         attempt,
@@ -722,7 +768,13 @@ fn load_internal(
         cancel,
         &mut publish,
         published_any,
-    )
+    )?;
+    if outcome.is_none() {
+        // Always restore the caller's file offset before falling back to the
+        // streaming heap decoder so fallback never reads from a mid-file offset.
+        (&*file).seek(SeekFrom::Start(0)).map_err(LoadError::Io)?;
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -848,5 +900,26 @@ mod tests {
             "18 MiB mapped rope heap {} should stay < 512 KiB",
             loaded.text.estimated_storage_bytes()
         );
+    }
+
+    #[test]
+    fn scratch_write_failure_rewinds_source_and_falls_back_losslessly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crlf-fallback.txt");
+        // Use CRLF so Fast Path A hands off to Fast Path B (scratch writer),
+        // then inject a mid-stream write failure after BufReader has advanced
+        // the source descriptor past byte 0.
+        let raw = "0123456789abcdef line content\r\n".repeat(12_000);
+        fs::write(&path, &raw).unwrap();
+        let expected_id = content_identity(&path).unwrap();
+
+        let loaded = with_min_bytes(1024, || {
+            with_injected_scratch_write_fail(|| {
+                load_with_options(&path, &DecodeOptions::default(), |_| {}).unwrap()
+            })
+        });
+        assert_eq!(loaded.text.to_string(), raw.replace("\r\n", "\n"));
+        assert_eq!(loaded.disk_content, expected_id);
+        assert_eq!(loaded.format.line_ending, LineEnding::CrLf);
     }
 }

@@ -128,7 +128,9 @@ fn main() -> io::Result<()> {
             "File {{ path: {name:?}, data: {data}, meta: {meta} }},"
         ));
     }
-    fs::write(out.join("shipped-blobs.bin"), &blobs)?;
+    if !deferred_defs.is_empty() {
+        fs::write(out.join("shipped-blobs.bin"), &blobs)?;
+    }
     let mut out = BufWriter::new(fs::File::create(out.join("shipped.rs"))?);
     if !deferred_defs.is_empty() {
         writeln!(

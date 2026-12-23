@@ -628,10 +628,20 @@ fn caret_opacity_patch_matches_full_scene_rebuild_pixel_for_pixel() {
     };
     assert_ne!(full_1, full_0);
     assert_eq!(renderer.caret_slots.len(), 1);
+    assert_eq!(
+        renderer.prepared_generation,
+        Some(renderer.gpu.atlas.borrow().generation())
+    );
+    assert_eq!(renderer.prepared_scale.to_bits(), 1.0_f32.to_bits());
 
     for (opacity, expected) in [(0.0_f32, &full_0), (0.5, &full_half), (1.0, &full_1)] {
         renderer.patch_caret_opacity(opacity).unwrap();
         let patched = renderer.read_prepared_rgba([64, 32]).unwrap();
         assert_eq!(&patched, expected, "mismatch at opacity {opacity}");
     }
+    renderer.invalidate_prepared();
+    assert!(renderer.caret_slots.is_empty());
+    assert_eq!(renderer.prepared_generation, None);
+    assert_eq!(renderer.prepared_scale, 0.);
+    assert!(!renderer.can_render_caret_opacity(1.));
 }

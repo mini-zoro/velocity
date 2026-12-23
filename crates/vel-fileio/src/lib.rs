@@ -31,7 +31,7 @@ pub use progressive::{
 };
 use std::{
     fs,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use vel_buffer::{Buffer, Change, ChangeSet, Edit, EditKind, ViewId};
@@ -520,7 +520,7 @@ fn load_cancellable(
     let mut plan = decoding::DecodePlan::new(path, options)?;
     let mut failure = "invalid encoded text".to_owned();
     while let Some(attempt) = plan.next() {
-        let file = regular::read(path)?;
+        let mut file = regular::read(path)?;
         let total = file.metadata().map_err(|e| e.to_string())?.len();
         if total >= mapped::min_bytes() {
             match mapped::load_sync(
@@ -548,7 +548,9 @@ fn load_cancellable(
                     }
                     continue;
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                }
                 Err(mapped::SyncError::InvalidData(msg)) => {
                     failure = msg;
                     continue;
@@ -692,17 +694,21 @@ impl<'a, R: Read> DecodeReader<'a, R> {
         }
     }
     fn ending(&self) -> LineEnding {
-        // No existing convention: use the setting's documented newline convention.
-        // https://docs.sublimetext.io/reference/settings.html#system-and-miscellaneous-settings
-        if self.counts == [0; 3] {
-            self.default_line_ending
-        } else if self.counts[1] > self.counts[0] && self.counts[1] >= self.counts[2] {
-            LineEnding::CrLf
-        } else if self.counts[2] > self.counts[0] && self.counts[2] > self.counts[1] {
-            LineEnding::Cr
-        } else {
-            LineEnding::Lf
-        }
+        choose_line_ending(self.counts, self.default_line_ending)
+    }
+}
+
+pub(crate) fn choose_line_ending(counts: [u64; 3], default_line_ending: LineEnding) -> LineEnding {
+    // No existing convention: use the setting's documented newline convention.
+    // https://docs.sublimetext.io/reference/settings.html#system-and-miscellaneous-settings
+    if counts == [0; 3] {
+        default_line_ending
+    } else if counts[1] > counts[0] && counts[1] >= counts[2] {
+        LineEnding::CrLf
+    } else if counts[2] > counts[0] && counts[2] > counts[1] {
+        LineEnding::Cr
+    } else {
+        LineEnding::Lf
     }
 }
 impl<R: Read> Read for DecodeReader<'_, R> {

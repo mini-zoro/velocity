@@ -398,13 +398,15 @@ impl Renderer {
         self.gpu.atlas.borrow_mut().reset(false);
         self.gpu.trim_layouts();
         self.invalidate_prepared();
-        self.caret_slots.clear();
-        self.prepared_generation = None;
     }
-    /// A prepared first frame no longer represents this window's font settings.
-    /// Layout entries are keyed by font identity and fallback generation.
+    /// A prepared first frame no longer represents this window's font settings
+    /// or cached GPU instances. Layout entries are keyed by font identity and
+    /// fallback generation.
     pub fn invalidate_prepared(&mut self) {
         self.offscreen = None;
+        self.caret_slots.clear();
+        self.prepared_generation = None;
+        self.prepared_scale = 0.;
     }
     /// Retains only enough instance storage for the latest scene. Under pressure,
     /// also drops the atlas texture; the next actual draw recreates and fills it.
@@ -450,15 +452,9 @@ impl Renderer {
             };
             if bytes > 0 {
                 self.invalidate_prepared();
-                self.caret_slots.clear();
-                self.prepared_generation = None;
             }
             bytes
         };
-        if pressure && atlas_bytes > 0 {
-            self.caret_slots.clear();
-            self.prepared_generation = None;
-        }
         // In-flight commands keep their resources until completion. Reap what
         // has already finished, never wait for a drawable or for the device.
         let _ = self.gpu.device.poll(wgpu::PollType::Poll);
