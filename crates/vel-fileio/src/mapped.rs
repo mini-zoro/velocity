@@ -185,7 +185,10 @@ fn try_cow_snapshot(source: &File) -> Option<Arc<MappedFile>> {
         }
         None
     }
-    #[cfg(all(target_os = "linux", not(any(target_arch = "sparc", target_arch = "sparc64"))))]
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "sparc", target_arch = "sparc64"))
+    ))]
     {
         for root in snapshot_roots() {
             let Ok(dst) = tempfile::tempfile_in(&root) else {
@@ -208,7 +211,10 @@ fn try_cow_snapshot(source: &File) -> Option<Arc<MappedFile>> {
     }
     #[cfg(not(any(
         target_os = "macos",
-        all(target_os = "linux", not(any(target_arch = "sparc", target_arch = "sparc64")))
+        all(
+            target_os = "linux",
+            not(any(target_arch = "sparc", target_arch = "sparc64"))
+        )
     )))]
     {
         let _ = source;
@@ -431,7 +437,9 @@ fn load_via_normalized_scratch(
     let mut writer = BufWriter::with_capacity(256 * 1024, scratch);
     let mut written: usize = 0;
     let mut first_prefix = if publish.is_some() && !published_any {
-        Some(Vec::<u8>::with_capacity(BLOCK_BYTES.min(total_hint as usize)))
+        Some(Vec::<u8>::with_capacity(
+            BLOCK_BYTES.min(total_hint as usize),
+        ))
     } else {
         None
     };
@@ -521,8 +529,8 @@ fn load_via_normalized_scratch(
                     if prefix_buf.len() >= BLOCK_BYTES
                         && let Some(emit) = publish.as_deref_mut()
                     {
-                        let s = std::str::from_utf8(prefix_buf)
-                            .expect("validated UTF-8 prefix buffer");
+                        let s =
+                            std::str::from_utf8(prefix_buf).expect("validated UTF-8 prefix buffer");
                         emit(LoadSnapshot {
                             text: Text::from(s),
                             progress: vel_largefile::Progress {
@@ -780,8 +788,11 @@ fn load_internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        DecodeOptions, Format, LineEnding, content_identity, load_background_with_options,
+        load_with_options, save,
+    };
     use std::fs;
-    use crate::{DecodeOptions, Format, LineEnding, content_identity, load_background_with_options, load_with_options, save};
 
     #[test]
     fn mapped_lf_utf8_survives_external_truncation_and_in_place_save() {
@@ -863,12 +874,17 @@ mod tests {
         assert_eq!(loaded.text.line_index_bytes(), 0);
         assert!(loaded.text.to_string().ends_with('€'));
         let out_cp = dir.path().join("cp1252-out.txt");
-        save(&out_cp, &loaded.text, &Format {
-            encoding: loaded.format.encoding.clone(),
-            display_name: None,
-            bom: loaded.format.bom,
-            line_ending: loaded.format.line_ending,
-        }, true)
+        save(
+            &out_cp,
+            &loaded.text,
+            &Format {
+                encoding: loaded.format.encoding.clone(),
+                display_name: None,
+                bom: loaded.format.bom,
+                line_ending: loaded.format.line_ending,
+            },
+            true,
+        )
         .unwrap();
         assert_eq!(fs::read(&out_cp).unwrap(), cp1252);
     }

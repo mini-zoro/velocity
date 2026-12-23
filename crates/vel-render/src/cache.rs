@@ -107,7 +107,8 @@ impl LineLayoutCache {
         let slot = if let Some(slot) = reuse {
             slot
         } else if self.entries.len() == self.maximum {
-            self.evict_oldest().expect("a full cache has an oldest entry")
+            self.evict_oldest()
+                .expect("a full cache has an oldest entry")
         } else if let Some(slot) = self.free.pop() {
             slot
         } else {

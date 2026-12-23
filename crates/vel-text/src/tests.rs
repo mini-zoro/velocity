@@ -807,7 +807,13 @@ fn mapped_backing_supports_coordinates_edits_snapshots_and_low_heap() {
         assert_eq!(start, owned.line_to_byte(line));
         assert_eq!(mapped.line(line).to_string(), owned.line(line).to_string());
         assert_eq!(mapped.byte_to_line(start), line);
-        assert_eq!(mapped.byte_to_point(start), Point { row: line, column: 0 });
+        assert_eq!(
+            mapped.byte_to_point(start),
+            Point {
+                row: line,
+                column: 0
+            }
+        );
         assert_eq!(mapped.byte_to_char(start), owned.byte_to_char(start));
         assert_eq!(mapped.byte_to_utf16(start), owned.byte_to_utf16(start));
     }

@@ -25,7 +25,10 @@ pub(crate) enum Meta {
 #[allow(dead_code)]
 pub(crate) enum Data {
     Raw(&'static [u8]),
-    Deferred(&'static vel_config::resources::DeferredBytes, fn() -> &'static [u8]),
+    Deferred(
+        &'static vel_config::resources::DeferredBytes,
+        fn() -> &'static [u8],
+    ),
 }
 
 impl Data {

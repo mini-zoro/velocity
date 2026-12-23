@@ -536,13 +536,8 @@ fn load_cancellable(
                         continue;
                     }
                     progress(Progress { read: total, total });
-                    let loaded = finish_decoding(
-                        path,
-                        options,
-                        plan.facts.clone(),
-                        &attempt,
-                        decoded,
-                    )?;
+                    let loaded =
+                        finish_decoding(path, options, plan.facts.clone(), &attempt, decoded)?;
                     if plan.accept(options, &attempt, &loaded)? {
                         return Ok(loaded);
                     }
