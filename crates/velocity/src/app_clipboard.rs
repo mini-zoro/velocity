@@ -37,7 +37,8 @@ impl App {
             ranges.push(0..text.len_bytes());
         }
         let first = text.byte_to_line(ranges[0].start);
-        let last = text.byte_to_line(ranges.last().unwrap().end.saturating_sub(1));
+        let last = text
+            .byte_to_line(text.floor_char_boundary(ranges.last().unwrap().end.saturating_sub(1)));
         let prefix_end = if last + 1 == text.len_lines() {
             text.len_bytes()
         } else {

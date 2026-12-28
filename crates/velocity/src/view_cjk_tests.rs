@@ -405,6 +405,37 @@ fn cjk_brackets_and_minimap_use_measured_columns() {
 }
 
 #[test]
+fn ime_composition_inside_brackets_does_not_panic_on_stale_analysis() {
+    let assets = crate::language::Assets::bundled().unwrap();
+    let (mut e, mut v) = fixture("()", false, 700.);
+    e.settings
+        .set(SettingsLayer::View, "match_brackets", json!(true));
+    let scheme = Arc::new(ColorScheme::velocity_dark());
+    e.attach_language(assets, "Plain Text", scheme).unwrap();
+    e.sync();
+    e.set_caret(1, false);
+    let deadline = Instant::now() + crate::test_timing::HANG_GUARD;
+    loop {
+        e.poll_language();
+        if e.language
+            .borrow()
+            .as_ref()
+            .is_some_and(|l| l.analysis.is_some())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "syntax analysis did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    e.text_input(vel_platform::TextInput::Marked {
+        text: "你".into(),
+        selected: Utf16Range::new(1, 0),
+        replacement: None,
+    });
+    let _ = v.scene(&e);
+}
+
+#[test]
 fn cjk_replace_all_keeps_popup_at_the_measured_caret() {
     for (prefix, width, _) in CASES {
         let source = format!("{prefix} tag {prefix} tag");
