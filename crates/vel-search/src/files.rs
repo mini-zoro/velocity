@@ -412,7 +412,8 @@ fn send_text_lines(
     let mut rows = BTreeSet::new();
     for hit in &hits {
         let first = text.byte_to_line(hit.start);
-        let last = text.byte_to_line(hit.end.saturating_sub(1).max(hit.start));
+        let last =
+            text.byte_to_line(text.floor_char_boundary(hit.end.saturating_sub(1).max(hit.start)));
         rows.extend(first.saturating_sub(context)..=(last + context).min(text.len_lines() - 1));
     }
     for row in rows {

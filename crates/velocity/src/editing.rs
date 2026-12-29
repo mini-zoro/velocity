@@ -1950,9 +1950,9 @@ impl Editor {
             };
             let touched = || {
                 let first = self.text.byte_to_line(region.begin());
-                let last = self
-                    .text
-                    .byte_to_line(region.end().saturating_sub(usize::from(!region.empty())));
+                let last = self.text.byte_to_line(self.text.floor_char_boundary(
+                    region.end().saturating_sub(usize::from(!region.empty())),
+                ));
                 first..=last
             };
             if !block && !preferred.end.is_empty() && lines().next().is_some() {
@@ -2247,9 +2247,9 @@ impl Editor {
                             || regions.iter().any(|r| {
                                 text.byte_to_line(r.begin()) <= row
                                     && row
-                                        <= text.byte_to_line(
+                                        <= text.byte_to_line(text.floor_char_boundary(
                                             r.end().saturating_sub(usize::from(!r.empty())),
-                                        )
+                                        ))
                             });
                         let a = old.len() - old.trim_start_matches([' ', '\t']).len();
                         let b = new.len() - new.trim_start_matches([' ', '\t']).len();

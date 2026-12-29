@@ -1893,7 +1893,9 @@ impl View {
                 saved.after.len_bytes() == e.text.len_bytes() && saved.after == e.text
             });
         }
-        point.byte = point.byte.min(e.text.len_bytes());
+        point.byte = e
+            .text
+            .floor_char_boundary(point.byte.min(e.text.len_bytes()));
         if point.line_start {
             point.byte = e.text.line_to_byte(e.text.byte_to_line(point.byte));
         }
@@ -2584,6 +2586,7 @@ impl View {
                         .as_ref()?
                         .analysis
                         .as_ref()
+                        .filter(|a| e.marked.is_none() && a.version.0 == e.revision)
                         .map(|a| a.folds.as_slice())
                 });
                 candidates
@@ -2978,9 +2981,13 @@ impl View {
         let indent_folds = show_fold_candidates
             .then(|| crate::annotations::fold_state::indentation_folds(e))
             .flatten();
-        let gutter_candidates = indent_folds
-            .as_deref()
-            .or_else(|| language?.analysis.as_ref().map(|a| a.folds.as_slice()));
+        let gutter_candidates = indent_folds.as_deref().or_else(|| {
+            language?
+                .analysis
+                .as_ref()
+                .filter(|a| e.marked.is_none() && a.version.0 == e.revision)
+                .map(|a| a.folds.as_slice())
+        });
         let bookmarks = if e.bookmarks().is_empty() {
             &[]
         } else {
@@ -4314,7 +4321,10 @@ impl View {
         }) {
             return result;
         }
-        let Some(analysis) = language.and_then(|l| l.analysis.as_ref()) else {
+        let Some(analysis) = language
+            .and_then(|l| l.analysis.as_ref())
+            .filter(|a| e.marked.is_none() && a.version.0 == e.revision)
+        else {
             return result;
         };
         for region in e.regions() {
@@ -4360,7 +4370,10 @@ impl View {
         if !e.settings.bool("match_brackets", true) && !e.settings.bool("match_tags", true) {
             return;
         }
-        let Some(analysis) = language.and_then(|l| l.analysis.as_ref()) else {
+        let Some(analysis) = language
+            .and_then(|l| l.analysis.as_ref())
+            .filter(|a| e.marked.is_none() && a.version.0 == e.revision)
+        else {
             return;
         };
         let content = e.settings.bool("match_brackets_content", true);
