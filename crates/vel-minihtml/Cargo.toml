@@ -15,5 +15,5 @@ vel-theme = { path = "../vel-theme" }
 vel-color-scheme = { path = "../vel-color-scheme" }
 serde_json = "1"
 unicode-segmentation = "1"
-html-escape = "0.2"
+html-escape = "0.3"
 thiserror = "2"
